@@ -855,7 +855,7 @@ DWORD WINAPI GetBestRoute(DWORD dwDestAddr, DWORD dwSourceAddr, PMIB_IPFORWARDRO
 
     for (ndx = 0; ndx < table->dwNumEntries; ndx++) {
       PMIB_IPFORWARDROW row = &table->table[ndx];
-      if ((dwDestAddr & row->dwForwardMask) != row->dwForwardDest)
+      if ((dwDestAddr & row->dwForwardMask) != (row->dwForwardDest & row->dwForwardMask))
         continue;
       if (!best || ntohl(row->dwForwardMask) > ntohl(best->dwForwardMask) ||
           (row->dwForwardMask == best->dwForwardMask && row->dwForwardMetric1 < best->dwForwardMetric1))
@@ -864,7 +864,7 @@ DWORD WINAPI GetBestRoute(DWORD dwDestAddr, DWORD dwSourceAddr, PMIB_IPFORWARDRO
     if (best)
       *pBestRoute = *best;
     else
-      ret = ERROR_HOST_UNREACHABLE;
+      ret = ERROR_CAN_NOT_COMPLETE;
     HeapFree(GetProcessHeap(), 0, table);
   }
   TRACE("returning %ld\n", ret);

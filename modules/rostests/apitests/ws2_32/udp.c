@@ -1,8 +1,8 @@
 /*
  * PROJECT:     ReactOS API tests
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
- * PURPOSE:     UDP destination and scatter/gather tests on IPv4 loopback
- * COPYRIGHT:   Copyright 2026 ReactOS contributors
+ * PURPOSE:     Connected UDP default and explicit destinations on IPv4 loopback
+ * COPYRIGHT:   Copyright 2026 Samuel Serapion <samcharly@hotmail.com>
  */
 
 #include "ws2_32.h"
@@ -15,6 +15,8 @@ typedef struct
 } UDP_PAIR;
 
 static CHAR Payload[] = "ABCDEFGH";
+static LPWSAOVERLAPPED ExpectedRequest;
+static DWORD Completions, BytesSent;
 
 static VOID
 ClosePair(UDP_PAIR *Pair)
@@ -124,10 +126,65 @@ ConnectSender(UDP_PAIR *Pair)
     return !Result;
 }
 
+static VOID CALLBACK
+SendCompleted(DWORD Error, DWORD Transferred, LPWSAOVERLAPPED Request, DWORD Flags)
+{
+    UNREFERENCED_PARAMETER(Flags);
+    ++Completions;
+    BytesSent = Transferred;
+    ok(Request == ExpectedRequest, "Unexpected OVERLAPPED %p\n", Request);
+    ok(!Error, "Send completion error %lu\n", Error);
+}
+
+static VOID
+TestAsyncSend(UDP_PAIR *Pair, WSABUF *Buffers, DWORD Count, LPWSAOVERLAPPED Request)
+{
+    DWORD Start, Wait;
+    INT Result, Error;
+    CHAR Extra[16];
+
+    /* A completion routine must still run when hEvent is non-NULL. */
+    Request->hEvent = WSACreateEvent();
+    ok(Request->hEvent != NULL, "WSACreateEvent failed, error %d\n", WSAGetLastError());
+    if (!Request->hEvent)
+        return;
+
+    ExpectedRequest = Request;
+    Completions = BytesSent = 0;
+    Result = WSASendTo(Pair->Sender, Buffers, Count, NULL, 0, NULL, 0, Request, SendCompleted);
+    Error = WSAGetLastError();
+    ok(!Result || (Result == SOCKET_ERROR && Error == WSA_IO_PENDING),
+       "%lu buffers: WSASendTo returned %d, error %d\n", Count, Result, Error);
+    if (!Result || (Result == SOCKET_ERROR && Error == WSA_IO_PENDING))
+    {
+        Start = GetTickCount();
+        while (!Completions && GetTickCount() - Start < 3000)
+            SleepEx(20, TRUE);
+        SleepEx(0, TRUE);
+        ok(Completions == 1, "%lu buffers: got %lu send completions\n", Count, Completions);
+        Wait = WaitForSingleObject(Request->hEvent, 0);
+        ok(Wait == WAIT_TIMEOUT, "Event wait returned %lu\n", Wait);
+
+        ok(BytesSent == 8, "%lu buffers: send completed with %lu bytes\n", Count, BytesSent);
+        CheckPacket(Pair, Payload, 8);
+
+        Result = recv(Pair->Receiver, Extra, sizeof(Extra), 0);
+        Error = WSAGetLastError();
+        ok(Result == SOCKET_ERROR && Error == WSAEWOULDBLOCK,
+           "Unexpected extra datagram: recv returned %d, error %d\n", Result, Error);
+    }
+}
+
 START_TEST(sendto)
 {
+    static WSAOVERLAPPED SingleRequest, SplitRequest;
+    static CHAR First[] = "!ABC!", Last[] = "!DEFGH!";
+    WSABUF Single = {8, Payload};
+    WSABUF Split[] = {{3, First + 1}, {5, Last + 1}};
     UDP_PAIR Pair;
-    INT Result, Error;
+    INT Result, Error, Length;
+    SOCKADDR_IN Alternate = {0};
+    SOCKET Other = INVALID_SOCKET;
 
     if (!OpenPair(&Pair))
         return;
@@ -137,62 +194,46 @@ START_TEST(sendto)
     ok(Result == SOCKET_ERROR && Error == WSAENOTCONN,
        "Without a peer sendto returned %d, error %d\n", Result, Error);
 
-    if (ConnectSender(&Pair))
-    {
-        Result = sendto(Pair.Sender, "control", 7, 0, (SOCKADDR *)&Pair.Address,
-                        sizeof(Pair.Address));
-        ok(Result == 7, "Explicit destination returned %d, error %d\n", Result, WSAGetLastError());
-        if (Result == 7)
-            CheckPacket(&Pair, "control", 7);
+    if (!ConnectSender(&Pair))
+        goto Cleanup;
 
-        Result = sendto(Pair.Sender, Payload, 8, 0, NULL, 0);
-        ok(Result == 8, "Default peer returned %d, error %d\n", Result, WSAGetLastError());
-        if (Result == 8)
-            CheckPacket(&Pair, Payload, 8);
+    Result = sendto(Pair.Sender, Payload, 8, 0, NULL, 0);
+    ok(Result == 8, "Default peer returned %d, error %d\n", Result, WSAGetLastError());
+    if (Result == 8)
+        CheckPacket(&Pair, Payload, 8);
+
+    /* The override must reach a different port without changing the default peer. */
+    Other = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    Alternate.sin_family = AF_INET;
+    Alternate.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    Length = sizeof(Alternate);
+    if (Other == INVALID_SOCKET || bind(Other, (SOCKADDR *)&Alternate, Length) ||
+        getsockname(Other, (SOCKADDR *)&Alternate, &Length))
+    {
+        ok(0, "Alternate receiver setup failed, error %d\n", WSAGetLastError());
+        goto Cleanup;
     }
+    Result = sendto(Pair.Sender, "control", 7, 0, (SOCKADDR *)&Alternate, sizeof(Alternate));
+    ok(Result == 7, "Explicit destination returned %d, error %d\n", Result, WSAGetLastError());
+    if (Result == 7)
+    {
+        UDP_PAIR Override = Pair;
+        Override.Receiver = Other;
+        CheckPacket(&Override, "control", 7);
+    }
+    TestAsyncSend(&Pair, &Single, 1, &SingleRequest);
+    TestAsyncSend(&Pair, Split, ARRAYSIZE(Split), &SplitRequest);
+    ok(!memcmp(First, "!ABC!", sizeof(First)) && !memcmp(Last, "!DEFGH!", sizeof(Last)),
+       "Send buffers were modified\n");
+
+Cleanup:
+    if (Other != INVALID_SOCKET)
+        closesocket(Other);
     ClosePair(&Pair);
-}
-
-static WSAOVERLAPPED Overlapped;
-static DWORD Completions;
-
-static VOID CALLBACK
-SendCompleted(DWORD Error, DWORD Transferred, LPWSAOVERLAPPED Request, DWORD Flags)
-{
-    UNREFERENCED_PARAMETER(Flags);
-    ++Completions;
-    ok(Request == &Overlapped, "Unexpected OVERLAPPED %p\n", Request);
-    ok(!Error, "Send completion error %lu\n", Error);
-    ok(Transferred == 8, "Send completion reported %lu bytes\n", Transferred);
-}
-
-static VOID
-TestAsyncSend(UDP_PAIR *Pair, WSABUF *Buffers)
-{
-    INT Result, Error;
-    DWORD Start, Bytes;
-
-    if (!ConnectSender(Pair))
-        return;
-
-    /* A completion routine must still run when hEvent is non-NULL. */
-    Overlapped.hEvent = WSACreateEvent();
-    ok(Overlapped.hEvent != NULL, "WSACreateEvent failed, error %d\n", WSAGetLastError());
-    if (!Overlapped.hEvent)
-        return;
-    Result = WSASendTo(Pair->Sender, Buffers, 2, &Bytes, 0, NULL, 0, &Overlapped, SendCompleted);
-    Error = WSAGetLastError();
-    ok(!Result || Error == WSA_IO_PENDING, "WSASendTo returned %d, error %d\n", Result, Error);
-    if (!Result || Error == WSA_IO_PENDING)
-    {
-        Start = GetTickCount();
-        while (!Completions && GetTickCount() - Start < 2000)
-            SleepEx(20, TRUE);
-        SleepEx(0, TRUE);
-        ok(Completions == 1, "Got %lu send completions\n", Completions);
-        CheckPacket(Pair, Payload, 8);
-    }
-    WSACloseEvent(Overlapped.hEvent);
+    if (SingleRequest.hEvent)
+        WSACloseEvent(SingleRequest.hEvent);
+    if (SplitRequest.hEvent)
+        WSACloseEvent(SplitRequest.hEvent);
 }
 
 START_TEST(WSASendTo)
@@ -229,7 +270,6 @@ START_TEST(WSASendTo)
     ok(Result == SOCKET_ERROR && Error == WSAEMSGSIZE,
        "Oversize datagram returned %d, error %d\n", Result, Error);
 
-    TestAsyncSend(&Pair, Split);
     ok(!memcmp(First, "!ABC!", sizeof(First)) && !memcmp(Last, "!DEFGH!", sizeof(Last)),
        "Send buffers were modified\n");
     ClosePair(&Pair);

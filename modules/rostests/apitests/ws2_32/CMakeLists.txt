@@ -17,6 +17,7 @@ list(APPEND SOURCE
     recv.c
     send.c
     udp.c
+    udpqueue.c
     WSAAsync.c
     WSAIoctl.c
     WSARecv.c

@@ -408,6 +408,26 @@ Done:
     return Status;
 }
 
+/* Called with the socket locked after a receive completes or a queued datagram is read. */
+static VOID
+RefillDatagramBuffer(PAFD_FCB FCB)
+{
+    if (FCB->ReceiveIrp.InFlightRequest || FCB->TdiReceiveClosed ||
+        FCB->SharedData.State == SOCKET_STATE_CLOSED || FCB->Recv.Content >= FCB->Recv.Size)
+    {
+        return;
+    }
+
+    TdiReceiveDatagram(&FCB->ReceiveIrp.InFlightRequest,
+                       FCB->AddressFile.Object,
+                       0,
+                       FCB->Recv.Window,
+                       FCB->Recv.Size,
+                       FCB->AddressFrom,
+                       PacketSocketRecvComplete,
+                       FCB);
+}
+
 NTSTATUS NTAPI
 AfdConnectedSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
                            PIO_STACK_LOCATION IrpSp, BOOLEAN Short) {
@@ -478,6 +498,7 @@ AfdConnectedSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
             else
                 FCB->PollState &= ~AFD_EVENT_RECEIVE;
 
+            RefillDatagramBuffer(FCB);
             UnlockBuffers(RecvReq->BufferArray, RecvReq->BufferCount, FALSE);
 
             return UnlockAndMaybeComplete(FCB, Status, Irp, Irp->IoStatus.Information);
@@ -671,19 +692,7 @@ PacketSocketRecvComplete(
     } else
         FCB->PollState &= ~AFD_EVENT_RECEIVE;
 
-    if( NT_SUCCESS(Irp->IoStatus.Status) && FCB->Recv.Content < FCB->Recv.Size ) {
-        /* Now relaunch the datagram request */
-        Status = TdiReceiveDatagram
-            ( &FCB->ReceiveIrp.InFlightRequest,
-              FCB->AddressFile.Object,
-              0,
-              FCB->Recv.Window,
-              FCB->Recv.Size,
-              FCB->AddressFrom,
-              PacketSocketRecvComplete,
-              FCB );
-    }
-
+    RefillDatagramBuffer(FCB);
     SocketStateUnlock( FCB );
 
     return STATUS_SUCCESS;
@@ -758,6 +767,7 @@ AfdPacketSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
         else
             FCB->PollState &= ~AFD_EVENT_RECEIVE;
 
+        RefillDatagramBuffer(FCB);
         UnlockBuffers(RecvReq->BufferArray, RecvReq->BufferCount, TRUE);
 
         return UnlockAndMaybeComplete(FCB, Status, Irp, Irp->IoStatus.Information);
