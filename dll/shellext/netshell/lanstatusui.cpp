@@ -575,6 +575,19 @@ LANStatusUiDetailsDlg(
     return FALSE;
 }
 
+VOID InitializePropertyDialog(LANSTATUSUI_CONTEXT *pContext, NETCON_PROPERTIES *pProperties);
+
+static VOID
+SetAddressText(HWND hwndDlg, int control, DWORD address)
+{
+    WCHAR text[16] = {0};
+    DWORD ip = ntohl(address);
+    if (ip)
+        _swprintf(text, L"%u.%u.%u.%u", FIRST_IPADDRESS(ip), SECOND_IPADDRESS(ip),
+                  THIRD_IPADDRESS(ip), FOURTH_IPADDRESS(ip));
+    SetDlgItemTextW(hwndDlg, control, text);
+}
+
 INT_PTR
 CALLBACK
 LANStatusUiAdvancedDlg(
@@ -583,60 +596,61 @@ LANStatusUiAdvancedDlg(
     WPARAM wParam,
     LPARAM lParam)
 {
-    WCHAR szBuffer[100] = {0};
-    PROPSHEETPAGE *page;
-    LANSTATUSUI_CONTEXT * pContext;
-    DWORD dwIpAddr;
-
-
+    const UINT_PTR LeaseTimer = 1;
+    WCHAR text[100] = {0};
+    LANSTATUSUI_CONTEXT *ctx = (LANSTATUSUI_CONTEXT*)GetWindowLongPtr(hwndDlg, DWLP_USER);
     switch (uMsg)
     {
         case WM_INITDIALOG:
-            page = (PROPSHEETPAGE*)lParam;
-            pContext = (LANSTATUSUI_CONTEXT*)page->lParam;
-            SetWindowLongPtr(hwndDlg, DWLP_USER, (LONG_PTR)pContext);
-            if (pContext->DHCPEnabled)
-                LoadStringW(netshell_hInstance, IDS_ASSIGNED_DHCP, szBuffer, sizeof(szBuffer)/sizeof(WCHAR));
-            else
-                LoadStringW(netshell_hInstance, IDS_ASSIGNED_MANUAL, szBuffer, sizeof(szBuffer)/sizeof(WCHAR));
-
-            szBuffer[(sizeof(szBuffer)/sizeof(WCHAR))-1] = L'\0';
-            SendDlgItemMessageW(hwndDlg, IDC_DETAILSTYPE, WM_SETTEXT, 0, (LPARAM)szBuffer);
-
-
-            dwIpAddr = ntohl(pContext->IpAddress);
-            _swprintf(szBuffer, L"%u.%u.%u.%u", FIRST_IPADDRESS(dwIpAddr), SECOND_IPADDRESS(dwIpAddr),
-                      THIRD_IPADDRESS(dwIpAddr), FOURTH_IPADDRESS(dwIpAddr));
-            SendDlgItemMessageW(hwndDlg, IDC_DETAILSIP, WM_SETTEXT, 0, (LPARAM)szBuffer);
-
-            dwIpAddr = ntohl(pContext->SubnetMask);
-            _swprintf(szBuffer, L"%u.%u.%u.%u", FIRST_IPADDRESS(dwIpAddr), SECOND_IPADDRESS(dwIpAddr),
-                      THIRD_IPADDRESS(dwIpAddr), FOURTH_IPADDRESS(dwIpAddr));
-            SendDlgItemMessageW(hwndDlg, IDC_DETAILSSUBNET, WM_SETTEXT, 0, (LPARAM)szBuffer);
-
-            dwIpAddr = ntohl(pContext->Gateway);
-            if (dwIpAddr)
+            ctx = (LANSTATUSUI_CONTEXT*)((PROPSHEETPAGE*)lParam)->lParam;
+            SetWindowLongPtr(hwndDlg, DWLP_USER, (LONG_PTR)ctx);
+            if (ctx->DHCPEnabled && !ctx->IpAddress)
             {
-                _swprintf(szBuffer, L"%u.%u.%u.%u", FIRST_IPADDRESS(dwIpAddr), SECOND_IPADDRESS(dwIpAddr),
-                          THIRD_IPADDRESS(dwIpAddr), FOURTH_IPADDRESS(dwIpAddr));
-                SendDlgItemMessageW(hwndDlg, IDC_DETAILSGATEWAY, WM_SETTEXT, 0, (LPARAM)szBuffer);
+                LoadStringW(netshell_hInstance, IDS_STATUS_CONNECTING, text, _countof(text));
+                SetDlgItemTextW(hwndDlg, IDC_DETAILSTYPE, text);
+                SetDlgItemTextW(hwndDlg, IDC_DETAILSIP, L"");
+                SetDlgItemTextW(hwndDlg, IDC_DETAILSSUBNET, L"");
+                SetDlgItemTextW(hwndDlg, IDC_DETAILSGATEWAY, L"");
+                SetTimer(hwndDlg, LeaseTimer, 1000, NULL);
+                return TRUE;
             }
-            return TRUE;
+            break;
+        case WM_TIMER:
+        {
+            if (wParam != LeaseTimer || !ctx)
+                return FALSE;
+
+            NETCON_PROPERTIES *props;
+            if (ctx->pNet->GetProperties(&props) != S_OK)
+                return TRUE;
+            InitializePropertyDialog(ctx, props);
+            NcFreeNetconProperties(props);
+            if (ctx->DHCPEnabled && !ctx->IpAddress)
+                return TRUE;
+            KillTimer(hwndDlg, LeaseTimer);
+            break;
+        }
+        case WM_DESTROY:
+            KillTimer(hwndDlg, LeaseTimer);
+            return FALSE;
         case WM_COMMAND:
-            if (LOWORD(wParam) == IDC_DETAILS)
+            if (LOWORD(wParam) == IDC_DETAILS && ctx)
             {
-                pContext = (LANSTATUSUI_CONTEXT*)GetWindowLongPtr(hwndDlg, DWLP_USER);
-                if (pContext)
-                {
-                    DialogBoxParamW(netshell_hInstance, MAKEINTRESOURCEW(IDD_LAN_NETSTATUSDETAILS), GetParent(hwndDlg),
-                                    LANStatusUiDetailsDlg, (LPARAM)pContext);
-                }
+                DialogBoxParamW(netshell_hInstance, MAKEINTRESOURCEW(IDD_LAN_NETSTATUSDETAILS),
+                                GetParent(hwndDlg), LANStatusUiDetailsDlg, (LPARAM)ctx);
             }
-            break;
+            return FALSE;
         default:
-            break;
+            return FALSE;
     }
-    return FALSE;
+
+    LoadStringW(netshell_hInstance, ctx->DHCPEnabled ? IDS_ASSIGNED_DHCP : IDS_ASSIGNED_MANUAL,
+                text, _countof(text));
+    SetDlgItemTextW(hwndDlg, IDC_DETAILSTYPE, text);
+    SetAddressText(hwndDlg, IDC_DETAILSIP, ctx->IpAddress);
+    SetAddressText(hwndDlg, IDC_DETAILSSUBNET, ctx->SubnetMask);
+    SetAddressText(hwndDlg, IDC_DETAILSGATEWAY, ctx->Gateway);
+    return TRUE;
 }
 
 VOID

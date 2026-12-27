@@ -11,6 +11,9 @@
  */
 
 #include "precomp.h"
+#include <icmp.h>
+#include "lwip/prot/dhcp.h"
+#include "lwip/prot/iana.h"
 
 LIST_ENTRY ReassemblyListHead;
 KSPIN_LOCK ReassemblyListLock;
@@ -552,6 +555,217 @@ VOID IPDatagramReassemblyTimeout(
     TcpipReleaseSpinLockFromDpcLevel(&ReassemblyListLock);
 }
 
+static BOOLEAN IsLocalIPv4Destination(PIP_INTERFACE IF, PIP_PACKET Packet)
+{
+    PIPv4_HEADER Header = Packet->Header;
+    IPv4_RAW_ADDRESS Destination = Header->DstAddr;
+    UDP_HEADER Udp;
+    struct dhcp_msg Reply;
+
+    if (IF == Loopback)
+        return TRUE;
+
+    if (Destination == 0 ||
+        (Destination & LOOPBACK_ADDRMASK_IPv4) == (LOOPBACK_ADDRESS_IPv4 & LOOPBACK_ADDRMASK_IPv4))
+        return FALSE;
+
+    /* Preserve limited broadcast, multicast and addresses owned by this host. */
+    if (Destination == 0xFFFFFFFF ||
+        (Destination & DH2N(0xF0000000)) == DH2N(0xE0000000) ||
+        AddrLocateInterface(&Packet->DstAddr))
+        return TRUE;
+
+    /* DHCP may offer a new address even after the client installed a fallback. */
+    if (Header->Protocol != IPPROTO_UDP ||
+        (WN2H(Header->FlagsFragOfs) & (IPv4_MF_MASK | IPv4_FRAGOFS_MASK)) ||
+        Packet->TotalSize < Packet->HeaderSize + sizeof(Udp) + DHCP_OPTIONS_OFS)
+        return FALSE;
+
+    if (CopyPacketToBuffer((PCHAR)&Udp, Packet->NdisPacket,
+                           Packet->Position + Packet->HeaderSize, sizeof(Udp)) != sizeof(Udp) ||
+        Udp.SourcePort != WH2N(LWIP_IANA_PORT_DHCP_SERVER) ||
+        Udp.DestPort != WH2N(LWIP_IANA_PORT_DHCP_CLIENT) ||
+        WN2H(Udp.Length) != Packet->TotalSize - Packet->HeaderSize)
+        return FALSE;
+
+    return CopyPacketToBuffer((PCHAR)&Reply, Packet->NdisPacket,
+                              Packet->Position + Packet->HeaderSize + sizeof(Udp),
+                              DHCP_OPTIONS_OFS) == DHCP_OPTIONS_OFS &&
+           Reply.op == DHCP_BOOTREPLY && Reply.cookie == DH2N(DHCP_MAGIC_COOKIE) &&
+           Reply.yiaddr.addr == Destination && Reply.htype == LWIP_IANA_HWTYPE_ETHERNET &&
+           Reply.hlen == IEEE_802_ADDR_LENGTH && IF->AddressLength == Reply.hlen &&
+           RtlCompareMemory(Reply.chaddr, IF->Address, Reply.hlen) == Reply.hlen;
+}
+
+static BOOLEAN IsForwardableAddress(ULONG Address)
+{
+    ULONG Host = DN2H(Address);
+
+    return Host >= 0x01000000 && Host < 0xE0000000 &&
+           (Host >> 24) != 127 && (Host >> 16) != 0xA9FE;
+}
+
+static BOOLEAN ValidForwardHop(PIP_INTERFACE IF, PIP_ADDRESS NextHop)
+{
+    ULONG Local = IF->Unicast.Address.IPv4Address;
+    ULONG Mask = IF->Netmask.Address.IPv4Address;
+    ULONG Hop = NextHop->Address.IPv4Address;
+
+    return IF != Loopback && IF->Context && IF->AddressLength == IEEE_802_ADDR_LENGTH &&
+           IsForwardableAddress(Local) && IsForwardableAddress(Hop) &&
+           !((Local ^ Hop) & Mask) && (Hop & ~Mask) && (Hop | Mask) != MAXULONG;
+}
+
+static PIP_INTERFACE
+ReferenceForwardingInterface(PIP_INTERFACE In, PIP_PACKET Packet, PIP_ADDRESS NextHop,
+                             PIP_ADDRESS ReturnHop, PBOOLEAN NoRoute)
+{
+    IF_LIST_ITER(CurrentIF);
+    PIP_INTERFACE Out = NULL;
+    ULONG Source = Packet->SrcAddr.Address.IPv4Address;
+    ULONG Destination = Packet->DstAddr.Address.IPv4Address;
+    BOOLEAN Tie;
+    KIRQL OldIrql;
+
+    *NoRoute = FALSE;
+    if (!IsForwardableAddress(Source) || !IsForwardableAddress(Destination))
+        return NULL;
+
+    TcpipAcquireSpinLock(&InterfaceListLock, &OldIrql);
+    ForEachInterface(CurrentIF)
+    {
+        ULONG Local = CurrentIF->Unicast.Address.IPv4Address;
+        if (Source == Local || Destination == Local)
+            goto Done;
+    } EndFor(CurrentIF);
+
+    /* Require an unambiguous reverse path through the receiving interface. */
+    if (RouterLookup(&Packet->SrcAddr, ReturnHop, &Tie) != In || Tie ||
+        !ValidForwardHop(In, ReturnHop))
+        goto Done;
+
+    Out = RouterLookup(&Packet->DstAddr, NextHop, &Tie);
+    if (!Out)
+        *NoRoute = TRUE;
+    else if (Out == In || Tie || !ValidForwardHop(Out, NextHop) ||
+             !ExAcquireRundownProtection(&((PLAN_ADAPTER)Out->Context)->Rundown))
+        Out = NULL;
+Done:
+    TcpipReleaseSpinLock(&InterfaceListLock, OldIrql);
+    return Out;
+}
+
+/* Bound nonpaged memory held while waiting for ARP. */
+#define MAX_PENDING_FORWARDS 64
+static LONG PendingForwards;
+
+static VOID FragmentComplete(PVOID Context, PNDIS_PACKET Packet, NDIS_STATUS Status)
+{
+    FreeNdisPacket(Packet);
+    InterlockedDecrement(&PendingForwards);
+}
+
+static VOID ForwardComplete(PVOID Context, PNDIS_PACKET Packet, NDIS_STATUS Status)
+{
+    if (Status == NDIS_STATUS_SUCCESS)
+        InterlockedIncrement(&IPForwardedDatagrams);
+    FragmentComplete(Context, Packet, Status);
+}
+
+/* Each queued fragment must outlive the receive buffer even on a cold ARP lookup. */
+static BOOLEAN
+ForwardFragment(PIP_INTERFACE Out, PIP_ADDRESS NextHop, PIP_PACKET Packet,
+                UINT Offset, UINT Length, USHORT Flags)
+{
+    PNDIS_PACKET Copy;
+    PIPv4_HEADER Header;
+    PCHAR Data;
+    UINT Size = Packet->HeaderSize + Length;
+
+    if (InterlockedIncrement(&PendingForwards) > MAX_PENDING_FORWARDS ||
+        AllocatePacketWithBuffer(&Copy, NULL, Size) != NDIS_STATUS_SUCCESS)
+    {
+        InterlockedDecrement(&PendingForwards);
+        return FALSE;
+    }
+
+    GetDataPtr(Copy, 0, &Data, &Size);
+    RtlCopyMemory(Data, Packet->Header, Packet->HeaderSize);
+    if (CopyPacketToBuffer(Data + Packet->HeaderSize, Packet->NdisPacket,
+                           Packet->Position + Packet->HeaderSize + Offset, Length) == Length)
+    {
+        Header = (PIPv4_HEADER)Data;
+        Header->Ttl--;
+        Header->TotalLength = WH2N((USHORT)Size);
+        Header->FlagsFragOfs = WH2N(Flags);
+        Header->Checksum = 0;
+        Header->Checksum = (USHORT)IPv4Checksum(Header, sizeof(*Header), 0);
+        /* Count each input datagram once, even if it needs several output frames. */
+        if (NBForwardPacket(Out, NextHop, Copy,
+                            Offset ? FragmentComplete : ForwardComplete))
+            return TRUE;
+    }
+    FragmentComplete(NULL, Copy, NDIS_STATUS_FAILURE);
+    return FALSE;
+}
+
+static VOID ForwardIPv4(PIP_INTERFACE In, PIP_PACKET Packet)
+{
+    PIPv4_HEADER Header = Packet->Header;
+    PIP_INTERFACE Out;
+    USHORT Flags = WN2H(Header->FlagsFragOfs);
+    UINT Payload = Packet->TotalSize - Packet->HeaderSize;
+    UINT Mtu, Offset = 0;
+    BOOLEAN NoRoute;
+    IP_ADDRESS NextHop, ReturnHop;
+
+    /* shortcut: drop IPv4 options until forwarding supports option copy rules. */
+    if (!Packet->Directed || Packet->HeaderSize != sizeof(*Header) ||
+        (Flags & 0x8000) || ((Flags & IPv4_MF_MASK) && (Payload & 7)) ||
+        ((Flags & (IPv4_MF_MASK | IPv4_FRAGOFS_MASK)) && (!Payload || (Flags & IPv4_DF_MASK))) ||
+        (Flags & IPv4_FRAGOFS_MASK) * 8 + Packet->TotalSize > MAXUSHORT)
+        return;
+
+    Out = ReferenceForwardingInterface(In, Packet, &NextHop, &ReturnHop, &NoRoute);
+    if (!Out)
+    {
+        if (NoRoute)
+            ICMPForwardError(In, &ReturnHop, Packet, ICMP_TYPE_DEST_UNREACH, ICMP_CODE_DU_NET_UNREACH, 0);
+        return;
+    }
+
+    Mtu = Out->MTU;
+    if (Header->Ttl <= 1)
+    {
+        ICMPForwardError(In, &ReturnHop, Packet, ICMP_TYPE_TIME_EXCEEDED, ICMP_CODE_TE_TTL, 0);
+    }
+    else if (Mtu >= 68 && Packet->TotalSize > Mtu && (Flags & IPv4_DF_MASK))
+    {
+        ICMPForwardError(In, &ReturnHop, Packet, ICMP_TYPE_DEST_UNREACH, ICMP_CODE_DU_FRAG_DF_SET,
+                         (USHORT)Mtu);
+    }
+    else if (Mtu >= 68)
+    {
+        UINT MaxData = Mtu - Packet->HeaderSize;
+        do
+        {
+            UINT Length = Payload - Offset;
+            /* Refragment relative to the original datagram and preserve its MF bit. */
+            USHORT Fragment = (USHORT)(Flags + Offset / 8);
+            if (Length > MaxData)
+            {
+                Length = MaxData & ~7U;
+                Fragment |= IPv4_MF_MASK;
+            }
+            if (!ForwardFragment(Out, &NextHop, Packet, Offset, Length, Fragment))
+                break;
+            Offset += Length;
+        } while (Offset < Payload);
+    }
+
+    ExReleaseRundownProtection(&((PLAN_ADAPTER)Out->Context)->Rundown);
+}
+
 VOID IPv4Receive(PIP_INTERFACE IF, PIP_PACKET IPPacket)
 /*
  * FUNCTION: Receives an IPv4 datagram (or fragment)
@@ -561,6 +775,7 @@ VOID IPv4Receive(PIP_INTERFACE IF, PIP_PACKET IPPacket)
  */
 {
     UCHAR FirstByte;
+    USHORT TotalLength;
     ULONG BytesCopied;
 
     TI_DbgPrint(DEBUG_IP, ("Received IPv4 datagram.\n"));
@@ -580,7 +795,8 @@ VOID IPv4Receive(PIP_INTERFACE IF, PIP_PACKET IPPacket)
     IPPacket->HeaderSize = (FirstByte & 0x0F) << 2;
     TI_DbgPrint(DEBUG_IP, ("IPPacket->HeaderSize = %d\n", IPPacket->HeaderSize));
 
-    if (IPPacket->HeaderSize > IPv4_MAX_HEADER_SIZE) {
+    if (IPPacket->HeaderSize < sizeof(IPv4_HEADER) ||
+        IPPacket->HeaderSize > IPv4_MAX_HEADER_SIZE) {
         TI_DbgPrint(MIN_TRACE, ("Datagram received with incorrect header size (%d).\n",
 	      IPPacket->HeaderSize));
         /* Discard packet */
@@ -619,7 +835,11 @@ VOID IPv4Receive(PIP_INTERFACE IF, PIP_PACKET IPPacket)
         return;
     }
 
-    IPPacket->TotalSize = WN2H(((PIPv4_HEADER)IPPacket->Header)->TotalLength);
+    TotalLength = WN2H(((PIPv4_HEADER)IPPacket->Header)->TotalLength);
+    if (TotalLength < IPPacket->HeaderSize ||
+        IPPacket->Position + TotalLength > IPPacket->TotalSize)
+        return;
+    IPPacket->TotalSize = TotalLength;
 
     AddrInitIPv4(&IPPacket->SrcAddr, ((PIPv4_HEADER)IPPacket->Header)->SrcAddr);
     AddrInitIPv4(&IPPacket->DstAddr, ((PIPv4_HEADER)IPPacket->Header)->DstAddr);
@@ -627,10 +847,14 @@ VOID IPv4Receive(PIP_INTERFACE IF, PIP_PACKET IPPacket)
     TI_DbgPrint(MID_TRACE,("IPPacket->Position = %d\n",
                            IPPacket->Position));
 
-    /* FIXME: Possibly forward packets with multicast addresses */
+    /* Only locally delivered datagrams belong in the reassembly queue. */
+    if (!IsLocalIPv4Destination(IF, IPPacket))
+    {
+        if (IPForwardingEnabled)
+            ForwardIPv4(IF, IPPacket);
+        return;
+    }
 
-    /* FIXME: Should we allow packets to be received on the wrong interface? */
-    /* XXX Find out if this packet is destined for us */
     ProcessFragment(IF, IPPacket);
 }
 

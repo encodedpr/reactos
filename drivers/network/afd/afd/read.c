@@ -349,85 +349,51 @@ SatisfyPacketRecvRequest( PAFD_FCB FCB, PIRP Irp,
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation( Irp );
     PAFD_RECV_INFO RecvReq =
     GetLockedData(Irp, IrpSp);
-    UINT BytesToCopy = 0, BytesAvailable = DatagramRecv->Len, AddrLen = 0;
-    PAFD_MAPBUF Map;
+    UINT i, Count = RecvReq->BufferCount;
     BOOLEAN ExtraBuffers = CheckUnlockExtraBuffers(FCB, IrpSp);
+    PAFD_MAPBUF Map = (PAFD_MAPBUF)(RecvReq->BufferArray + Count +
+                                    (ExtraBuffers ? EXTRA_LOCK_BUFFERS : 0));
 
-    Map = (PAFD_MAPBUF)(RecvReq->BufferArray +
-                        RecvReq->BufferCount +
-                        (ExtraBuffers ? EXTRA_LOCK_BUFFERS : 0));
-
-    BytesToCopy = MIN( RecvReq->BufferArray[0].len, BytesAvailable );
-
-    AFD_DbgPrint(MID_TRACE,("BytesToCopy: %u len %u\n", BytesToCopy,
-                            RecvReq->BufferArray[0].len));
-
-    if( Map[0].Mdl ) {
-        /* Copy the address */
-        if( ExtraBuffers && Map[1].Mdl && Map[2].Mdl ) {
-            AFD_DbgPrint(MID_TRACE,("Checking TAAddressCount\n"));
-
-            if( DatagramRecv->Address->TAAddressCount != 1 ) {
-                AFD_DbgPrint
-                (MIN_TRACE,
-                 ("Wierd address count %d\n",
-                  DatagramRecv->Address->TAAddressCount));
-            }
-
-            AFD_DbgPrint(MID_TRACE,("Computing addr len\n"));
-
-            AddrLen = MIN(DatagramRecv->Address->Address->AddressLength +
-                          sizeof(USHORT),
-                          RecvReq->BufferArray[1].len);
-
-            AFD_DbgPrint(MID_TRACE,("Copying %u bytes of address\n", AddrLen));
-
-            Map[1].BufferAddress = MmMapLockedPages( Map[1].Mdl, KernelMode );
-
-            AFD_DbgPrint(MID_TRACE,("Done mapping, copying address\n"));
-
-            RtlCopyMemory( Map[1].BufferAddress,
-                          &DatagramRecv->Address->Address->AddressType,
-                          AddrLen );
-
-            MmUnmapLockedPages( Map[1].BufferAddress, Map[1].Mdl );
-
-            AFD_DbgPrint(MID_TRACE,("Copying address len\n"));
-
-            Map[2].BufferAddress = MmMapLockedPages( Map[2].Mdl, KernelMode );
-            *((PINT)Map[2].BufferAddress) = AddrLen;
-            MmUnmapLockedPages( Map[2].BufferAddress, Map[2].Mdl );
+    *TotalBytesCopied = 0;
+    /* recvfrom stores its address and length after all payload buffers. */
+    if (ExtraBuffers && Map[Count].Mdl && Map[Count + 1].Mdl)
+    {
+        PVOID Address = MmGetSystemAddressForMdlSafe(Map[Count].Mdl, NormalPagePriority);
+        PINT Length = MmGetSystemAddressForMdlSafe(Map[Count + 1].Mdl, NormalPagePriority);
+        if (!Address || !Length)
+        {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Done;
         }
 
-        AFD_DbgPrint(MID_TRACE,("Mapping data buffer pages\n"));
-
-        Map[0].BufferAddress = MmMapLockedPages( Map[0].Mdl, KernelMode );
-
-        AFD_DbgPrint(MID_TRACE,("Buffer %d: %p:%u\n",
-                                0,
-                                Map[0].BufferAddress,
-                                BytesToCopy));
-
-        RtlCopyMemory( Map[0].BufferAddress,
-                      DatagramRecv->Buffer,
-                      BytesToCopy );
-
-        MmUnmapLockedPages( Map[0].BufferAddress, Map[0].Mdl );
-
-        *TotalBytesCopied = BytesToCopy;
+        UINT AddressBytes = MIN(DatagramRecv->Address->Address->AddressLength + sizeof(USHORT),
+                                RecvReq->BufferArray[Count].len);
+        RtlCopyMemory(Address, &DatagramRecv->Address->Address->AddressType, AddressBytes);
+        *Length = AddressBytes;
     }
 
-    if (*TotalBytesCopied == DatagramRecv->Len)
+    for (i = 0; i < Count && *TotalBytesCopied < DatagramRecv->Len; ++i)
     {
-        /* We copied the whole datagram */
-        Status = Irp->IoStatus.Status = STATUS_SUCCESS;
-    }
-    else
-    {
-        /* We only copied part of the datagram */
-        Status = Irp->IoStatus.Status = STATUS_BUFFER_OVERFLOW;
+        UINT Length = MIN(RecvReq->BufferArray[i].len, DatagramRecv->Len - *TotalBytesCopied);
+        PVOID Data;
+        if (!Length)
+            continue;
+
+        Data = MmGetSystemAddressForMdlSafe(Map[i].Mdl, NormalPagePriority);
+        if (!Data)
+        {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Done;
+        }
+        RtlCopyMemory(Data, (PUCHAR)DatagramRecv->Buffer + *TotalBytesCopied, Length);
+        *TotalBytesCopied += Length;
     }
 
+    if (*TotalBytesCopied != DatagramRecv->Len)
+        Status = STATUS_BUFFER_OVERFLOW;
+
+Done:
+    Irp->IoStatus.Status = Status;
     Irp->IoStatus.Information = *TotalBytesCopied;
 
     if (!(RecvReq->TdiFlags & TDI_RECEIVE_PEEK))

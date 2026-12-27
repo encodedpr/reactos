@@ -78,9 +78,10 @@ PNEIGHBOR_CACHE_ENTRY NBAddNeighbor(
     UINT EventTimer);
 
 VOID NBUpdateNeighbor(
-    PNEIGHBOR_CACHE_ENTRY NCE,
+    PIP_INTERFACE Interface,
+    PIP_ADDRESS Address,
     PVOID LinkAddress,
-    UCHAR State);
+    BOOLEAN ExistingOnly);
 
 PNEIGHBOR_CACHE_ENTRY NBLocateNeighbor(
     PIP_ADDRESS Address,
@@ -90,6 +91,12 @@ PNEIGHBOR_CACHE_ENTRY NBFindOrCreateNeighbor(
     PIP_INTERFACE Interface,
     PIP_ADDRESS Address,
     BOOLEAN NoTimeout);
+
+BOOLEAN NBForwardPacket(
+    PIP_INTERFACE Interface,
+    PIP_ADDRESS Address,
+    PNDIS_PACKET Packet,
+    PNEIGHBOR_PACKET_COMPLETE Complete);
 
 BOOLEAN NBQueuePacket(
     PNEIGHBOR_CACHE_ENTRY NCE,
@@ -105,6 +112,7 @@ ULONG NBCopyNeighbors(
     PIPARP_ENTRY ArpTable);
 
 VOID NBResetNeighborTimeout(
+    PIP_INTERFACE Interface,
     PIP_ADDRESS Address);
 
 VOID NBDestroyNeighborsForInterface(PIP_INTERFACE Interface);

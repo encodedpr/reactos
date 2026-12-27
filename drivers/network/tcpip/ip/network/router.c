@@ -13,6 +13,7 @@
  */
 
 #include "precomp.h"
+#include <ipifcons.h>
 
 LIST_ENTRY FIBListHead;
 KSPIN_LOCK FIBLock;
@@ -44,33 +45,6 @@ ProcessAutoMetric(
         return 50;
 }
 
-
-VOID
-RouterDumpRoutes(VOID)
-{
-    PLIST_ENTRY CurrentEntry;
-    PLIST_ENTRY NextEntry;
-    PFIB_ENTRY Current;
-    PNEIGHBOR_CACHE_ENTRY NCE;
-
-    TI_DbgPrint(DEBUG_ROUTER,("Dumping Routes\n"));
-
-    CurrentEntry = FIBListHead.Flink;
-    while (CurrentEntry != &FIBListHead) {
-        NextEntry = CurrentEntry->Flink;
-	Current = CONTAINING_RECORD(CurrentEntry, FIB_ENTRY, ListEntry);
-
-        NCE   = Current->Router;
-
-	TI_DbgPrint(DEBUG_ROUTER,("Examining FIBE %x\n", Current));
-	TI_DbgPrint(DEBUG_ROUTER,("... NetworkAddress %s\n", A2S(&Current->NetworkAddress)));
-	TI_DbgPrint(DEBUG_ROUTER,("... NCE->Address . %s\n", A2S(&NCE->Address)));
-
-	CurrentEntry = NextEntry;
-    }
-
-    TI_DbgPrint(DEBUG_ROUTER,("Dumping Routes ... Done\n"));
-}
 
 VOID FreeFIB(
     PVOID Object)
@@ -128,244 +102,161 @@ VOID DestroyFIBEs(
 }
 
 
-UINT CountFIBs(PIP_INTERFACE IF) {
-    UINT FibCount = 0;
-    PLIST_ENTRY CurrentEntry;
-    PLIST_ENTRY NextEntry;
-    PFIB_ENTRY Current;
-
-    CurrentEntry = FIBListHead.Flink;
-    while (CurrentEntry != &FIBListHead) {
-        NextEntry = CurrentEntry->Flink;
-        Current = CONTAINING_RECORD(CurrentEntry, FIB_ENTRY, ListEntry);
-        if (Current->Router->Interface == IF)
-	    FibCount++;
-        CurrentEntry = NextEntry;
-    }
-
-    return FibCount;
-}
-
-
-UINT CopyFIBs( PIP_INTERFACE IF, PFIB_ENTRY Target ) {
-    UINT FibCount = 0;
-    PLIST_ENTRY CurrentEntry;
-    PLIST_ENTRY NextEntry;
-    PFIB_ENTRY Current;
-
-    CurrentEntry = FIBListHead.Flink;
-    while (CurrentEntry != &FIBListHead) {
-        NextEntry = CurrentEntry->Flink;
-	Current = CONTAINING_RECORD(CurrentEntry, FIB_ENTRY, ListEntry);
-        if (Current->Router->Interface == IF)
-        {
-	    Target[FibCount] = *Current;
-	    FibCount++;
-        }
-        CurrentEntry = NextEntry;
-    }
-
-    return FibCount;
-}
-
-
-UINT CommonPrefixLength(
-    PIP_ADDRESS Address1,
-    PIP_ADDRESS Address2)
-/*
- * FUNCTION: Computes the length of the longest prefix common to two addresses
- * ARGUMENTS:
- *     Address1 = Pointer to first address
- *     Address2 = Pointer to second address
- * NOTES:
- *     The two addresses must be of the same type
- * RETURNS:
- *     Length of longest common prefix
- */
+UINT CopyFIBs(PIP_INTERFACE IF, PFIB_ENTRY Target, UINT Capacity)
 {
-    PUCHAR Addr1, Addr2;
-    UINT Size;
-    UINT i, j;
-    UINT Bitmask;
-
-    TI_DbgPrint(DEBUG_ROUTER, ("Called. Address1 (0x%X)  Address2 (0x%X).\n", Address1, Address2));
-
-    /*TI_DbgPrint(DEBUG_ROUTER, ("Target  (%s) \n", A2S(Address1)));*/
-    /*TI_DbgPrint(DEBUG_ROUTER, ("Adapter (%s).\n", A2S(Address2)));*/
-
-    if (Address1->Type == IP_ADDRESS_V4)
-        Size = sizeof(IPv4_RAW_ADDRESS);
-    else
-        Size = sizeof(IPv6_RAW_ADDRESS);
-
-    Addr1 = (PUCHAR)&Address1->Address.IPv4Address;
-    Addr2 = (PUCHAR)&Address2->Address.IPv4Address;
-
-    /* Find first non-matching byte */
-    for (i = 0; i < Size && Addr1[i] == Addr2[i]; i++);
-    if( i == Size ) return 8 * i;
-
-    /* Find first non-matching bit */
-    Bitmask = 0x80;
-    for (j = 0; (Addr1[i] & Bitmask) == (Addr2[i] & Bitmask); j++)
-        Bitmask >>= 1;
-
-    TI_DbgPrint(DEBUG_ROUTER, ("Returning %d\n", 8 * i + j));
-
-    return 8 * i + j;
-}
-
-
-PFIB_ENTRY RouterAddRoute(
-    PIP_ADDRESS NetworkAddress,
-    PIP_ADDRESS Netmask,
-    PNEIGHBOR_CACHE_ENTRY Router,
-    UINT Metric)
-/*
- * FUNCTION: Adds a route to the Forward Information Base (FIB)
- * ARGUMENTS:
- *     NetworkAddress = Pointer to address of network
- *     Netmask        = Pointer to netmask of network
- *     Router         = Pointer to NCE of router to use
- *     Metric         = Cost of this route
- * RETURNS:
- *     Pointer to FIB entry if the route was added, NULL if not
- * NOTES:
- *     The FIB entry references the NetworkAddress, Netmask and
- *     the NCE of the router. The caller is responsible for providing
- *     these references
- */
-{
-    PFIB_ENTRY FIBE;
-
-    TI_DbgPrint(DEBUG_ROUTER, ("Called. NetworkAddress (0x%X)  Netmask (0x%X) "
-        "Router (0x%X)  Metric (%d).\n", NetworkAddress, Netmask, Router, Metric));
-
-    TI_DbgPrint(DEBUG_ROUTER, ("NetworkAddress (%s)  Netmask (%s)  Router (%s).\n",
-			       A2S(NetworkAddress),
-			       A2S(Netmask),
-			       A2S(&Router->Address)));
-
-    FIBE = ExAllocatePoolWithTag(NonPagedPool, sizeof(FIB_ENTRY), FIB_TAG);
-    if (!FIBE) {
-        TI_DbgPrint(MIN_TRACE, ("Insufficient resources.\n"));
-        return NULL;
-    }
-
-    RtlCopyMemory( &FIBE->NetworkAddress, NetworkAddress,
-		   sizeof(FIBE->NetworkAddress) );
-    RtlCopyMemory( &FIBE->Netmask, Netmask,
-		   sizeof(FIBE->Netmask) );
-    FIBE->Router         = Router;
-    FIBE->Metric         = Metric;
-
-    /* Add FIB to the forward information base */
-    TcpipInterlockedInsertTailList(&FIBListHead, &FIBE->ListEntry, &FIBLock);
-
-    return FIBE;
-}
-
-
-PNEIGHBOR_CACHE_ENTRY RouterGetRoute(PIP_ADDRESS Destination)
-/*
- * FUNCTION: Finds a router to use to get to Destination
- * ARGUMENTS:
- *     Destination = Pointer to destination address (NULL means don't care)
- * RETURNS:
- *     Pointer to NCE for router, NULL if none was found
- * NOTES:
- *     If found the NCE is referenced
- */
-{
+    UINT Count = 0;
+    PLIST_ENTRY Link;
     KIRQL OldIrql;
-    PLIST_ENTRY CurrentEntry;
-    PLIST_ENTRY NextEntry;
-    PFIB_ENTRY Current;
-    UCHAR State;
-    UINT Length, BestLength = 0, MaskLength;
-    PNEIGHBOR_CACHE_ENTRY NCE, BestNCE = NULL;
-
-    TI_DbgPrint(DEBUG_ROUTER, ("Called. Destination (0x%X)\n", Destination));
-
-    TI_DbgPrint(DEBUG_ROUTER, ("Destination (%s)\n", A2S(Destination)));
 
     TcpipAcquireSpinLock(&FIBLock, &OldIrql);
-
-    CurrentEntry = FIBListHead.Flink;
-    while (CurrentEntry != &FIBListHead) {
-        NextEntry = CurrentEntry->Flink;
-	    Current = CONTAINING_RECORD(CurrentEntry, FIB_ENTRY, ListEntry);
-
-        NCE   = Current->Router;
-        State = NCE->State;
-
-	Length = CommonPrefixLength(Destination, &Current->NetworkAddress);
-	MaskLength = AddrCountPrefixBits(&Current->Netmask);
-
-	TI_DbgPrint(DEBUG_ROUTER,("This-Route: %s (Sharing %d bits)\n",
-				  A2S(&NCE->Address), Length));
-
-	if(Length >= MaskLength && (Length > BestLength || !BestNCE) &&
-           ((!(State & NUD_STALE) && !(State & NUD_INCOMPLETE)) || !BestNCE)) {
-	    /* This seems to be a better router */
-	    BestNCE    = NCE;
-	    BestLength = Length;
-	    TI_DbgPrint(DEBUG_ROUTER,("Route selected\n"));
-	}
-
-        CurrentEntry = NextEntry;
+    for (Link = FIBListHead.Flink; Link != &FIBListHead; Link = Link->Flink)
+    {
+        PFIB_ENTRY Entry = CONTAINING_RECORD(Link, FIB_ENTRY, ListEntry);
+        if (Entry->Interface != IF)
+            continue;
+        if (Target)
+        {
+            if (Count == Capacity)
+                break;
+            Target[Count] = *Entry;
+        }
+        Count++;
     }
-
     TcpipReleaseSpinLock(&FIBLock, OldIrql);
+    return Count;
+}
 
-    if( BestNCE ) {
-	TI_DbgPrint(DEBUG_ROUTER,("Routing to %s\n", A2S(&BestNCE->Address)));
-    } else {
-	TI_DbgPrint(DEBUG_ROUTER,("Packet won't be routed\n"));
+/* Called with FIBLock held. */
+static PFIB_ENTRY
+FindRoute(PIP_ADDRESS Network, PIP_ADDRESS Netmask, PIP_ADDRESS Gateway, PIP_INTERFACE Interface)
+{
+    PLIST_ENTRY Link;
+    for (Link = FIBListHead.Flink; Link != &FIBListHead; Link = Link->Flink)
+    {
+        PFIB_ENTRY Entry = CONTAINING_RECORD(Link, FIB_ENTRY, ListEntry);
+        if (Entry->Interface == Interface && AddrIsEqual(Network, &Entry->NetworkAddress) &&
+            AddrIsEqual(Netmask, &Entry->Netmask) && AddrIsEqual(Gateway, &Entry->Gateway))
+            return Entry;
+    }
+    return NULL;
+}
+
+BOOLEAN RouterAddRoute(PIP_ADDRESS NetworkAddress, PIP_ADDRESS Netmask,
+                       PIP_ADDRESS Gateway, PIP_INTERFACE Interface, UINT Metric)
+{
+    ULONG HostBits = ~DN2H(Netmask->Address.IPv4Address);
+    PFIB_ENTRY Entry;
+    KIRQL OldIrql, FibIrql;
+    BOOLEAN Added = FALSE;
+    PLIST_ENTRY Link;
+
+    if ((HostBits & (HostBits + 1)) ||
+        (NetworkAddress->Address.IPv4Address & ~Netmask->Address.IPv4Address))
+        return FALSE;
+
+    Entry = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Entry), FIB_TAG);
+    if (!Entry)
+        return FALSE;
+
+    /* Don't publish a route after IPUnregisterInterface has removed the adapter. */
+    TcpipAcquireSpinLock(&InterfaceListLock, &OldIrql);
+    for (Link = InterfaceListHead.Flink; Link != &InterfaceListHead; Link = Link->Flink)
+    {
+        ULONG Mask, Local, Hop;
+        if (CONTAINING_RECORD(Link, IP_INTERFACE, ListEntry) != Interface)
+            continue;
+
+        Mask = Interface->Netmask.Address.IPv4Address;
+        Local = Interface->Unicast.Address.IPv4Address;
+        if (!Mask || !Local)
+            break;
+        if (Gateway)
+        {
+            Hop = Gateway->Address.IPv4Address;
+            if (Hop == Local || ((Hop ^ Local) & Mask) ||
+                !(Hop & ~Mask) || (Hop | Mask) == MAXULONG)
+                break;
+        }
+        else
+            Gateway = &Interface->Unicast;
+
+        Entry->NetworkAddress = *NetworkAddress;
+        Entry->Netmask = *Netmask;
+        Entry->Gateway = *Gateway;
+        Entry->Interface = Interface;
+        Entry->Metric = Metric ? Metric : ProcessAutoMetric(Interface);
+
+        TcpipAcquireSpinLock(&FIBLock, &FibIrql);
+        if (!FindRoute(NetworkAddress, Netmask, Gateway, Interface))
+        {
+            InsertTailList(&FIBListHead, &Entry->ListEntry);
+            Added = TRUE;
+        }
+        TcpipReleaseSpinLock(&FIBLock, FibIrql);
+        break;
+    }
+    TcpipReleaseSpinLock(&InterfaceListLock, OldIrql);
+    if (!Added)
+        FreeFIB(Entry);
+    return Added;
+}
+
+/* Prefer the longest matching prefix, then the lowest route metric.
+ * Forwarding callers hold InterfaceListLock until they acquire adapter rundown. */
+PIP_INTERFACE RouterLookup(PIP_ADDRESS Destination, PIP_ADDRESS NextHop, PBOOLEAN Ambiguous)
+{
+    PFIB_ENTRY Best = NULL;
+    PIP_INTERFACE Interface = NULL;
+    PLIST_ENTRY Link;
+    ULONG BestMask = 0;
+    KIRQL OldIrql;
+
+    if (Ambiguous)
+        *Ambiguous = FALSE;
+    TcpipAcquireSpinLock(&FIBLock, &OldIrql);
+    for (Link = FIBListHead.Flink; Link != &FIBListHead; Link = Link->Flink)
+    {
+        PFIB_ENTRY Entry = CONTAINING_RECORD(Link, FIB_ENTRY, ListEntry);
+        ULONG Mask = Entry->Netmask.Address.IPv4Address;
+        ULONG Status;
+        PIP_INTERFACE IF = Entry->Interface;
+        if ((Destination->Address.IPv4Address & Mask) != Entry->NetworkAddress.Address.IPv4Address)
+            continue;
+        GetInterfaceConnectionStatus(IF, &Status);
+        if (Status != MIB_IF_OPER_STATUS_OPERATIONAL || !IF->Netmask.Address.IPv4Address ||
+            ((Entry->Gateway.Address.IPv4Address ^ IF->Unicast.Address.IPv4Address) &
+             IF->Netmask.Address.IPv4Address))
+            continue;
+
+        Mask = DN2H(Mask);
+        if (!Best || Mask > BestMask || (Mask == BestMask && Entry->Metric < Best->Metric))
+        {
+            Best = Entry;
+            BestMask = Mask;
+            if (Ambiguous)
+                *Ambiguous = FALSE;
+        }
+        else if (Ambiguous && Mask == BestMask && Entry->Metric == Best->Metric)
+            *Ambiguous = TRUE;
     }
 
-    return BestNCE;
+    if (Best)
+    {
+        Interface = Best->Interface;
+        *NextHop = AddrIsEqual(&Best->Gateway, &Interface->Unicast) ? *Destination : Best->Gateway;
+    }
+    TcpipReleaseSpinLock(&FIBLock, OldIrql);
+    return Interface;
 }
 
 PNEIGHBOR_CACHE_ENTRY RouteGetRouteToDestination(PIP_ADDRESS Destination)
-/*
- * FUNCTION: Locates an RCN describing a route to a destination address
- * ARGUMENTS:
- *     Destination = Pointer to destination address to find route to
- *     RCN         = Address of pointer to an RCN
- * RETURNS:
- *     Status of operation
- * NOTES:
- *     The RCN is referenced for the caller. The caller is responsible
- *     for dereferencing it after use
- */
 {
-    PNEIGHBOR_CACHE_ENTRY NCE = NULL;
-    PIP_INTERFACE Interface;
+    IP_ADDRESS NextHop = *Destination;
+    PIP_INTERFACE Interface = FindOnLinkInterface(Destination);
 
-    TI_DbgPrint(DEBUG_RCACHE, ("Called. Destination (0x%X)\n", Destination));
-
-    TI_DbgPrint(DEBUG_RCACHE, ("Destination (%s)\n", A2S(Destination)));
-
-#if 0
-    TI_DbgPrint(MIN_TRACE, ("Displaying tree (before).\n"));
-    PrintTree(RouteCache);
-#endif
-
-    /* Check if the destination is on-link */
-    Interface = FindOnLinkInterface(Destination);
-    if (Interface) {
-	/* The destination address is on-link. Check our neighbor cache */
-	NCE = NBFindOrCreateNeighbor(Interface, Destination, FALSE);
-    } else {
-	/* Destination is not on any subnets we're on. Find a router to use */
-	NCE = RouterGetRoute(Destination);
-    }
-
-    if( NCE )
-	TI_DbgPrint(DEBUG_ROUTER,("Interface->MTU: %d\n", NCE->Interface->MTU));
-
-    return NCE;
+    if (!Interface)
+        Interface = RouterLookup(Destination, &NextHop, NULL);
+    return Interface ? NBFindOrCreateNeighbor(Interface, &NextHop, FALSE) : NULL;
 }
 
 VOID RouterRemoveRoutesForInterface(PIP_INTERFACE Interface)
@@ -382,7 +273,7 @@ VOID RouterRemoveRoutesForInterface(PIP_INTERFACE Interface)
         NextEntry = CurrentEntry->Flink;
         Current = CONTAINING_RECORD(CurrentEntry, FIB_ENTRY, ListEntry);
 
-        if (Interface == Current->Router->Interface)
+        if (Interface == Current->Interface)
             DestroyFIBE(Current);
 
         CurrentEntry = NextEntry;
@@ -391,121 +282,19 @@ VOID RouterRemoveRoutesForInterface(PIP_INTERFACE Interface)
     TcpipReleaseSpinLock(&FIBLock, OldIrql);
 }
 
-NTSTATUS RouterRemoveRoute(PIP_ADDRESS Target, PIP_ADDRESS Router)
-/*
- * FUNCTION: Removes a route from the Forward Information Base (FIB)
- * ARGUMENTS:
- *     Target: The machine or network targeted by the route
- *     Router: The router used to pass the packet to the destination
- *
- * Searches the FIB and removes a route matching the indicated parameters.
- */
+NTSTATUS RouterRemoveRoute(PIP_ADDRESS Target, PIP_ADDRESS Netmask,
+                           PIP_ADDRESS Gateway, PIP_INTERFACE Interface)
 {
+    PFIB_ENTRY Entry;
     KIRQL OldIrql;
-    PLIST_ENTRY CurrentEntry;
-    PLIST_ENTRY NextEntry;
-    PFIB_ENTRY Current;
-    BOOLEAN Found = FALSE;
-    PNEIGHBOR_CACHE_ENTRY NCE;
-
-    TI_DbgPrint(DEBUG_ROUTER, ("Called\n"));
-    TI_DbgPrint(DEBUG_ROUTER, ("Deleting Route From: %s\n", A2S(Router)));
-    TI_DbgPrint(DEBUG_ROUTER, ("                 To: %s\n", A2S(Target)));
 
     TcpipAcquireSpinLock(&FIBLock, &OldIrql);
-
-    RouterDumpRoutes();
-
-    CurrentEntry = FIBListHead.Flink;
-    while (CurrentEntry != &FIBListHead) {
-        NextEntry = CurrentEntry->Flink;
-	Current = CONTAINING_RECORD(CurrentEntry, FIB_ENTRY, ListEntry);
-
-        NCE   = Current->Router;
-
-	if( AddrIsEqual( &Current->NetworkAddress, Target ) &&
-	    AddrIsEqual( &NCE->Address, Router ) ) {
-	    Found = TRUE;
-	    break;
-	}
-
-	Current = NULL;
-        CurrentEntry = NextEntry;
-    }
-
-    if( Found ) {
-        TI_DbgPrint(DEBUG_ROUTER, ("Deleting route\n"));
-        DestroyFIBE( Current );
-    }
-
-    RouterDumpRoutes();
-
+    Entry = FindRoute(Target, Netmask, Gateway, Interface);
+    if (Entry)
+        DestroyFIBE(Entry);
     TcpipReleaseSpinLock(&FIBLock, OldIrql);
-
-    TI_DbgPrint(DEBUG_ROUTER, ("Leaving\n"));
-
-    return Found ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    return Entry ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 }
-
-
-PFIB_ENTRY RouterCreateRoute(
-    PIP_ADDRESS NetworkAddress,
-    PIP_ADDRESS Netmask,
-    PIP_ADDRESS RouterAddress,
-    PIP_INTERFACE Interface)
-/*
- * FUNCTION: Creates a route with IPv4 addresses as parameters
- * ARGUMENTS:
- *     NetworkAddress = Address of network
- *     Netmask        = Netmask of network
- *     RouterAddress  = Address of router to use
- *     Interface      = Network interface
- * RETURNS:
- *     Pointer to FIB entry if the route was created, NULL if not.
- *     The FIB entry references the NTE. The caller is responsible
- *     for providing this reference
- */
-{
-    KIRQL OldIrql;
-    PLIST_ENTRY CurrentEntry;
-    PLIST_ENTRY NextEntry;
-    PFIB_ENTRY Current;
-    PNEIGHBOR_CACHE_ENTRY NCE;
-
-    TcpipAcquireSpinLock(&FIBLock, &OldIrql);
-
-    CurrentEntry = FIBListHead.Flink;
-    while (CurrentEntry != &FIBListHead) {
-        NextEntry = CurrentEntry->Flink;
-        Current = CONTAINING_RECORD(CurrentEntry, FIB_ENTRY, ListEntry);
-
-        NCE   = Current->Router;
-
-        if(AddrIsEqual(NetworkAddress, &Current->NetworkAddress) &&
-           AddrIsEqual(Netmask, &Current->Netmask) &&
-           NCE->Interface == Interface)
-        {
-            TI_DbgPrint(DEBUG_ROUTER,("Attempting to add duplicate route to %s\n", A2S(NetworkAddress)));
-            TcpipReleaseSpinLock(&FIBLock, OldIrql);
-            return NULL;
-        }
-
-        CurrentEntry = NextEntry;
-    }
-
-    TcpipReleaseSpinLock(&FIBLock, OldIrql);
-
-    /* The NCE references RouterAddress. The NCE is referenced for us */
-    NCE = NBFindOrCreateNeighbor(Interface, RouterAddress, TRUE);
-
-    if (!NCE) {
-        /* Not enough free resources */
-        return NULL;
-    }
-
-    return RouterAddRoute(NetworkAddress, Netmask, NCE, ProcessAutoMetric(Interface));
-}
-
 
 NTSTATUS RouterStartup(
     VOID)

@@ -178,7 +178,9 @@ dispatch(HANDLE hStopEvent)
             if (ip && (l->handler != got_one ||
                         !ip->dead)) {
                 DH_DbgPrint(MID_TRACE,("Handling %x\n", l));
+                /* All adapters share DhcpSocket. got_one selects the NIC by chaddr. */
                 (*(l->handler))(l);
+                break;
             }
         }
     } while (1);
@@ -210,22 +212,10 @@ got_one(struct protocol *l)
 
     if ((result = receive_packet(ip, u.packbuf, sizeof(u), &from,
                                  &hfrom)) == -1) {
-        warning("receive_packet failed on %s: %d", ip->name,
-                WSAGetLastError());
-        ip->errors++;
-        if (ip->errors > 20) {
-            /* our interface has gone away. */
-            warning("Interface %s no longer appears valid.",
-                    ip->name);
-            ip->dead = 1;
-            closesocket(l->fd);
-            remove_protocol(l);
-            adapter = AdapterFindInfo(ip);
-            if (adapter) {
-                RemoveEntryList(&adapter->ListEntry);
-                free(adapter);
-            }
-        }
+        int Error = WSAGetLastError();
+        /* A shared socket error cannot identify a disconnected adapter. */
+        if (Error != WSAEWOULDBLOCK)
+            warning("receive_packet failed on %s: %d", ip->name, Error);
         return;
     }
     if (result == 0)
@@ -404,7 +394,9 @@ remove_protocol(struct protocol *proto)
             else
                 protocols = p->next;
             free(p);
+            return;
         }
+        prev = p;
     }
 }
 

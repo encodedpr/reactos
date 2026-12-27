@@ -94,7 +94,8 @@ NDIS_STATUS
 GetPacketTypeFromHeaderBuffer(PLAN_ADAPTER Adapter,
                               PVOID HeaderBuffer,
                               ULONG HeaderBufferSize,
-                              PULONG PacketType)
+                              PULONG PacketType,
+                              PBOOLEAN Directed)
 {
     PETH_HEADER EthHeader = HeaderBuffer;
 
@@ -114,6 +115,8 @@ GetPacketTypeFromHeaderBuffer(PLAN_ADAPTER Adapter,
                See RFC 1122, section 2.3.3 for more information */
 
             *PacketType = EthHeader->EType;
+            *Directed = RtlCompareMemory(EthHeader->DstAddr, Adapter->HWAddress,
+                                         IEEE_802_ADDR_LENGTH) == IEEE_802_ADDR_LENGTH;
             break;
 
         default:
@@ -132,7 +135,8 @@ GetPacketTypeFromHeaderBuffer(PLAN_ADAPTER Adapter,
 NDIS_STATUS
 GetPacketTypeFromNdisPacket(PLAN_ADAPTER Adapter,
                             PNDIS_PACKET NdisPacket,
-                            PULONG PacketType)
+                            PULONG PacketType,
+                            PBOOLEAN Directed)
 {
     PVOID HeaderBuffer;
     ULONG BytesCopied;
@@ -160,7 +164,8 @@ GetPacketTypeFromNdisPacket(PLAN_ADAPTER Adapter,
     Status = GetPacketTypeFromHeaderBuffer(Adapter,
                                            HeaderBuffer,
                                            BytesCopied,
-                                           PacketType);
+                                           PacketType,
+                                           Directed);
 
     ExFreePoolWithTag(HeaderBuffer, HEADER_TAG);
 
@@ -334,6 +339,7 @@ VOID LanReceiveWorker( PVOID Context ) {
     {
         /* Packet type is precomputed */
         PacketType = PC(IPPacket.NdisPacket)->PacketType;
+        IPPacket.Directed = PC(IPPacket.NdisPacket)->Directed;
 
         /* Data is at position 0 */
         IPPacket.Position = 0;
@@ -346,10 +352,12 @@ VOID LanReceiveWorker( PVOID Context ) {
         /* Determine packet type from media header */
         if (GetPacketTypeFromNdisPacket(Adapter,
                                         IPPacket.NdisPacket,
-                                        &PacketType) != NDIS_STATUS_SUCCESS)
+                                        &PacketType,
+                                        &IPPacket.Directed) != NDIS_STATUS_SUCCESS)
         {
             /* Bad packet */
             IPPacket.Free(&IPPacket);
+            ExReleaseRundownProtection(&Adapter->Rundown);
             return;
         }
 
@@ -383,9 +391,10 @@ VOID LanReceiveWorker( PVOID Context ) {
             IPPacket.Free(&IPPacket);
             break;
     }
+    ExReleaseRundownProtection(&Adapter->Rundown);
 }
 
-VOID LanSubmitReceiveWork(
+BOOLEAN LanSubmitReceiveWork(
     NDIS_HANDLE BindingContext,
     PNDIS_PACKET Packet,
     UINT BytesTransferred,
@@ -396,15 +405,21 @@ VOID LanSubmitReceiveWork(
 
     TI_DbgPrint(DEBUG_DATALINK,("called\n"));
 
-    if (!WQItem) return;
+    if (!WQItem) return FALSE;
 
     WQItem->Packet = Packet;
     WQItem->Adapter = Adapter;
     WQItem->BytesTransferred = BytesTransferred;
     WQItem->LegacyReceive = LegacyReceive;
 
-    if (!ChewCreate( LanReceiveWorker, WQItem ))
-        ExFreePoolWithTag(WQItem, WQ_CONTEXT_TAG);
+    if (ExAcquireRundownProtection(&Adapter->Rundown))
+    {
+        if (ChewCreate(LanReceiveWorker, WQItem))
+            return TRUE;
+        ExReleaseRundownProtection(&Adapter->Rundown);
+    }
+    ExFreePoolWithTag(WQItem, WQ_CONTEXT_TAG);
+    return FALSE;
 }
 
 VOID NTAPI ProtocolTransferDataComplete(
@@ -431,12 +446,9 @@ VOID NTAPI ProtocolTransferDataComplete(
     TransferDataCompleteCalled++;
     ASSERT(TransferDataCompleteCalled <= TransferDataCalled);
 
-    if( Status != NDIS_STATUS_SUCCESS ) return;
-
-    LanSubmitReceiveWork(BindingContext,
-                         Packet,
-                         BytesTransferred,
-                         TRUE);
+    if (Status != NDIS_STATUS_SUCCESS ||
+        !LanSubmitReceiveWork(BindingContext, Packet, BytesTransferred, TRUE))
+        FreeNdisPacket(Packet);
 }
 
 INT NTAPI ProtocolReceivePacket(
@@ -450,13 +462,8 @@ INT NTAPI ProtocolReceivePacket(
         return 0;
     }
 
-    LanSubmitReceiveWork(BindingContext,
-                         NdisPacket,
-                         0, /* Unused */
-                         FALSE);
-
-    /* Hold 1 reference on this packet */
-    return 1;
+    /* Retain a reference only when a worker will return this packet. */
+    return LanSubmitReceiveWork(BindingContext, NdisPacket, 0, FALSE);
 }
 
 NDIS_STATUS NTAPI ProtocolReceive(
@@ -482,6 +489,7 @@ NDIS_STATUS NTAPI ProtocolReceive(
  */
 {
     ULONG PacketType;
+    BOOLEAN Directed;
     UINT BytesTransferred;
     PCHAR BufferData;
     NDIS_STATUS NdisStatus;
@@ -503,7 +511,8 @@ NDIS_STATUS NTAPI ProtocolReceive(
     NdisStatus = GetPacketTypeFromHeaderBuffer(Adapter,
                                                HeaderBuffer,
                                                HeaderBufferSize,
-                                               &PacketType);
+                                               &PacketType,
+                                               &Directed);
     if (NdisStatus != NDIS_STATUS_SUCCESS)
         return NDIS_STATUS_NOT_ACCEPTED;
 
@@ -518,6 +527,7 @@ NDIS_STATUS NTAPI ProtocolReceive(
     }
 
     PC(NdisPacket)->PacketType = PacketType;
+    PC(NdisPacket)->Directed = Directed;
 
     TI_DbgPrint(DEBUG_DATALINK, ("pretransfer LookaheadBufferSize %d packsize %d\n",LookaheadBufferSize,PacketSize));
 
@@ -716,7 +726,7 @@ BOOLEAN ReadIpConfiguration(PIP_INTERFACE Interface)
                     AddrInitIPv4(&Router, inet_addr(RegistryDataA.Buffer));
 
                     if (!AddrIsUnspecified(&Router))
-                        RouterCreateRoute(&DefaultMask, &DefaultMask, &Router, Interface);
+                        RouterAddRoute(&DefaultMask, &DefaultMask, &Router, Interface, 0);
 
                     RtlFreeAnsiString(&RegistryDataA);
                 }
@@ -816,6 +826,7 @@ VOID ReconfigureAdapterWorker(PVOID Context)
 
     /* Complete the reconfiguration asynchronously */
     ReconfigureAdapter(ReconfigureContext);
+    ExReleaseRundownProtection(&ReconfigureContext->Adapter->Rundown);
 
     /* Free the context */
     ExFreePool(ReconfigureContext);
@@ -895,8 +906,13 @@ VOID NTAPI ProtocolStatus(
     }
 
     /* Queue the work item */
-    if (!ChewCreate(ReconfigureAdapterWorker, Context))
-        ExFreePoolWithTag(Context, CONTEXT_TAG);
+    if (ExAcquireRundownProtection(&Adapter->Rundown))
+    {
+        if (ChewCreate(ReconfigureAdapterWorker, Context))
+            return;
+        ExReleaseRundownProtection(&Adapter->Rundown);
+    }
+    ExFreePoolWithTag(Context, CONTEXT_TAG);
 }
 
 VOID NTAPI ProtocolStatusComplete(NDIS_HANDLE NdisBindingContext)
@@ -1015,8 +1031,6 @@ VOID LANTransmit(
 
     RtlCopyMemory(Data + Adapter->HeaderSize, OldData, OldSize);
 
-    (*PC(NdisPacket)->DLComplete)(PC(NdisPacket)->Context, NdisPacket, NDIS_STATUS_SUCCESS);
-
     switch (Adapter->Media) {
         case NdisMedium802_3:
             EHeader = (PETH_HEADER)Data;
@@ -1065,11 +1079,14 @@ VOID LANTransmit(
 		   ((PCHAR)LinkAddress)[5] & 0xff));
 	}
 
-    if (Adapter->MTU < Size) {
+    if (Adapter->MTU < OldSize) {
         /* This is NOT a pointer. MSDN explicitly says so. */
         NDIS_PER_PACKET_INFO_FROM_PACKET(NdisPacket,
                                          TcpLargeSendPacketInfo) = (PVOID)((ULONG_PTR)Adapter->MTU);
     }
+
+    /* Completion may immediately free the original packet. */
+    (*PC(NdisPacket)->DLComplete)(PC(NdisPacket)->Context, NdisPacket, NDIS_STATUS_SUCCESS);
 
     /* Update interface stats */
     Interface->Stats.OutBytes += Size;
@@ -1318,6 +1335,27 @@ VOID GetName( PUNICODE_STRING RegistryKey,
     AppendUnicodeString( OutName, &PartialRegistryKey, FALSE );
 }
 
+VOID UnbindAdapter(
+    PLAN_ADAPTER Adapter)
+/*
+ * FUNCTION: Unbinds a LAN adapter from IP layer
+ * ARGUMENTS:
+ *     Adapter = Pointer to LAN_ADAPTER structure
+ */
+{
+    TI_DbgPrint(DEBUG_DATALINK, ("Called.\n"));
+
+    ExWaitForRundownProtectionRelease(&Adapter->Rundown);
+    if (Adapter->Context) {
+        PIP_INTERFACE IF = Adapter->Context;
+
+        IPUnregisterInterface(IF);
+        Adapter->Context = NULL;
+        IPDestroyInterface(IF);
+    }
+}
+
+
 BOOLEAN BindAdapter(
     PLAN_ADAPTER Adapter,
     PNDIS_STRING RegistryPath)
@@ -1401,8 +1439,7 @@ BOOLEAN BindAdapter(
                           sizeof(MediaState));
     if (NdisStatus != NDIS_STATUS_SUCCESS) {
         TI_DbgPrint(DEBUG_DATALINK, ("Could not query media status (0x%X).\n", NdisStatus));
-        IPUnregisterInterface(IF);
-        IPDestroyInterface(IF);
+        UnbindAdapter(Adapter);
         return FALSE;
     }
 
@@ -1420,32 +1457,11 @@ BOOLEAN BindAdapter(
 
     if (NdisStatus != NDIS_STATUS_SUCCESS) {
         TI_DbgPrint(DEBUG_DATALINK, ("Could not set packet filter (0x%X).\n", NdisStatus));
-        IPUnregisterInterface(IF);
-        IPDestroyInterface(IF);
+        UnbindAdapter(Adapter);
         return FALSE;
     }
 
     return TRUE;
-}
-
-
-VOID UnbindAdapter(
-    PLAN_ADAPTER Adapter)
-/*
- * FUNCTION: Unbinds a LAN adapter from IP layer
- * ARGUMENTS:
- *     Adapter = Pointer to LAN_ADAPTER structure
- */
-{
-    TI_DbgPrint(DEBUG_DATALINK, ("Called.\n"));
-
-    if (Adapter->State == LAN_STATE_STARTED) {
-        PIP_INTERFACE IF = Adapter->Context;
-
-        IPUnregisterInterface(IF);
-
-        IPDestroyInterface(IF);
-    }
 }
 
 
@@ -1477,6 +1493,7 @@ NDIS_STATUS LANRegisterAdapter(
     }
 
     RtlZeroMemory(IF, sizeof(LAN_ADAPTER));
+    ExInitializeRundownProtection(&IF->Rundown);
 
     /* Put adapter in stopped state */
     IF->State = LAN_STATE_STOPPED;
@@ -1594,9 +1611,6 @@ NDIS_STATUS LANUnregisterAdapter(
 
     TI_DbgPrint(DEBUG_DATALINK, ("Called.\n"));
 
-    /* Unlink the adapter from the list */
-    RemoveEntryList(&Adapter->ListEntry);
-
     /* Unbind adapter from IP layer */
     UnbindAdapter(Adapter);
 
@@ -1636,23 +1650,11 @@ LANUnregisterProtocol(VOID)
     if (ProtocolRegistered) {
         NDIS_STATUS NdisStatus;
         PLIST_ENTRY CurrentEntry;
-        PLIST_ENTRY NextEntry;
-        PLAN_ADAPTER Current;
-        KIRQL OldIrql;
-
-        TcpipAcquireSpinLock(&AdapterListLock, &OldIrql);
-
-        /* Search the list and remove every adapter we find */
-        CurrentEntry = AdapterListHead.Flink;
-        while (CurrentEntry != &AdapterListHead) {
-            NextEntry = CurrentEntry->Flink;
-            Current = CONTAINING_RECORD(CurrentEntry, LAN_ADAPTER, ListEntry);
-            /* Unregister it */
-            LANUnregisterAdapter(Current);
-            CurrentEntry = NextEntry;
+        /* Unbinding waits for workers and must run outside the spin lock. */
+        while ((CurrentEntry = ExInterlockedRemoveHeadList(&AdapterListHead, &AdapterListLock)))
+        {
+            LANUnregisterAdapter(CONTAINING_RECORD(CurrentEntry, LAN_ADAPTER, ListEntry));
         }
-
-        TcpipReleaseSpinLock(&AdapterListLock, OldIrql);
 
         NdisDeregisterProtocol(&NdisStatus, NdisProtocolHandle);
         ProtocolRegistered = FALSE;
@@ -1666,8 +1668,13 @@ ProtocolUnbindAdapter(
     NDIS_HANDLE ProtocolBindingContext,
     NDIS_HANDLE UnbindContext)
 {
-    /* We don't pend any unbinding so we can just ignore UnbindContext */
-    *Status = LANUnregisterAdapter((PLAN_ADAPTER)ProtocolBindingContext);
+    PLAN_ADAPTER Adapter = ProtocolBindingContext;
+    KIRQL OldIrql;
+
+    TcpipAcquireSpinLock(&AdapterListLock, &OldIrql);
+    RemoveEntryList(&Adapter->ListEntry);
+    TcpipReleaseSpinLock(&AdapterListLock, OldIrql);
+    *Status = LANUnregisterAdapter(Adapter);
 }
 
 NTSTATUS LANRegisterProtocol(

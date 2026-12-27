@@ -1758,28 +1758,14 @@ NTSTATUS DispTdiQueryIpHwAddress( PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STA
     WorkItem->RemoteIP = IPs[0];
     KeQuerySystemTime(&WorkItem->StartTime);
 
-    NCE = NBLocateNeighbor(&Remote, Interface);
-    if (NCE != NULL) {
-        if (NCE->LinkAddressLength > IrpSp->Parameters.DeviceIoControl.OutputBufferLength) {
-            IoFreeWorkItem(WorkItem->WorkItem);
-            ExFreePoolWithTag(WorkItem, QUERY_CONTEXT_TAG);
-            Status = STATUS_INVALID_BUFFER_SIZE;
-            goto Exit;
-        }
-
-        if (!(NCE->State & NUD_INCOMPLETE)) {
-            PVOID LinkAddress = ExAllocatePoolWithTag(PagedPool, NCE->LinkAddressLength, QUERY_CONTEXT_TAG);
-            if (LinkAddress == NULL) {
-                IoFreeWorkItem(WorkItem->WorkItem);
-                ExFreePoolWithTag(WorkItem, QUERY_CONTEXT_TAG);
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-                goto Exit;
-            }
-            memset(LinkAddress, 0xff, NCE->LinkAddressLength);
-            NBUpdateNeighbor(NCE, LinkAddress, NUD_INCOMPLETE);
-            ExFreePoolWithTag(LinkAddress, QUERY_CONTEXT_TAG);
-        }
+    if (Interface->AddressLength > IrpSp->Parameters.DeviceIoControl.OutputBufferLength) {
+        IoFreeWorkItem(WorkItem->WorkItem);
+        ExFreePoolWithTag(WorkItem, QUERY_CONTEXT_TAG);
+        Status = STATUS_INVALID_BUFFER_SIZE;
+        goto Exit;
     }
+
+    NBUpdateNeighbor(Interface, &Remote, NULL, TRUE);
 
     if (!ARPTransmit(&Remote, NULL, Interface)) {
         IoFreeWorkItem(WorkItem->WorkItem);

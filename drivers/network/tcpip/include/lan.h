@@ -39,6 +39,7 @@ typedef struct ETH_HEADER {
 typedef struct LAN_ADAPTER {
     LIST_ENTRY ListEntry;                   /* Entry on list */
     KSPIN_LOCK Lock;                        /* Lock for this structure */
+    EX_RUNDOWN_REF Rundown;                 /* Receive, reconfiguration and transit work */
     UCHAR State, OldState;                  /* State of the adapter */
     BOOLEAN CompletingReset;                /* Reset is finishing */
     KEVENT Event;                           /* Opening event */

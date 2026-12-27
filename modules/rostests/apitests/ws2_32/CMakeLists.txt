@@ -3,6 +3,7 @@ list(APPEND SOURCE
     bind.c
     broadcast.c
     close.c
+    ConnectEx.c
     getaddrinfo.c
     gethostname.c
     getnameinfo.c
@@ -15,6 +16,7 @@ list(APPEND SOURCE
     open_osfhandle.c
     recv.c
     send.c
+    udp.c
     WSAAsync.c
     WSAIoctl.c
     WSARecv.c

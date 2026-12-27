@@ -343,6 +343,7 @@ IsReconnectHackNeeded(PDHCP_ADAPTER Adapter, const MIB_IFROW* IfEntry)
 
         if (GetAdaptersInfo(AdapterInfo, &Size) != NO_ERROR)
         {
+            HeapFree(GetProcessHeap(), 0, AdapterInfo);
             ApiLock();
             return FALSE;
         }
@@ -388,6 +389,8 @@ FreeAdapter(
 {
     if (Adapter == NULL)
         return;
+    if (Adapter->DhclientState.active)
+        free_client_lease(Adapter->DhclientState.active);
     if (Adapter->AlternateConfiguration)
         free(Adapter->AlternateConfiguration);
     free(Adapter);
@@ -433,8 +436,6 @@ DWORD WINAPI AdapterDiscoveryThread(LPVOID Context) {
 
             if ((Adapter = AdapterFindByHardwareAddress(Table->table[i].bPhysAddr, Table->table[i].dwPhysAddrLen)))
             {
-                proto = find_protocol_by_adapter(&Adapter->DhclientInfo);
-
                 /* This is an existing adapter */
                 if (InterfaceConnected(&Table->table[i])) {
                     /* We're still active so we stay in the list */
@@ -443,7 +444,8 @@ DWORD WINAPI AdapterDiscoveryThread(LPVOID Context) {
                     /* This is a hack because IP helper API sucks */
                     if (IsReconnectHackNeeded(Adapter, &Table->table[i]))
                     {
-                        /* This handles a disconnect/reconnect */
+                        /* The check above dropped ApiLock. Refresh the protocol under it. */
+                        proto = find_protocol_by_adapter(&Adapter->DhclientInfo);
 
                         if (proto)
                             remove_protocol(proto);
@@ -462,12 +464,13 @@ DWORD WINAPI AdapterDiscoveryThread(LPVOID Context) {
                     }
 
                 } else {
+                    proto = find_protocol_by_adapter(&Adapter->DhclientInfo);
                     if (proto)
                         remove_protocol(proto);
 
                     /* We've lost our link so out we go */
                     RemoveEntryList(&Adapter->ListEntry);
-                    free(Adapter);
+                    FreeAdapter(Adapter);
                 }
 
                 ApiUnlock();

@@ -85,6 +85,7 @@ list(APPEND SOURCE
     ${crt_asm}
     CommandLine.c
     ieee.c
+    localtime.c
     popen.c
     splitpath.c
     testlist.c)

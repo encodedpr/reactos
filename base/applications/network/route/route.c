@@ -3,7 +3,7 @@
  * Supported commands:
  *
  * "print"
- * "add" target ["mask" mask] gw ["metric" metric]
+ * "add" target ["mask" mask] gw ["metric" metric] ["if" index]
  * "delete" target gw
  *
  * Goals:
@@ -512,6 +512,17 @@ PrintRoutes(
     return (Error == ERROR_SUCCESS) ? 0 : 2;
 }
 
+static BOOL ParseAddress(PCWSTR Text, PDWORD Address)
+{
+    IN_ADDR Value;
+    PCWSTR End;
+
+    if (RtlIpv4StringToAddressW(Text, TRUE, &End, &Value) != 0 || *End)
+        return FALSE;
+    *Address = Value.s_addr;
+    return TRUE;
+}
+
 static
 BOOL
 ConvertAddCmdLine(
@@ -521,39 +532,44 @@ ConvertAddCmdLine(
     _In_ int start)
 {
     int i;
-    char addr[16];
+    WCHAR *End;
+    BOOL HaveGateway = FALSE;
 
-    if (argc > start)
-    {
-        wcstombs(addr, argv[start], 16);
-        RowToAdd->dwForwardDest = inet_addr(addr);
-    }
-    else
+    if (argc <= start || !ParseAddress(argv[start], &RowToAdd->dwForwardDest))
         return FALSE;
+    RowToAdd->dwForwardMask = INADDR_NONE;
 
     for (i = start + 1; i < argc; i++)
     {
         if (!_wcsicmp(argv[i], L"mask"))
         {
-            i++;
-            if (i >= argc)
+            if (++i >= argc || !ParseAddress(argv[i], &RowToAdd->dwForwardMask))
                 return FALSE;
-            wcstombs(addr, argv[i], 16);
-            RowToAdd->dwForwardMask = inet_addr(addr);
         }
         else if (!_wcsicmp(argv[i], L"metric"))
         {
-            i++;
-            if (i >= argc) 
+            if (++i >= argc)
                 return FALSE;
             RowToAdd->dwForwardMetric1 = _wtoi(argv[i]);
         }
+        else if (!_wcsicmp(argv[i], L"if"))
+        {
+            if (++i >= argc)
+                return FALSE;
+            RowToAdd->dwForwardIfIndex = wcstoul(argv[i], &End, 0);
+            if (*End || !RowToAdd->dwForwardIfIndex || RowToAdd->dwForwardIfIndex == MAXDWORD)
+                return FALSE;
+        }
         else
         {
-            wcstombs(addr, argv[i], 16);
-            RowToAdd->dwForwardNextHop = inet_addr(addr);
+            if (HaveGateway || !ParseAddress(argv[i], &RowToAdd->dwForwardNextHop))
+                return FALSE;
+            HaveGateway = TRUE;
         }
     }
+
+    if (!HaveGateway || (RowToAdd->dwForwardDest & ~RowToAdd->dwForwardMask))
+        return FALSE;
 
     /* Restrict metric value to range 1 to 9999 */
     if (RowToAdd->dwForwardMetric1 == 0)
@@ -662,6 +678,13 @@ AddRoute(
 
     if ((argc <= start) || !ConvertAddCmdLine(&RowToAdd, argc, argv, start))
         return 1;
+
+    if (!(flags & PERSISTENT_FLAG) && !RowToAdd.dwForwardIfIndex &&
+        GetBestInterface(RowToAdd.dwForwardNextHop, &RowToAdd.dwForwardIfIndex) != NO_ERROR)
+    {
+        ConResPrintf(StdErr, IDS_ROUTE_ADD_ERROR);
+        return 2;
+    }
 
     if (flags & DELETE_FLAG)
         DeleteCustomRoutes();

@@ -77,6 +77,7 @@ typedef VOID (*PACKET_COMPLETION_ROUTINE)(
 typedef struct _IP_PACKET {
     OBJECT_FREE_ROUTINE Free;           /* Routine used to free resources for the object */
     UCHAR Type;                         /* Type of IP packet (see IP_ADDRESS_xx above) */
+    BOOLEAN Directed;                  /* Received at this interface's link address */
     UCHAR Flags;                        /* Flags for packet (see IP_PACKET_FLAG_xx below)*/
     BOOLEAN MappedHeader;               /* States whether Header is from an MDL or allocated from pool */
     BOOLEAN ReturnPacket;               /* States whether NdisPacket should be passed to NdisReturnPackets */
@@ -99,6 +100,7 @@ typedef struct _PACKET_CONTEXT {
 					   * Also used to link to next packet
 					   * in a queue */
     PVOID Context;                        /* Context information for handler */
+    BOOLEAN Directed;                  /* Legacy NDIS receive omits the Ethernet header */
     UINT  PacketType;                     /* Type of packet */
 } PACKET_CONTEXT, *PPACKET_CONTEXT;
 
@@ -201,6 +203,8 @@ typedef VOID (*IP_PROTOCOL_HANDLER)(
 #define IP_TIMEOUT 1000 /* Timeout in milliseconds */
 #define IP_DEFAULT_LINK_SPEED  10000
 
+extern BOOLEAN IPForwardingEnabled;
+extern LONG IPForwardedDatagrams;
 extern LIST_ENTRY InterfaceListHead;
 extern KSPIN_LOCK InterfaceListLock;
 extern LIST_ENTRY NetTableListHead;

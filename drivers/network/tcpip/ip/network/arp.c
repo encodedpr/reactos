@@ -186,11 +186,11 @@ VOID ARPReceive(
     IP_ADDRESS SrcAddress;
     IP_ADDRESS DstAddress;
     PCHAR SenderHWAddress, SenderProtoAddress, TargetProtoAddress;
-    PNEIGHBOR_CACHE_ENTRY NCE;
     PNDIS_PACKET NdisPacket;
     PIP_INTERFACE Interface = (PIP_INTERFACE)Context;
     ULONG BytesCopied, DataSize;
     PCHAR DataBuffer;
+    static const UCHAR ZeroMac[IEEE_802_ADDR_LENGTH] = {0};
 
     PAGED_CODE();
 
@@ -234,6 +234,12 @@ VOID ARPReceive(
         return;
     }
 
+    if (Header->HWAddrLen != IEEE_802_ADDR_LENGTH || Header->ProtoAddrLen != sizeof(ULONG))
+    {
+        Packet->Free(Packet);
+        return;
+    }
+
     DataSize = (2 * Header->HWAddrLen) + (2 * Header->ProtoAddrLen);
     DataBuffer = ExAllocatePool(PagedPool,
                                 DataSize);
@@ -256,33 +262,33 @@ VOID ARPReceive(
         return;
     }
 
-    SenderHWAddress    = (PVOID)(DataBuffer);
-    SenderProtoAddress = (PVOID)(SenderHWAddress + Header->HWAddrLen);
-    TargetProtoAddress = (PVOID)(SenderProtoAddress + Header->ProtoAddrLen + Header->HWAddrLen);
-
-    AddrInitIPv4(&DstAddress, *((PULONG)TargetProtoAddress));
-    if (!AddrIsEqual(&DstAddress, &Interface->Unicast))
+    if ((DataBuffer[0] & 1) ||
+        RtlCompareMemory(DataBuffer, ZeroMac, sizeof(ZeroMac)) == sizeof(ZeroMac) ||
+        (Header->Opcode != ARP_OPCODE_REQUEST && Header->Opcode != ARP_OPCODE_REPLY))
     {
         ExFreePool(DataBuffer);
         Packet->Free(Packet);
         return;
     }
 
-    AddrInitIPv4(&SrcAddress, *((PULONG)SenderProtoAddress));
+    SenderHWAddress    = (PVOID)(DataBuffer);
+    SenderProtoAddress = (PVOID)(SenderHWAddress + Header->HWAddrLen);
+    TargetProtoAddress = (PVOID)(SenderProtoAddress + Header->ProtoAddrLen + Header->HWAddrLen);
 
-    /* Check if we know the sender */
-    NCE = NBLocateNeighbor(&SrcAddress, Interface);
-    if (NCE) {
-        /* We know the sender. Update the hardware address
-           and state in our neighbor address cache */
-        NBUpdateNeighbor(NCE, SenderHWAddress, 0);
-    } else {
-        /* The packet had our protocol address as target. The sender
-           may want to communicate with us soon, so add his address
-           to our address cache */
-        NBAddNeighbor(Interface, &SrcAddress, SenderHWAddress,
-                      Header->HWAddrLen, 0, ARP_COMPLETE_TIMEOUT);
+    AddrInitIPv4(&SrcAddress, *((PULONG)SenderProtoAddress));
+    AddrInitIPv4(&DstAddress, *((PULONG)TargetProtoAddress));
+    if (!AddrIsEqual(&DstAddress, &Interface->Unicast))
+    {
+        /* Announcements can refresh a known neighbor, never create one. */
+        if (AddrIsEqual(&SrcAddress, &DstAddress) && !AddrIsUnspecified(&SrcAddress))
+            NBUpdateNeighbor(Interface, &SrcAddress, SenderHWAddress, TRUE);
+        ExFreePool(DataBuffer);
+        Packet->Free(Packet);
+        return;
     }
+
+    if (!AddrIsUnspecified(&SrcAddress))
+        NBUpdateNeighbor(Interface, &SrcAddress, SenderHWAddress, FALSE);
 
     if (Header->Opcode != ARP_OPCODE_REQUEST)
     {

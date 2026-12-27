@@ -68,6 +68,16 @@ NTSTATUS ICMPStartup(VOID);
 
 NTSTATUS ICMPShutdown(VOID);
 
+VOID ICMPResetErrorLimit(VOID);
+
+VOID ICMPForwardError(
+    PIP_INTERFACE Interface,
+    PIP_ADDRESS ReturnHop,
+    PIP_PACKET Packet,
+    UCHAR Type,
+    UCHAR Code,
+    USHORT NextHopMtu);
+
 VOID ICMPReceive(
     PIP_INTERFACE Interface,
     PIP_PACKET IPPacket);

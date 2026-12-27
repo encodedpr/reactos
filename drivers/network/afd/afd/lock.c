@@ -209,11 +209,16 @@ PAFD_WSABUF LockBuffers( PAFD_WSABUF Buf, UINT Count,
     UINT i;
     /* Copy the buffer array so we don't lose it */
     UINT Lock = LockAddress ? 2 : 0;
-    UINT Size = (sizeof(AFD_WSABUF) + sizeof(AFD_MAPBUF)) * (Count + Lock);
-    PAFD_WSABUF NewBuf = ExAllocatePoolWithTag(PagedPool, Size, TAG_AFD_WSA_BUFFER);
+    UINT Size;
+    PAFD_WSABUF NewBuf;
     BOOLEAN LockFailed = FALSE;
     PAFD_MAPBUF MapBuf;
 
+    if (!Count || Count > MAXULONG / (sizeof(AFD_WSABUF) + sizeof(AFD_MAPBUF)) - Lock)
+        return NULL;
+
+    Size = (sizeof(AFD_WSABUF) + sizeof(AFD_MAPBUF)) * (Count + Lock);
+    NewBuf = ExAllocatePoolWithTag(PagedPool, Size, TAG_AFD_WSA_BUFFER);
     AFD_DbgPrint(MID_TRACE,("Called(%p)\n", NewBuf));
 
     if( NewBuf ) {
@@ -244,6 +249,12 @@ PAFD_WSABUF LockBuffers( PAFD_WSABUF Buf, UINT Count,
             AFD_DbgPrint(MID_TRACE,("Locking buffer %u (%p:%u)\n",
                                     i, NewBuf[i].buf, NewBuf[i].len));
 
+            if (NewBuf[i].len && !NewBuf[i].buf)
+            {
+                UnlockBuffers(NewBuf, Count, FALSE);
+                return NULL;
+            }
+
             if( NewBuf[i].buf && NewBuf[i].len ) {
                 MapBuf[i].Mdl = IoAllocateMdl( NewBuf[i].buf,
                                                NewBuf[i].len,
@@ -271,11 +282,11 @@ PAFD_WSABUF LockBuffers( PAFD_WSABUF Buf, UINT Count,
             AFD_DbgPrint(MIN_TRACE,("Failed to lock pages\n"));
                     IoFreeMdl( MapBuf[i].Mdl );
                     MapBuf[i].Mdl = NULL;
-                    ExFreePoolWithTag(NewBuf, TAG_AFD_WSA_BUFFER);
+                    UnlockBuffers(NewBuf, Count, FALSE);
                     return NULL;
                 }
             } else {
-                ExFreePoolWithTag(NewBuf, TAG_AFD_WSA_BUFFER);
+                UnlockBuffers(NewBuf, Count, FALSE);
                 return NULL;
             }
         }

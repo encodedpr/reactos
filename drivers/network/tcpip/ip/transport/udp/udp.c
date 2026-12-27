@@ -9,6 +9,8 @@
  */
 
 #include "precomp.h"
+#include "lwip/prot/dhcp.h"
+#include "lwip/prot/iana.h"
 
 BOOLEAN UDPInitialized = FALSE;
 PORT_SET UDPPorts;
@@ -188,6 +190,34 @@ UDPIsBroadcastAddress(
     return IsBroadcast;
 }
 
+/* Select by bound IP, or by client MAC before DHCP has assigned an IP. */
+static PIP_INTERFACE
+ReferenceBroadcastInterface(PIP_ADDRESS LocalAddress, const UCHAR *ClientMac)
+{
+    IF_LIST_ITER(CurrentIF);
+    PIP_INTERFACE Match = NULL;
+    KIRQL OldIrql;
+
+    TcpipAcquireSpinLock(&InterfaceListLock, &OldIrql);
+    ForEachInterface(CurrentIF)
+    {
+        PLAN_ADAPTER Adapter = CurrentIF->Context;
+        BOOLEAN Matches = ClientMac
+            ? CurrentIF->AddressLength == IEEE_802_ADDR_LENGTH &&
+              RtlCompareMemory(ClientMac, CurrentIF->Address, IEEE_802_ADDR_LENGTH) ==
+                  IEEE_802_ADDR_LENGTH
+            : AddrIsEqual(LocalAddress, &CurrentIF->Unicast);
+        if (Matches && Adapter && Adapter->State == LAN_STATE_STARTED &&
+            ExAcquireRundownProtection(&Adapter->Rundown))
+        {
+            Match = CurrentIF;
+            break;
+        }
+    } EndFor(CurrentIF);
+    TcpipReleaseSpinLock(&InterfaceListLock, OldIrql);
+    return Match;
+}
+
 NTSTATUS UDPSendDatagram(
     PADDRESS_FILE AddrFile,
     PTDI_CONNECTION_INFORMATION ConnInfo,
@@ -214,6 +244,8 @@ NTSTATUS UDPSendDatagram(
     PNEIGHBOR_CACHE_ENTRY NCE;
     IP_PACKET LoopPacket;
     PNEIGHBOR_CACHE_ENTRY LoopNCE = NULL;
+    PIP_INTERFACE BroadcastIF = NULL;
+    const struct dhcp_msg *Request = (const struct dhcp_msg *)BufferData;
 
     LockObject(AddrFile);
 
@@ -237,16 +269,46 @@ NTSTATUS UDPSendDatagram(
     LocalAddress = AddrFile->Address;
     if (AddrIsUnspecified(&LocalAddress))
     {
-        /* If the local address is unspecified (0),
-         * then use the unicast address of the
-         * interface we're sending over
-         */
-        if(!(NCE = RouteGetRouteToDestination( &RemoteAddress ))) {
-            UnlockObject(AddrFile);
-            return STATUS_NETWORK_UNREACHABLE;
+        if (AddrFile->Port == WH2N(LWIP_IANA_PORT_DHCP_CLIENT) &&
+            RemotePort == WH2N(LWIP_IANA_PORT_DHCP_SERVER) &&
+            RemoteAddress.Address.IPv4Address == MAXULONG && DataSize >= DHCP_OPTIONS_OFS &&
+            Request->op == DHCP_BOOTREQUEST && Request->cookie == DH2N(DHCP_MAGIC_COOKIE) &&
+            Request->htype == LWIP_IANA_HWTYPE_ETHERNET && Request->hlen == IEEE_802_ADDR_LENGTH)
+        {
+            BroadcastIF = ReferenceBroadcastInterface(&LocalAddress, Request->chaddr);
+            if (!BroadcastIF)
+            {
+                UnlockObject(AddrFile);
+                return STATUS_NETWORK_UNREACHABLE;
+            }
+            NCE = NBFindOrCreateNeighbor(BroadcastIF, &RemoteAddress, FALSE);
+        }
+        else
+        {
+            NCE = RouteGetRouteToDestination(&RemoteAddress);
         }
 
-        LocalAddress = NCE->Interface->Unicast;
+        if (!NCE)
+        {
+            Status = STATUS_NETWORK_UNREACHABLE;
+            UnlockObject(AddrFile);
+            goto Done;
+        }
+
+        if (!BroadcastIF || Request->ciaddr.addr)
+            LocalAddress = NCE->Interface->Unicast;
+    }
+    else if (RemoteAddress.Address.IPv4Address == MAXULONG &&
+             (!Loopback || !AddrIsEqual(&LocalAddress, &Loopback->Unicast)))
+    {
+        /* The local neighbor points at our own MAC, even for a broadcast. */
+        BroadcastIF = ReferenceBroadcastInterface(&LocalAddress, NULL);
+        if (!BroadcastIF || !(NCE = NBFindOrCreateNeighbor(BroadcastIF, &RemoteAddress, FALSE)))
+        {
+            Status = STATUS_NETWORK_UNREACHABLE;
+            UnlockObject(AddrFile);
+            goto Done;
+        }
     }
     else
     {
@@ -268,7 +330,7 @@ NTSTATUS UDPSendDatagram(
     if (!NT_SUCCESS(Status))
     {
         UnlockObject(AddrFile);
-        return Status;
+        goto Done;
     }
 
     /* NDIS does not loop broadcasts back to the sender, so deliver a local copy */
@@ -298,6 +360,9 @@ NTSTATUS UDPSendDatagram(
     if (LoopNCE != NULL)
         IPSendDatagram(&LoopPacket, LoopNCE);
 
+Done:
+    if (BroadcastIF)
+        ExReleaseRundownProtection(&((PLAN_ADAPTER)BroadcastIF->Context)->Rundown);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -382,13 +447,19 @@ VOID UDPReceive(PIP_INTERFACE Interface, PIP_PACKET IPPacket)
                              &SearchContext);
   if (AddrFile) {
     do {
-      DGDeliverData(AddrFile,
-		    SrcAddress,
-                    DstAddress,
-		    UDPHeader->SourcePort,
-		    UDPHeader->DestPort,
-                    IPPacket,
-                    DataSize);
+      /* Address lookup treats limited broadcasts as a wildcard across links. */
+      if (DstAddress->Address.IPv4Address != MAXULONG || Interface == Loopback ||
+          AddrIsUnspecified(&AddrFile->Address) ||
+          AddrIsEqual(&AddrFile->Address, &Interface->Unicast))
+      {
+          DGDeliverData(AddrFile,
+                        SrcAddress,
+                        DstAddress,
+                        UDPHeader->SourcePort,
+                        UDPHeader->DestPort,
+                        IPPacket,
+                        DataSize);
+      }
       DereferenceObject(AddrFile);
     } while ((AddrFile = AddrSearchNext(&SearchContext)) != NULL);
   } else {

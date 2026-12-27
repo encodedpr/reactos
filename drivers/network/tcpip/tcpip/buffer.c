@@ -12,14 +12,14 @@
 
 static inline
 INT SkipToOffset(
-    PNDIS_BUFFER Buffer,
+    PNDIS_BUFFER *Cursor,
     UINT Offset,
     PCHAR *Data,
     PUINT Size)
 /*
  * FUNCTION: Skip Offset bytes into a buffer chain
  * ARGUMENTS:
- *     Buffer = Pointer to NDIS buffer
+ *     Cursor = On return, points to the buffer containing the offset
  *     Offset = Number of bytes to skip
  *     Data   = Address of a pointer that on return will contain the
  *              address of the offset in the buffer
@@ -28,9 +28,11 @@ INT SkipToOffset(
  * RETURNS:
  *     Offset into buffer, -1 if buffer chain was smaller than Offset bytes
  * NOTES:
- *     Buffer may be NULL
+ *     *Cursor may be NULL
  */
 {
+    PNDIS_BUFFER Buffer = *Cursor;
+
     for (;;) {
 
         if (!Buffer)
@@ -39,6 +41,7 @@ INT SkipToOffset(
         NdisQueryBuffer(Buffer, (PVOID)Data, Size);
 
         if (Offset < *Size) {
+            *Cursor = Buffer;
             *Data = (PCHAR)((ULONG_PTR) *Data + Offset);
             *Size              -= Offset;
             break;
@@ -78,7 +81,7 @@ UINT CopyBufferToBufferChain(
     TI_DbgPrint(DEBUG_PBUFFER, ("DstBuffer (0x%X)  DstOffset (0x%X)  SrcData (0x%X)  Length (%d)\n", DstBuffer, DstOffset, SrcData, Length));
 
     /* Skip DstOffset bytes in the destination buffer chain */
-    if (SkipToOffset(DstBuffer, DstOffset, &DstData, &DstSize) == -1)
+    if (SkipToOffset(&DstBuffer, DstOffset, &DstData, &DstSize) == -1)
         return 0;
 
     /* Start copying the data */
@@ -135,7 +138,7 @@ UINT CopyBufferChainToBuffer(
     TI_DbgPrint(DEBUG_PBUFFER, ("DstData 0x%X  SrcBuffer 0x%X  SrcOffset 0x%X  Length %d\n",DstData,SrcBuffer, SrcOffset, Length));
 
     /* Skip SrcOffset bytes in the source buffer chain */
-    if (SkipToOffset(SrcBuffer, SrcOffset, &SrcData, &SrcSize) == -1)
+    if (SkipToOffset(&SrcBuffer, SrcOffset, &SrcData, &SrcSize) == -1)
         return 0;
 
     /* Start copying the data */
@@ -235,12 +238,12 @@ UINT CopyPacketToBufferChain(
 
     /* Skip DstOffset bytes in the destination buffer chain */
     NdisQueryBuffer(DstBuffer, (PVOID)&DstData, &DstSize);
-    if (SkipToOffset(DstBuffer, DstOffset, &DstData, &DstSize) == -1)
+    if (SkipToOffset(&DstBuffer, DstOffset, &DstData, &DstSize) == -1)
         return 0;
 
     /* Skip SrcOffset bytes in the source packet */
     NdisGetFirstBufferFromPacket(SrcPacket, &SrcBuffer, (PVOID)&SrcData, &SrcSize, &Total);
-    if (SkipToOffset(SrcBuffer, SrcOffset, &SrcData, &SrcSize) == -1)
+    if (SkipToOffset(&SrcBuffer, SrcOffset, &SrcData, &SrcSize) == -1)
         return 0;
 
     /* Copy the data */
@@ -260,6 +263,8 @@ UINT CopyPacketToBufferChain(
         if (Length == 0)
             break;
 
+        DstData += Count;
+        SrcData += Count;
         DstSize -= Count;
         if (DstSize == 0) {
             /* No more bytes in destination buffer. Proceed to
@@ -320,7 +325,7 @@ void GetDataPtr( PNDIS_PACKET Packet,
 
     NdisQueryPacket(Packet, NULL, NULL, &Buffer, NULL);
     if( !Buffer ) return;
-    SkipToOffset( Buffer, Offset, DataOut, Size );
+    SkipToOffset( &Buffer, Offset, DataOut, Size );
 }
 
 NDIS_STATUS AllocatePacketWithBuffer( PNDIS_PACKET *NdisPacket,

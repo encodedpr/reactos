@@ -558,33 +558,65 @@ unset_domain(
 }
 
 
-void setup_adapter( PDHCP_ADAPTER Adapter, struct client_lease *new_lease ) {
+static void
+remove_default_gateway(PDHCP_ADAPTER Adapter, HKEY Key)
+{
+    if (Adapter->RouterMib.dwForwardNextHop)
+    {
+        DWORD Error = DeleteIpForwardEntry(&Adapter->RouterMib);
+        if (Error != NO_ERROR && Error != ERROR_NOT_FOUND)
+        {
+            /* Keep ownership so the next ACK retries instead of adding a second default. */
+            warning("DeleteIpForwardEntry: %lu", Error);
+            return;
+        }
+        Adapter->RouterMib.dwForwardNextHop = 0;
+    }
+    if (Key)
+        RegDeleteValueA(Key, "DhcpDefaultGateway");
+}
+
+static void
+setup_adapter(PDHCP_ADAPTER Adapter, struct client_lease *new_lease, BOOL SameAddress)
+{
     CHAR Buffer[200] = "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\";
     CHAR AddressBuffer[32];
     struct in_addr addr;
     HKEY hkey;
+    ULONG Gateway = 0;
 
     strcat(Buffer, Adapter->DhclientInfo.name);
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, Buffer, 0, KEY_WRITE, &hkey) != ERROR_SUCCESS)
         hkey = NULL;
 
-
-    if( Adapter->NteContext )
+    /* An ACK without option 3 withdraws only the gateway installed by this adapter. */
+    if (new_lease->options[DHO_ROUTERS].len > 0)
     {
-        DeleteIPAddress( Adapter->NteContext );
+        if (new_lease->options[DHO_ROUTERS].len % sizeof(Gateway) == 0)
+            memcpy(&Gateway, new_lease->options[DHO_ROUTERS].data, sizeof(Gateway));
+        else
+            warning("Invalid routers option length: %d", new_lease->options[DHO_ROUTERS].len);
+    }
+
+    if (!SameAddress || Gateway != Adapter->RouterMib.dwForwardNextHop)
+        remove_default_gateway(Adapter, hkey);
+
+    if (!SameAddress && Adapter->NteContext)
+    {
+        DeleteIPAddress(Adapter->NteContext);
         Adapter->NteContext = 0;
     }
 
-    /* Set up our default router if we got one from the DHCP server */
-    if( new_lease->options[DHO_SUBNET_MASK].len == (int)sizeof(ULONG) ) {
-        DWORD err;
+    if (new_lease->options[DHO_SUBNET_MASK].len == sizeof(ULONG)) {
+        DWORD err = NO_ERROR;
 
-        err = AddIPAddress
-            ( *((ULONG*)new_lease->address.iabuf),
-              *((ULONG*)new_lease->options[DHO_SUBNET_MASK].data),
-              Adapter->IfMib.dwIndex,
-              &Adapter->NteContext,
-              &Adapter->NteInstance );
+        /* Renewing the same address must not interrupt the connected route. */
+        if (!Adapter->NteContext)
+            err = AddIPAddress(*((ULONG*)new_lease->address.iabuf),
+                               *((ULONG*)new_lease->options[DHO_SUBNET_MASK].data),
+                               Adapter->IfMib.dwIndex,
+                               &Adapter->NteContext,
+                               &Adapter->NteInstance);
         if (hkey && err == NO_ERROR) {
             RegSetValueExA(hkey, "DhcpIPAddress", 0, REG_SZ, (LPBYTE)piaddr(new_lease->address), strlen(piaddr(new_lease->address))+1);
             addr.S_un.S_addr = *((ULONG*)new_lease->options[DHO_SUBNET_MASK].data);
@@ -608,35 +640,28 @@ void setup_adapter( PDHCP_ADAPTER Adapter, struct client_lease *new_lease ) {
         warning("Invalid subnet mask option length: %d\n", new_lease->options[DHO_SUBNET_MASK].len);
     }
 
-    if( new_lease->options[DHO_ROUTERS].len > (int)0 && new_lease->options[DHO_ROUTERS].len % (int)sizeof(ULONG) == 0 ) {
-        DWORD err;
+    if (Gateway && Adapter->NteContext && !Adapter->RouterMib.dwForwardNextHop)
+    {
+        MIB_IPFORWARDROW Route = {0};
+        DWORD Error;
 
-        Adapter->RouterMib.dwForwardDest = 0; /* Default route */
-        Adapter->RouterMib.dwForwardMask = 0;
-        Adapter->RouterMib.dwForwardMetric1 = 1;
-        Adapter->RouterMib.dwForwardIfIndex = Adapter->IfMib.dwIndex;
-
-        if( Adapter->RouterMib.dwForwardNextHop ) {
-            /* If we set a default route before, delete it before continuing */
-            DeleteIpForwardEntry( &Adapter->RouterMib );
+        Route.dwForwardMetric1 = 1;
+        Route.dwForwardIfIndex = Adapter->IfMib.dwIndex;
+        Route.dwForwardNextHop = Gateway;
+        Error = CreateIpForwardEntry(&Route);
+        if (Error == NO_ERROR)
+        {
+            Adapter->RouterMib = Route;
+            if (hkey)
+            {
+                addr.S_un.S_addr = Gateway;
+                RtlIpv4AddressToStringA(&addr, AddressBuffer);
+                RegSetValueExA(hkey, "DhcpDefaultGateway", 0, REG_SZ,
+                               (LPBYTE)AddressBuffer, strlen(AddressBuffer) + 1);
+            }
         }
-
-        Adapter->RouterMib.dwForwardNextHop =
-            *((ULONG*)new_lease->options[DHO_ROUTERS].data);
-
-        err = CreateIpForwardEntry( &Adapter->RouterMib );
-
-        if( err != NO_ERROR )
-            warning("CreateIpForwardEntry: %d\n", err);
-
-        if (hkey && err == NO_ERROR) {
-            addr.S_un.S_addr = *((ULONG*)new_lease->options[DHO_ROUTERS].data);
-            RtlIpv4AddressToStringA(&addr, AddressBuffer);
-            RegSetValueExA(hkey, "DhcpDefaultGateway", 0, REG_SZ, (LPBYTE)AddressBuffer, strlen(AddressBuffer)+1);
-        }
-    }
-    else if( new_lease->options[DHO_ROUTERS].len ) {
-        warning("Invalid routers option length: %d\n", new_lease->options[DHO_ROUTERS].len);
+        else
+            warning("CreateIpForwardEntry: %lu", Error);
     }
 
     if (hkey)
@@ -683,14 +708,7 @@ reset_adapter( PDHCP_ADAPTER Adapter) {
         RegSetValueExA(hkey, "AddressType", 0, REG_DWORD, (LPBYTE)&dwAddressType, sizeof(DWORD));
     }
 
-    if( Adapter->RouterMib.dwForwardNextHop ) {
-        DeleteIpForwardEntry( &Adapter->RouterMib );
-    }
-
-    if (hkey) {
-        RegDeleteValueA(hkey, "DhcpDefaultGateway");
-    }
-
+    remove_default_gateway(Adapter, hkey);
     if (hkey)
         RegCloseKey(hkey);
 }
@@ -701,6 +719,13 @@ bind_lease(struct interface_info *ip)
 {
     PDHCP_ADAPTER Adapter;
     struct client_lease *new_lease = ip->client->new;
+    struct client_lease *old = ip->client->active;
+    BOOL SameAddress = ip->client->state == S_RENEWING && old &&
+        addr_eq(old->address, new_lease->address) &&
+        old->options[DHO_SUBNET_MASK].len == sizeof(ULONG) &&
+        new_lease->options[DHO_SUBNET_MASK].len == sizeof(ULONG) &&
+        !memcmp(old->options[DHO_SUBNET_MASK].data,
+                new_lease->options[DHO_SUBNET_MASK].data, sizeof(ULONG));
     time_t cur_time;
 
     time(&cur_time);
@@ -729,7 +754,7 @@ bind_lease(struct interface_info *ip)
 
     Adapter = AdapterFindInfo( ip );
 
-    if( Adapter )  setup_adapter( Adapter, new_lease );
+    if( Adapter )  setup_adapter(Adapter, new_lease, SameAddress);
     else {
         warning("Could not find adapter for info %p\n", ip);
         return;
@@ -1088,8 +1113,7 @@ dhcpnak(struct packet *packet)
 		return;
 	}
 
-	free_client_lease(ip->client->active);
-	ip->client->active = NULL;
+	unbind_lease(ip);
 
 	/* Stop sending DHCPREQUEST packets... */
 	cancel_timeout(send_request, ip);
@@ -1447,18 +1471,7 @@ send_request(void *ipp)
 	   to the INIT state. */
 	if (ip->client->state != S_REQUESTING &&
 	    cur_time > ip->client->active->expiry) {
-            PDHCP_ADAPTER Adapter = AdapterFindInfo( ip );
-            /* Run the client script with the new parameters. */
-            /* No script actions necessary in the expiry case */
-            /* Now do a preinit on the interface so that we can
-               discover a new address. */
-
-            if( Adapter )
-            {
-                DeleteIPAddress( Adapter->NteContext );
-                Adapter->NteContext = 0;
-            }
-
+            unbind_lease(ip);
             ip->client->state = S_INIT;
             state_init(ip);
             return;

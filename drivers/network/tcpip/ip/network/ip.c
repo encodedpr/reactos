@@ -9,6 +9,7 @@
  */
 
 #include "precomp.h"
+#include <icmp.h>
 
 #define __LWIP_INET_H__
 #include "lwip/netifapi.h"
@@ -18,6 +19,8 @@ LIST_ENTRY InterfaceListHead;
 KSPIN_LOCK InterfaceListLock;
 LIST_ENTRY NetTableListHead;
 KSPIN_LOCK NetTableListLock;
+BOOLEAN IPForwardingEnabled;
+LONG IPForwardedDatagrams;
 BOOLEAN IPInitialized = FALSE;
 BOOLEAN IpWorkItemQueued = FALSE;
 /* Work around calling timer at Dpc level */
@@ -125,6 +128,7 @@ VOID NTAPI IPTimeoutDpcFn(PKDPC Dpc,
  */
 {
     IpTimerExpirations++;
+    ICMPResetErrorLimit();
 
     if ((IpTimerExpirations % 10) == 0)
     {
@@ -169,7 +173,7 @@ VOID IPDispatchProtocol(
         return;
     }
 
-    NBResetNeighborTimeout(&SrcAddress);
+    NBResetNeighborTimeout(Interface, &SrcAddress);
 
     if (Protocol < IP_PROTOCOL_TABLE_SIZE)
     {
@@ -274,8 +278,8 @@ VOID IPAddInterfaceRoute( PIP_INTERFACE IF ) {
 
     AddrWidenAddress( &NetworkAddress, &IF->Unicast, &IF->Netmask );
 
-    if (!RouterAddRoute(&NetworkAddress, &IF->Netmask, NCE, 1)) {
-	TI_DbgPrint(MIN_TRACE, ("Could not add route due to insufficient resources.\n"));
+    if (!RouterAddRoute(&NetworkAddress, &IF->Netmask, NULL, IF, 1)) {
+	TI_DbgPrint(MIN_TRACE, ("Could not add interface route.\n"));
     }
 
     /* Send a gratuitous ARP packet to update the route caches of
@@ -332,18 +336,11 @@ VOID IPRemoveInterfaceRoute( PIP_INTERFACE IF ) {
     PNEIGHBOR_CACHE_ENTRY NCE;
     IP_ADDRESS GeneralRoute;
 
+    AddrWidenAddress(&GeneralRoute, &IF->Unicast, &IF->Netmask);
+    RouterRemoveRoute(&GeneralRoute, &IF->Netmask, &IF->Unicast, IF);
     NCE = NBLocateNeighbor(&IF->Unicast, IF);
     if (NCE)
-    {
-       TI_DbgPrint(DEBUG_IP,("Removing interface Addr %s\n", A2S(&IF->Unicast)));
-       TI_DbgPrint(DEBUG_IP,("                   Mask %s\n", A2S(&IF->Netmask)));
-
-       AddrWidenAddress(&GeneralRoute,&IF->Unicast,&IF->Netmask);
-
-       RouterRemoveRoute(&GeneralRoute, &IF->Unicast);
-
-       NBRemoveNeighbor(NCE);
-    }
+        NBRemoveNeighbor(NCE);
 }
 
 VOID IPUnregisterInterface(
@@ -358,11 +355,12 @@ VOID IPUnregisterInterface(
 
     TI_DbgPrint(DEBUG_IP, ("Called. IF (0x%X).\n", IF));
 
-    IPRemoveInterfaceRoute( IF );
-
     TcpipAcquireSpinLock(&InterfaceListLock, &OldIrql3);
     RemoveEntryList(&IF->ListEntry);
     TcpipReleaseSpinLock(&InterfaceListLock, OldIrql3);
+
+    RouterRemoveRoutesForInterface(IF);
+    NBDestroyNeighborsForInterface(IF);
 }
 
 
@@ -404,6 +402,16 @@ VOID IPRegisterProtocol(
 }
 
 
+static NTSTATUS NTAPI
+ReadIPEnableRouter(PWSTR Name, ULONG Type, PVOID Data, ULONG Length,
+                   PVOID Context, PVOID EntryContext)
+{
+    if (Type == REG_DWORD && Length == sizeof(ULONG))
+        *(PBOOLEAN)Context = (*(PULONG)Data == 1);
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS IPStartup(PUNICODE_STRING RegistryPath)
 /*
  * FUNCTION: Initializes the IP subsystem
@@ -414,8 +422,15 @@ NTSTATUS IPStartup(PUNICODE_STRING RegistryPath)
  */
 {
     UINT i;
+    BOOLEAN Enabled = FALSE;
+    RTL_QUERY_REGISTRY_TABLE Query[] = {
+        {ReadIPEnableRouter, RTL_QUERY_REGISTRY_NOEXPAND, L"IPEnableRouter"},
+        {0}
+    };
 
-    TI_DbgPrint(MAX_TRACE, ("Called.\n"));
+    IPForwardingEnabled = NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,
+                                                           L"Tcpip\\Parameters",
+                                                           Query, &Enabled, NULL)) && Enabled;
 
     /* Initialize lookaside lists */
     ExInitializeNPagedLookasideList(

@@ -50,6 +50,95 @@ NTSTATUS ICMPSendDatagram(
 }
 
 
+/* Limit both error generation per IP timer tick and unresolved ARP work. */
+#define ICMP_ERROR_LIMIT 16
+static LONG ErrorBudget = ICMP_ERROR_LIMIT;
+static LONG PendingErrors;
+
+VOID ICMPResetErrorLimit(VOID)
+{
+    InterlockedExchange(&ErrorBudget, ICMP_ERROR_LIMIT);
+}
+
+static VOID ErrorComplete(PVOID Context, PNDIS_PACKET Packet, NDIS_STATUS Status)
+{
+    FreeNdisPacket(Packet);
+    InterlockedDecrement(&PendingErrors);
+}
+
+VOID ICMPForwardError(PIP_INTERFACE Interface, PIP_ADDRESS ReturnHop, PIP_PACKET Packet,
+                      UCHAR Type, UCHAR Code, USHORT NextHopMtu)
+{
+    PIPv4_HEADER Original = Packet->Header;
+    PIPv4_HEADER Header;
+    IP_PACKET Reply;
+    ADDRESS_FILE Sender;
+    PICMP_HEADER Error;
+    UINT Quote, Size;
+    UCHAR OriginalType;
+
+    /* The forwarding path has already validated the link and both addresses. */
+    if ((WN2H(Original->FlagsFragOfs) & IPv4_FRAGOFS_MASK) ||
+        Packet->TotalSize < Packet->HeaderSize + 8)
+        return;
+
+    if (Original->Protocol == IPPROTO_ICMP)
+    {
+        if (CopyPacketToBuffer((PCHAR)&OriginalType, Packet->NdisPacket,
+                               Packet->Position + Packet->HeaderSize, 1) != 1)
+            return;
+        switch (OriginalType)
+        {
+            case ICMP_TYPE_DEST_UNREACH:
+            case ICMP_TYPE_SOURCE_QUENCH:
+            case ICMP_TYPE_REDIRECT:
+            case ICMP_TYPE_TIME_EXCEEDED:
+            case ICMP_TYPE_PARAMETER:
+                return;
+        }
+    }
+
+    /* RFC 1812 section 4.3.2.3 limits the complete reply to 576 bytes. */
+    Size = min(Interface->MTU, 576);
+    if (Size < sizeof(IPv4_HEADER) + sizeof(ICMP_HEADER) + Packet->HeaderSize + 8)
+        return;
+    Quote = min(Packet->TotalSize, Size - sizeof(IPv4_HEADER) - sizeof(ICMP_HEADER));
+    Size = sizeof(ICMP_HEADER) + Quote;
+
+    if (ErrorBudget <= 0 || InterlockedDecrement(&ErrorBudget) < 0)
+        return;
+
+    IPInitializePacket(&Reply, IP_ADDRESS_V4);
+    if (InterlockedIncrement(&PendingErrors) > ICMP_ERROR_LIMIT ||
+        AllocatePacketWithBuffer(&Reply.NdisPacket, NULL, sizeof(IPv4_HEADER) + Size) !=
+        NDIS_STATUS_SUCCESS)
+    {
+        InterlockedDecrement(&PendingErrors);
+        return;
+    }
+
+    Sender.TTL = 128;
+    if (!NT_SUCCESS(AddGenericHeaderIPv4(&Sender, &Packet->SrcAddr, 0, &Interface->Unicast, 0,
+                                         &Reply, Size, IPPROTO_ICMP, 0, (PVOID *)&Error)) ||
+        CopyPacketToBuffer((PCHAR)(Error + 1), Packet->NdisPacket,
+                           Packet->Position, Quote) != Quote)
+        goto Failure;
+
+    RtlZeroMemory(Error, sizeof(*Error));
+    Error->Type = Type;
+    Error->Code = Code;
+    Error->Seq = WH2N(NextHopMtu); /* Low 16 bits of the unused word, RFC 1191. */
+    Error->Checksum = (USHORT)IPv4Checksum(Error, Size, 0);
+    Header = Reply.Header;
+    Header->Checksum = (USHORT)IPv4Checksum(Header, sizeof(*Header), 0);
+
+    if (NBForwardPacket(Interface, ReturnHop, Reply.NdisPacket, ErrorComplete))
+        return;
+
+Failure:
+    ErrorComplete(NULL, Reply.NdisPacket, NDIS_STATUS_FAILURE);
+}
+
 VOID ICMPReceive(
     PIP_INTERFACE Interface,
     PIP_PACKET IPPacket)
@@ -82,7 +171,8 @@ VOID ICMPReceive(
 
     RawIpReceive(Interface, IPPacket);
 
-    if (ICMPHeader->Type == ICMP_TYPE_ECHO_REQUEST)
+    if (ICMPHeader->Type == ICMP_TYPE_ECHO_REQUEST &&
+        (Interface == Loopback || AddrIsLocalUnicast(&IPPacket->DstAddr)))
     {
         ICMPReply(Interface, IPPacket, ICMP_TYPE_ECHO_REPLY, 0);
     }

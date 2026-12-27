@@ -1252,9 +1252,9 @@ NTSTATUS TdiSendDatagram(
                          BufferLength,
                          Addr);
 
-    /* Does not block...  The MDL is deleted in the send completion
-       routine. */
-    return TdiCall(*Irp, DeviceObject, NULL, NULL);
+    /* Once submitted, the completion routine owns the request even for inline completion. */
+    TdiCall(*Irp, DeviceObject, NULL, NULL);
+    return STATUS_PENDING;
 }
 
 NTSTATUS TdiDisconnect(

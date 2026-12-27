@@ -57,6 +57,9 @@ BOOLEAN AddrIsEqualIPv4(
 PIP_INTERFACE AddrLocateInterface(
     PIP_ADDRESS MatchAddress);
 
+BOOLEAN AddrIsLocalUnicast(
+    PIP_ADDRESS Address);
+
 PADDRESS_FILE AddrSearchFirst(
     PIP_ADDRESS Address,
     USHORT Port,

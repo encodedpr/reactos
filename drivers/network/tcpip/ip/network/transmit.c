@@ -56,7 +56,8 @@ NTSTATUS IPSendFragment(
     TI_DbgPrint(MAX_TRACE, ("Called. NdisPacket (0x%X)  NCE (0x%X).\n", NdisPacket, NCE));
 
     TI_DbgPrint(MAX_TRACE, ("NCE->State = %d.\n", NCE->State));
-    return NBQueuePacket(NCE, NdisPacket, IPSendComplete, IFC);
+    return NBQueuePacket(NCE, NdisPacket, IPSendComplete, IFC) ?
+           STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
 BOOLEAN PrepareNextFragment(

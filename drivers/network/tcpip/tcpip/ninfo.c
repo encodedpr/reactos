@@ -17,7 +17,7 @@
 TDI_STATUS InfoTdiQueryGetRouteTable( PIP_INTERFACE IF, PNDIS_BUFFER Buffer, PUINT BufferSize ) {
     TDI_STATUS Status;
     KIRQL OldIrql;
-    UINT RtCount = CountFIBs(IF);
+    UINT RtCount = CopyFIBs(IF, NULL, 0);
     UINT Size = sizeof( IPROUTE_ENTRY ) * RtCount;
     PFIB_ENTRY RCache, RCacheCur;
     PIPROUTE_ENTRY RouteEntries, RtCurrent;
@@ -43,10 +43,10 @@ TDI_STATUS InfoTdiQueryGetRouteTable( PIP_INTERFACE IF, PNDIS_BUFFER Buffer, PUI
 
     RtlZeroMemory( RouteEntries, Size );
 
-    RtCount = CopyFIBs( IF, RCache );
+    RtCount = CopyFIBs(IF, RCache, RtCount);
+    Size = sizeof(IPROUTE_ENTRY) * RtCount;
 
     while( RtCurrent < RouteEntries + RtCount ) {
-	ASSERT(RCacheCur->Router);
 
 	RtlCopyMemory( &RtCurrent->Dest,
 		       &RCacheCur->NetworkAddress.Address,
@@ -55,7 +55,7 @@ TDI_STATUS InfoTdiQueryGetRouteTable( PIP_INTERFACE IF, PNDIS_BUFFER Buffer, PUI
 		       &RCacheCur->Netmask.Address,
 		       sizeof(RtCurrent->Mask) );
 	RtlCopyMemory( &RtCurrent->Gw,
-		       &RCacheCur->Router->Address.Address,
+		       &RCacheCur->Gateway.Address,
 		       sizeof(RtCurrent->Gw) );
 
 	RtCurrent->Metric1 = RCacheCur->Metric;
@@ -158,13 +158,15 @@ TDI_STATUS InfoTdiQueryGetIPSnmpInfo( TDIEntityID ID,
 				      PUINT BufferSize ) {
     IPSNMPInfo SnmpInfo;
     UINT IfCount = CountInterfaces();
-    UINT RouteCount = CountFIBs(IF);
+    UINT RouteCount = CopyFIBs(IF, NULL, 0);
     TDI_STATUS Status = TDI_INVALID_REQUEST;
 
     TI_DbgPrint(DEBUG_INFO, ("Called.\n"));
 
     RtlZeroMemory(&SnmpInfo, sizeof(SnmpInfo));
 
+    SnmpInfo.ipsi_forwarding = IPForwardingEnabled ? 1 : 2; /* RFC 1213 ipForwarding */
+    SnmpInfo.ipsi_forwdatagrams = IPForwardedDatagrams;
     SnmpInfo.ipsi_numif = IfCount;
     SnmpInfo.ipsi_numaddr = 1;
     SnmpInfo.ipsi_numroutes = RouteCount;
@@ -327,17 +329,13 @@ TDI_STATUS InfoTdiSetRoute(PIP_INTERFACE IF, PVOID Buffer, UINT BufferSize)
 
     if( Route->Type == IP_ROUTE_TYPE_ADD ) { /* Add the route */
         TI_DbgPrint(DEBUG_INFO,("Adding route (%s)\n", A2S(&Address)));
-        IF->Metric = Route->Metric1;
-	if (!RouterCreateRoute(&Address, &Netmask, &Router, IF))
+        if (!RouterAddRoute(&Address, &Netmask, &Router, IF, Route->Metric1))
 	    return TDI_NO_RESOURCES;
 
         return TDI_SUCCESS;
      } else if( Route->Type == IP_ROUTE_TYPE_DEL ) {
 	TI_DbgPrint(DEBUG_INFO,("Removing route (%s)\n", A2S(&Address)));
-	if (NT_SUCCESS(RouterRemoveRoute( &Address, &Router )))
-            return TDI_SUCCESS;
-        else
-            return TDI_INVALID_PARAMETER;
+        return RouterRemoveRoute(&Address, &Netmask, &Router, IF);
      }
 
      return TDI_INVALID_REQUEST;

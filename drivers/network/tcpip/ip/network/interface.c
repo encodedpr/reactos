@@ -86,8 +86,9 @@ NTSTATUS GetInterfaceName( PIP_INTERFACE Interface,
     return Status;
 }
 
-PIP_INTERFACE AddrLocateInterface(
-    PIP_ADDRESS MatchAddress)
+static PIP_INTERFACE LocateInterface(
+    PIP_ADDRESS MatchAddress,
+    BOOLEAN IncludeBroadcast)
 {
     KIRQL OldIrql;
     PIP_INTERFACE RetIF = NULL;
@@ -96,8 +97,8 @@ PIP_INTERFACE AddrLocateInterface(
     TcpipAcquireSpinLock(&InterfaceListLock, &OldIrql);
 
     ForEachInterface(CurrentIF) {
-	if( AddrIsEqual( &CurrentIF->Unicast, MatchAddress ) ||
-            AddrIsEqual( &CurrentIF->Broadcast, MatchAddress ) ) {
+        if (AddrIsEqual(&CurrentIF->Unicast, MatchAddress) ||
+            (IncludeBroadcast && AddrIsEqual(&CurrentIF->Broadcast, MatchAddress))) {
             RetIF = CurrentIF;
             break;
 	}
@@ -106,6 +107,16 @@ PIP_INTERFACE AddrLocateInterface(
     TcpipReleaseSpinLock(&InterfaceListLock, OldIrql);
 
     return RetIF;
+}
+
+PIP_INTERFACE AddrLocateInterface(PIP_ADDRESS MatchAddress)
+{
+    return LocateInterface(MatchAddress, TRUE);
+}
+
+BOOLEAN AddrIsLocalUnicast(PIP_ADDRESS Address)
+{
+    return !AddrIsUnspecified(Address) && LocateInterface(Address, FALSE) != NULL;
 }
 
 BOOLEAN HasPrefix(

@@ -251,6 +251,45 @@ test_GetNetworkParams(VOID)
     HeapFree(GetProcessHeap(), 0, FixedInfo);
 }
 
+/* Read-only so the same test can run on a host and on a router. */
+START_TEST(GetIpStatistics)
+{
+    MIB_IPSTATS Stats;
+    PFIXED_INFO Info;
+    ULONG Size = 0;
+    DWORD Error;
+
+    Error = GetIpStatistics(&Stats);
+    ok(Error == NO_ERROR, "GetIpStatistics returned %lu\n", Error);
+    if (Error != NO_ERROR)
+        return;
+
+    ok(Stats.dwForwarding == MIB_IP_FORWARDING || Stats.dwForwarding == MIB_IP_NOT_FORWARDING,
+       "Invalid ipForwarding value %lu\n", Stats.dwForwarding);
+    trace("ipForwarding %lu, ipForwDatagrams %lu\n", Stats.dwForwarding, Stats.dwForwDatagrams);
+
+    Error = GetNetworkParams(NULL, &Size);
+    ok(Error == ERROR_BUFFER_OVERFLOW, "GetNetworkParams size query returned %lu\n", Error);
+    if (Error != ERROR_BUFFER_OVERFLOW)
+        return;
+
+    Info = HeapAlloc(GetProcessHeap(), 0, Size);
+    if (!Info)
+    {
+        skip("Unable to allocate FIXED_INFO\n");
+        return;
+    }
+    Error = GetNetworkParams(Info, &Size);
+    ok(Error == NO_ERROR, "GetNetworkParams returned %lu\n", Error);
+    if (Error == NO_ERROR)
+    {
+        ok(!!Info->EnableRouting == (Stats.dwForwarding == MIB_IP_FORWARDING),
+           "EnableRouting %u disagrees with ipForwarding %lu\n",
+           Info->EnableRouting, Stats.dwForwarding);
+    }
+    HeapFree(GetProcessHeap(), 0, Info);
+}
+
 START_TEST(GetNetworkParams)
 {
     test_GetNetworkParams();

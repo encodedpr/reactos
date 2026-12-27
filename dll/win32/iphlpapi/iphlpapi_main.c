@@ -848,31 +848,25 @@ DWORD WINAPI GetBestRoute(DWORD dwDestAddr, DWORD dwSourceAddr, PMIB_IPFORWARDRO
   if (!pBestRoute)
     return ERROR_INVALID_PARAMETER;
 
-  AllocateAndGetIpForwardTableFromStack(&table, FALSE, GetProcessHeap(), 0);
-  if (table) {
-    DWORD ndx, minMaskSize, matchedNdx = 0;
+  ret = AllocateAndGetIpForwardTableFromStack(&table, FALSE, GetProcessHeap(), 0);
+  if (ret == NO_ERROR) {
+    PMIB_IPFORWARDROW best = NULL;
+    DWORD ndx;
 
-    for (ndx = 0, minMaskSize = 255; ndx < table->dwNumEntries; ndx++) {
-      if ((dwDestAddr & table->table[ndx].dwForwardMask) ==
-       (table->table[ndx].dwForwardDest & table->table[ndx].dwForwardMask)) {
-        DWORD hostMaskSize;
-
-        if (!_BitScanForward(&hostMaskSize, ntohl(table->table[ndx].dwForwardMask)))
-        {
-            hostMaskSize = 32;
-        }
-        if (hostMaskSize < minMaskSize) {
-          minMaskSize = hostMaskSize;
-          matchedNdx = ndx;
-        }
-      }
+    for (ndx = 0; ndx < table->dwNumEntries; ndx++) {
+      PMIB_IPFORWARDROW row = &table->table[ndx];
+      if ((dwDestAddr & row->dwForwardMask) != row->dwForwardDest)
+        continue;
+      if (!best || ntohl(row->dwForwardMask) > ntohl(best->dwForwardMask) ||
+          (row->dwForwardMask == best->dwForwardMask && row->dwForwardMetric1 < best->dwForwardMetric1))
+        best = row;
     }
-    memcpy(pBestRoute, &table->table[matchedNdx], sizeof(MIB_IPFORWARDROW));
+    if (best)
+      *pBestRoute = *best;
+    else
+      ret = ERROR_HOST_UNREACHABLE;
     HeapFree(GetProcessHeap(), 0, table);
-    ret = ERROR_SUCCESS;
   }
-  else
-    ret = ERROR_OUTOFMEMORY;
   TRACE("returning %ld\n", ret);
   return ret;
 }
@@ -1981,6 +1975,7 @@ DWORD WINAPI GetIpStatisticsEx(PMIB_IPSTATS pStats, DWORD dwFamily)
 DWORD WINAPI GetNetworkParams(PFIXED_INFO pFixedInfo, PULONG pOutBufLen)
 {
   DWORD ret, size, type;
+  MIB_IPSTATS stats;
   LONG regReturn;
   HKEY hKey;
   PIPHLP_RES_INFO resInfo;
@@ -2108,8 +2103,9 @@ DWORD WINAPI GetNetworkParams(PFIXED_INFO pFixedInfo, PULONG pOutBufLen)
   }
 
   disposeResInfo( resInfo );
-  /* FIXME: can check whether routing's enabled in /proc/sys/net/ipv4/ip_forward
-     I suppose could also check for a listener on port 53 to set EnableDns */
+  if (GetIpStatistics(&stats) == NO_ERROR)
+    pFixedInfo->EnableRouting = (stats.dwForwarding == MIB_IP_FORWARDING);
+  /* FIXME: Set EnableDns. */
   ret = NO_ERROR;
   TRACE("returning %ld\n", ret);
 
