@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS API tests
  * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
- * PURPOSE:     Connected UDP default and explicit destinations on IPv4 loopback
+ * PURPOSE:     UDP datagram tests on IPv4 loopback
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  */
 
@@ -238,4 +238,67 @@ Cleanup:
         WSACloseEvent(SingleRequest.hEvent);
     if (SplitRequest.hEvent)
         WSACloseEvent(SplitRequest.hEvent);
+}
+
+static VOID
+TestScatter(UDP_PAIR *Pair, DWORD Count, BOOL Truncate, BOOL Peek)
+{
+    CHAR First[] = "!........!";
+    CHAR Last[] = "!.....!";
+    WSABUF Split[] = {{0, NULL}, {3, First + 1}, {0, NULL}, {5, Last + 1}};
+    WSABUF Single = {8, First + 1};
+    WSABUF Two[] = {Split[1], Split[3]};
+    WSABUF *Buffers = Count == 1 ? &Single : Count == 2 ? Two : Split;
+    SOCKADDR_IN Source = {0};
+    DWORD Bytes = 0, Flags = Peek ? MSG_PEEK : 0;
+    INT Result, Error, Length = sizeof(Source);
+
+    if (Truncate)
+        Buffers[Count - 1].len--;
+
+    Result = sendto(Pair->Sender, Payload, 8, 0, (SOCKADDR *)&Pair->Address,
+                    sizeof(Pair->Address));
+    ok(Result == 8, "sendto returned %d, error %d\n", Result, WSAGetLastError());
+    if (Result != 8 || !WaitForPacket(Pair->Receiver))
+        return;
+    Result = WSARecvFrom(Pair->Receiver, Buffers, Count, &Bytes, &Flags,
+                         (SOCKADDR *)&Source, &Length, NULL, NULL);
+    Error = WSAGetLastError();
+    if (Truncate)
+    {
+        ok(Result == SOCKET_ERROR && Error == WSAEMSGSIZE,
+           "Short receive returned %d, error %d\n", Result, Error);
+    }
+    else
+    {
+        ok(!Result && Bytes == 8, "%lu buffers returned %d, %lu bytes, error %d\n",
+           Count, Result, Bytes, Error);
+    }
+    CheckSource(Pair->Sender, &Source, Length);
+    if (Peek)
+        CheckPacket(Pair, Payload, 8);
+    ok(!memcmp(First, Count == 1 ? "!ABCDEFGH!" : "!ABC.....!", sizeof(First)),
+       "Wrong first buffer or guard bytes with %lu buffers\n", Count);
+    ok(!memcmp(Last, Count == 1 ? "!.....!" : Truncate ? "!DEFG.!" : "!DEFGH!", sizeof(Last)),
+       "Wrong last buffer or guard bytes with %lu buffers, truncated %d\n", Count, Truncate);
+}
+
+START_TEST(WSARecvFrom)
+{
+    UDP_PAIR Pair;
+    INT Result;
+
+    if (!OpenPair(&Pair))
+        return;
+    TestScatter(&Pair, 1, FALSE, FALSE);
+    TestScatter(&Pair, 2, FALSE, TRUE);
+    TestScatter(&Pair, 4, FALSE, FALSE);
+    TestScatter(&Pair, 2, TRUE, FALSE);
+
+    /* A short receive discards the remainder of that datagram. */
+    Result = sendto(Pair.Sender, "Z", 1, 0, (SOCKADDR *)&Pair.Address, sizeof(Pair.Address));
+    ok(Result == 1, "Marker send returned %d, error %d\n", Result, WSAGetLastError());
+    if (Result == 1)
+        CheckPacket(&Pair, "Z", 1);
+    ClosePair(&Pair);
 }
