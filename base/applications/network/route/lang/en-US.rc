@@ -11,7 +11,7 @@ BEGIN
     IDS_USAGE1 "\n\
 Manipulates the network routing tables.\n\n\
 ROUTE [-f] [-p] command [destination]\n\
-                [MASK netmask] [gateway] [METRIC metric]\n\n\
+                [MASK netmask] [gateway] [METRIC metric] [IF interface]\n\n\
   -f           Cleans the routing table of all gateway entries prior to\n\
                executing the command. Can be used with the ADD and\n\
                DELETE command.\n\n\
@@ -27,14 +27,16 @@ ROUTE [-f] [-p] command [destination]\n\
                If not specified, it defaults to 255.255.255.255.\n\
   gateway      Specifies the Gateway.\n\
   metric       Specifies the Metric, ie. cost for the destination.\n\
-  interface    Specifies the interface number for the specifies route.\n"
+  interface    Specifies the interface index for a nonpersistent ADD.\n\
+               Use decimal or 0x-prefixed hexadecimal. If omitted, the\n\
+               interface is determined from the gateway.\n"
 
     IDS_USAGE2 "\n\
 route add usage:\n\
-route add <target> [mask <mask>] <gw> [metric <m>]\n\
+route add <target> [mask <mask>] <gw> [metric <m>] [if <index>]\n\
   Adds a route to the IP route table.\n\
   <target> is the network or host to add a route to.\n\
-  <mask>   is the netmask to use (autodetected if unspecified)\n\
+  <mask>   is the netmask to use (defaults to 255.255.255.255)\n\
   <gw>     is the gateway to use to access the network\n\
   <m>      is the metric to use (lower is preferred)\n"
 

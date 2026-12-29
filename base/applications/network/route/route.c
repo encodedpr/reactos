@@ -512,13 +512,19 @@ PrintRoutes(
     return (Error == ERROR_SUCCESS) ? 0 : 2;
 }
 
-static BOOL ParseAddress(PCWSTR Text, PDWORD Address)
+static
+BOOL
+ParseAddress(
+    _In_ PCWSTR Text,
+    _Out_ PDWORD Address)
 {
     IN_ADDR Value;
     PCWSTR End;
 
-    if (RtlIpv4StringToAddressW(Text, TRUE, &End, &Value) != 0 || *End)
+    /* Accept legacy IPv4 forms, but require the entire argument to be consumed. */
+    if (RtlIpv4StringToAddressW(Text, FALSE, &End, &Value) != 0 || *End != UNICODE_NULL)
         return FALSE;
+
     *Address = Value.s_addr;
     return TRUE;
 }
@@ -532,12 +538,13 @@ ConvertAddCmdLine(
     _In_ int start)
 {
     int i;
-    WCHAR *End;
     BOOL HaveGateway = FALSE;
 
     if (argc <= start || !ParseAddress(argv[start], &RowToAdd->dwForwardDest))
         return FALSE;
-    RowToAdd->dwForwardMask = INADDR_NONE;
+
+    /* Default to a host route when MASK is omitted. */
+    RowToAdd->dwForwardMask = MAXDWORD;
 
     for (i = start + 1; i < argc; i++)
     {
@@ -554,11 +561,24 @@ ConvertAddCmdLine(
         }
         else if (!_wcsicmp(argv[i], L"if"))
         {
-            if (++i >= argc)
+            PCWSTR Text;
+            PWSTR End;
+            DWORD Index;
+            int Base;
+
+            if (++i >= argc || RowToAdd->dwForwardIfIndex)
                 return FALSE;
-            RowToAdd->dwForwardIfIndex = wcstoul(argv[i], &End, 0);
-            if (*End || !RowToAdd->dwForwardIfIndex || RowToAdd->dwForwardIfIndex == MAXDWORD)
+
+            Text = argv[i];
+            if (*Text < L'0' || *Text > L'9')
                 return FALSE;
+
+            Base = !_wcsnicmp(Text, L"0x", 2) ? 16 : 10;
+            Index = wcstoul(Text, &End, Base);
+            if (*End != UNICODE_NULL || Index == 0 || Index == MAXDWORD)
+                return FALSE;
+
+            RowToAdd->dwForwardIfIndex = Index;
         }
         else
         {
@@ -568,7 +588,7 @@ ConvertAddCmdLine(
         }
     }
 
-    if (!HaveGateway || (RowToAdd->dwForwardDest & ~RowToAdd->dwForwardMask))
+    if (!HaveGateway || (RowToAdd->dwForwardDest & ~RowToAdd->dwForwardMask) != 0)
         return FALSE;
 
     /* Restrict metric value to range 1 to 9999 */
@@ -679,27 +699,42 @@ AddRoute(
     if ((argc <= start) || !ConvertAddCmdLine(&RowToAdd, argc, argv, start))
         return 1;
 
-    if (!(flags & PERSISTENT_FLAG) && !RowToAdd.dwForwardIfIndex &&
-        GetBestInterface(RowToAdd.dwForwardNextHop, &RowToAdd.dwForwardIfIndex) != NO_ERROR)
+    /* PersistentRoutes stores only destination, mask, gateway and metric. */
+    if ((flags & PERSISTENT_FLAG) && RowToAdd.dwForwardIfIndex)
+        return 1;
+
+    if (!(flags & PERSISTENT_FLAG) && !RowToAdd.dwForwardIfIndex)
     {
-        ConResPrintf(StdErr, IDS_ROUTE_ADD_ERROR);
-        return 2;
+        Error = GetBestInterface(RowToAdd.dwForwardNextHop, &RowToAdd.dwForwardIfIndex);
+        if (Error != NO_ERROR || !RowToAdd.dwForwardIfIndex)
+            goto failed;
     }
 
     if (flags & DELETE_FLAG)
-        DeleteCustomRoutes();
+    {
+        /* Validate the interface before flushing any routes. */
+        if (!(flags & PERSISTENT_FLAG))
+        {
+            MIB_IFROW Interface = { 0 };
+
+            Interface.dwIndex = RowToAdd.dwForwardIfIndex;
+            if (GetIfEntry(&Interface) != NO_ERROR)
+                goto failed;
+        }
+        if (DeleteCustomRoutes() != ERROR_SUCCESS)
+            goto failed;
+    }
 
     if (flags & PERSISTENT_FLAG)
         Error = CreatePersistentIpForwardEntry(&RowToAdd);
     else
         Error = CreateIpForwardEntry(&RowToAdd);
-    if (Error != ERROR_SUCCESS)
-    {
-        ConResPrintf(StdErr, IDS_ROUTE_ADD_ERROR);
-        return 2;
-    }
+    if (Error == ERROR_SUCCESS)
+        return 0;
 
-    return 0;
+failed:
+    ConResPrintf(StdErr, IDS_ROUTE_ADD_ERROR);
+    return 2;
 }
 
 static

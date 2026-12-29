@@ -29,69 +29,110 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(iphlpapi);
 
-DWORD createIpForwardEntry( PMIB_IPFORWARDROW pRoute ) {
-    HANDLE tcpFile;
-    NTSTATUS status = openTcpFile( &tcpFile, FILE_READ_DATA | FILE_WRITE_DATA );
-    TCP_REQUEST_SET_INFORMATION_EX_ROUTE_ENTRY req =
-        TCP_REQUEST_SET_INFORMATION_INIT;
-    IPRouteEntry *rte;
-    TDIEntityID   id;
-    DWORD         returnSize = 0;
+/* An interface index is not an ordinal in the TDI entity list. */
+static
+NTSTATUS
+GetRouteEntity(
+    _In_ HANDLE TcpFile,
+    _In_ DWORD Index,
+    _Out_ TDIEntityID *Entity)
+{
+    TDIEntityID *Entities;
+    DWORD Count, i;
+    NTSTATUS Status;
 
-    TRACE("Called.\n");
+    Status = tdiGetEntityIDSet(TcpFile, &Entities, &Count);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-    if( NT_SUCCESS(status) ) {
-        status = getNthIpEntity( tcpFile, pRoute->dwForwardIfIndex, &id );
+    for (i = 0; i < Count; ++i)
+    {
+        IPAddrEntry *Addresses;
+        DWORD AddressCount, j;
 
-        if( NT_SUCCESS(status) ) {
-            req.Req.ID.toi_class                = INFO_CLASS_PROTOCOL;
-            req.Req.ID.toi_type                 = INFO_TYPE_PROVIDER;
-            req.Req.ID.toi_id                   = IP_MIB_ARPTABLE_ENTRY_ID;
-            req.Req.ID.toi_entity.tei_instance  = id.tei_instance;
-            req.Req.ID.toi_entity.tei_entity    = CL_NL_ENTITY;
-            req.Req.BufferSize                  = sizeof(*rte);
-            rte                                 =
-                (IPRouteEntry *)&req.Req.Buffer[0];
+        if (Entities[i].tei_entity != CL_NL_ENTITY)
+            continue;
 
-            // dwForwardPolicy
-            // dwForwardNextHopAS
-            rte->ire_dest    = pRoute->dwForwardDest;
-            rte->ire_mask    = pRoute->dwForwardMask;
-            rte->ire_gw      = pRoute->dwForwardNextHop;
-            rte->ire_index   = pRoute->dwForwardIfIndex;
-            rte->ire_type    = IP_FORWARD_ADD;
-            rte->ire_proto   = pRoute->dwForwardProto;
-            rte->ire_age     = pRoute->dwForwardAge;
-            rte->ire_metric1 = pRoute->dwForwardMetric1;
-            rte->ire_metric2 = pRoute->dwForwardMetric2;
-            rte->ire_metric3 = pRoute->dwForwardMetric3;
-            rte->ire_metric4 = pRoute->dwForwardMetric4;
-            rte->ire_metric5 = pRoute->dwForwardMetric5;
+        Status = tdiGetIpAddrsForIpEntity(TcpFile, &Entities[i], &Addresses, &AddressCount);
+        if (!NT_SUCCESS(Status))
+            break;
 
-            if (!DeviceIoControl( tcpFile,
-                                      IOCTL_TCP_SET_INFORMATION_EX,
-                                      &req,
-                                      sizeof(req),
-                                      NULL,
-                                      0,
-                                      &returnSize,
-                                      NULL ))
-            {
-                DWORD error = GetLastError();
-                closeTcpFile(tcpFile);
-                return error;
-            }
+        for (j = 0; j < AddressCount; ++j)
+        {
+            if (Addresses[j].iae_index == Index)
+                break;
         }
+        tdiFreeThingSet(Addresses);
 
-        closeTcpFile( tcpFile );
+        if (j < AddressCount)
+        {
+            *Entity = Entities[i];
+            tdiFreeThingSet(Entities);
+            return STATUS_SUCCESS;
+        }
     }
 
-    TRACE("Returning: %08x (IOCTL was %08x)\n", status, IOCTL_TCP_SET_INFORMATION_EX);
+    tdiFreeThingSet(Entities);
+    return NT_SUCCESS(Status) ? STATUS_INVALID_PARAMETER : Status;
+}
 
-    if( NT_SUCCESS(status) )
-	return NO_ERROR;
-    else
-	return status;
+static
+DWORD
+ChangeIpForwardEntry(
+    _In_ PMIB_IPFORWARDROW Route,
+    _In_ DWORD Type)
+{
+    TCP_REQUEST_SET_INFORMATION_EX_ROUTE_ENTRY Request = TCP_REQUEST_SET_INFORMATION_INIT;
+    IPRouteEntry *Entry = (IPRouteEntry *)Request.Req.Buffer;
+    TDIEntityID Entity;
+    HANDLE TcpFile;
+    NTSTATUS Status;
+    DWORD BytesReturned, Error = NO_ERROR;
+
+    Status = openTcpFile(&TcpFile, FILE_READ_DATA | FILE_WRITE_DATA);
+    if (!NT_SUCCESS(Status))
+        return RtlNtStatusToDosError(Status);
+
+    Status = GetRouteEntity(TcpFile, Route->dwForwardIfIndex, &Entity);
+    if (!NT_SUCCESS(Status))
+    {
+        closeTcpFile(TcpFile);
+        return RtlNtStatusToDosError(Status);
+    }
+
+    Request.Req.ID.toi_class = INFO_CLASS_PROTOCOL;
+    Request.Req.ID.toi_type = INFO_TYPE_PROVIDER;
+    Request.Req.ID.toi_id = IP_MIB_ARPTABLE_ENTRY_ID;
+    Request.Req.ID.toi_entity = Entity;
+    Request.Req.BufferSize = sizeof(*Entry);
+
+    Entry->ire_dest = Route->dwForwardDest;
+    Entry->ire_mask = Route->dwForwardMask;
+    Entry->ire_gw = Route->dwForwardNextHop;
+    Entry->ire_index = Route->dwForwardIfIndex;
+    Entry->ire_type = Type;
+    Entry->ire_proto = Route->dwForwardProto;
+    Entry->ire_age = Route->dwForwardAge;
+    Entry->ire_metric1 = Route->dwForwardMetric1;
+    Entry->ire_metric2 = Type == IP_FORWARD_ADD ? Route->dwForwardMetric2 : INADDR_NONE;
+    Entry->ire_metric3 = Type == IP_FORWARD_ADD ? Route->dwForwardMetric3 : INADDR_NONE;
+    Entry->ire_metric4 = Type == IP_FORWARD_ADD ? Route->dwForwardMetric4 : INADDR_NONE;
+    Entry->ire_metric5 = Type == IP_FORWARD_ADD ? Route->dwForwardMetric5 : INADDR_NONE;
+
+    if (!DeviceIoControl(TcpFile, IOCTL_TCP_SET_INFORMATION_EX,
+                         &Request, sizeof(Request), NULL, 0, &BytesReturned, NULL))
+    {
+        Error = GetLastError();
+    }
+
+    closeTcpFile(TcpFile);
+    return Error;
+}
+
+DWORD
+createIpForwardEntry(PMIB_IPFORWARDROW pRoute)
+{
+    return ChangeIpForwardEntry(pRoute, IP_FORWARD_ADD);
 }
 
 DWORD setIpForwardEntry( PMIB_IPFORWARDROW pRoute ) {
@@ -99,67 +140,8 @@ DWORD setIpForwardEntry( PMIB_IPFORWARDROW pRoute ) {
     return (DWORD) 0;
 }
 
-DWORD deleteIpForwardEntry( PMIB_IPFORWARDROW pRoute ) {
-    HANDLE tcpFile;
-    NTSTATUS status = openTcpFile( &tcpFile, FILE_READ_DATA | FILE_WRITE_DATA );
-    TCP_REQUEST_SET_INFORMATION_EX_ROUTE_ENTRY req =
-        TCP_REQUEST_SET_INFORMATION_INIT;
-    IPRouteEntry *rte;
-    TDIEntityID   id;
-    DWORD         returnSize = 0;
-
-    TRACE("Called.\n");
-
-    if( NT_SUCCESS(status) ) {
-        status = getNthIpEntity( tcpFile, pRoute->dwForwardIfIndex, &id );
-
-        if( NT_SUCCESS(status) ) {
-            req.Req.ID.toi_class                = INFO_CLASS_PROTOCOL;
-            req.Req.ID.toi_type                 = INFO_TYPE_PROVIDER;
-            req.Req.ID.toi_id                   = IP_MIB_ARPTABLE_ENTRY_ID;
-            req.Req.ID.toi_entity.tei_instance  = id.tei_instance;
-            req.Req.ID.toi_entity.tei_entity    = CL_NL_ENTITY;
-            req.Req.BufferSize                  = sizeof(*rte);
-            rte                                 =
-                (IPRouteEntry *)&req.Req.Buffer[0];
-
-            // dwForwardPolicy
-            // dwForwardNextHopAS
-            rte->ire_dest    = pRoute->dwForwardDest;
-            rte->ire_mask    = pRoute->dwForwardMask;
-            rte->ire_gw      = pRoute->dwForwardNextHop;
-            rte->ire_index   = pRoute->dwForwardIfIndex;
-            rte->ire_type    = IP_FORWARD_DEL;
-            rte->ire_proto   = pRoute->dwForwardProto;
-            rte->ire_age     = pRoute->dwForwardAge;
-            rte->ire_metric1 = pRoute->dwForwardMetric1;
-            rte->ire_metric2 = INADDR_NONE;
-            rte->ire_metric3 = INADDR_NONE;
-            rte->ire_metric4 = INADDR_NONE;
-            rte->ire_metric5 = INADDR_NONE;
-
-            if (!DeviceIoControl( tcpFile,
-                                      IOCTL_TCP_SET_INFORMATION_EX,
-                                      &req,
-                                      sizeof(req),
-                                      NULL,
-                                      0,
-                                      &returnSize,
-                                      NULL ))
-            {
-                DWORD error = GetLastError();
-                closeTcpFile(tcpFile);
-                return error;
-            }
-        }
-
-        closeTcpFile( tcpFile );
-    }
-
-    TRACE("Returning: %08x (IOCTL was %08x)\n", status, IOCTL_TCP_SET_INFORMATION_EX);
-
-    if( NT_SUCCESS(status) )
-	return NO_ERROR;
-    else
-	return status;
+DWORD
+deleteIpForwardEntry(PMIB_IPFORWARDROW pRoute)
+{
+    return ChangeIpForwardEntry(pRoute, IP_FORWARD_DEL);
 }
