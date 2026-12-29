@@ -1,0 +1,5 @@
+add_executable(route_apitest add.c testlist.c)
+target_link_libraries(route_apitest wine ${PSEH_LIB})
+set_module_type(route_apitest win32cui)
+add_importlibs(route_apitest iphlpapi ws2_32 msvcrt kernel32)
+add_rostests_file(TARGET route_apitest)

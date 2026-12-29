@@ -1,5 +1,12 @@
 
 list(APPEND SOURCE
+    socket_completion.c
+    recvmsg.c
+    ipv4_local.c
+    WSASendTo.c
+    WSARecvFrom.c
+    recvudp.c
+    emptyudp.c
     bind.c
     broadcast.c
     close.c

@@ -13,9 +13,13 @@ extern void func_GetOwnerModuleFromTcpEntry(void);
 extern void func_GetOwnerModuleFromUdpEntry(void);
 extern void func_icmp(void);
 extern void func_SendARP(void);
+extern void func_GetIpForwardTable_Dhcp(void);
+extern void func_IpReleaseAddress(void);
 
 const struct test winetest_testlist[] =
 {
+    { "IpReleaseAddress", func_IpReleaseAddress },
+    { "GetIpForwardTable_Dhcp", func_GetIpForwardTable_Dhcp },
     { "GetAdaptersAddresses",       func_GetAdaptersAddresses },
     { "GetBestRoute",               func_GetBestRoute },
     { "GetExtendedTcpTable",        func_GetExtendedTcpTable },

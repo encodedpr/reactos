@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS API Tests
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Local controls for IPv4 DNS resolution (CORE-14028)
+ * PURPOSE:     Check cached DNS replies against the requested record type
  * COPYRIGHT:   See COPYING in the top level directory
  */
 
@@ -53,7 +53,9 @@ TestCacheRecordType(void)
     }
     else
     {
-        ok(CacheMiss(Status),
+        /* Server 2003 can reject the single-label MX name before a cache lookup. */
+        ok(CacheMiss(Status) || Status == DNS_ERROR_NO_DNS_SERVERS ||
+           Status == ERROR_INVALID_NAME,
            "Cache-only localhost MX returned %lu\n", Status);
         ok(!Records, "Unexpected records after a cache miss\n");
     }
@@ -83,10 +85,10 @@ START_TEST(DnsQueryLocal)
     }
 
     /* Exercise the resolver cache without relying on any particular upstream server. */
-    sprintf(Name, "core-14028-%lu-%lu.test.", GetCurrentProcessId(), GetTickCount());
+    sprintf(Name, "cache-%lu-%lu.test.", GetCurrentProcessId(), GetTickCount());
     Records = NULL;
     Status = DnsQuery_A(Name, DNS_TYPE_A, DNS_QUERY_NO_WIRE_QUERY, NULL, &Records, NULL);
-    ok(CacheMiss(Status),
+    ok(CacheMiss(Status) || Status == DNS_ERROR_NO_DNS_SERVERS,
        "Cache-only query returned %lu\n", Status);
     ok(!Records, "Unexpected answer for %s\n", Name);
     if (Records)

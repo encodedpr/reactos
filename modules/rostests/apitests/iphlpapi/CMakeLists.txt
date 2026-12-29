@@ -1,5 +1,7 @@
 
 list(APPEND SOURCE
+    IpReleaseAddress.c
+    GetIpForwardTable_Dhcp.c
     GetAdaptersAddresses.c
     GetBestRoute.c
     GetExtendedTcpTable.c

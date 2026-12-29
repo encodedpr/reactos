@@ -27,9 +27,19 @@ extern void func_WSARecv(void);
 extern void func_WSARecvFrom(void);
 extern void func_WSASendTo(void);
 extern void func_WSAStartup(void);
+extern void func_emptyudp(void);
+extern void func_recvudp(void);
+extern void func_ipv4_local(void);
+extern void func_recvmsg(void);
+extern void func_socket_completion(void);
 
 const struct test winetest_testlist[] =
 {
+    { "socket_completion", func_socket_completion },
+    { "recvmsg", func_recvmsg },
+    { "ipv4_local", func_ipv4_local },
+    { "recvudp", func_recvudp },
+    { "emptyudp", func_emptyudp },
     { "bind", func_bind },
     { "broadcast", func_broadcast },
     { "close", func_close },
