@@ -361,7 +361,7 @@ UpdateDatagramReadiness(PAFD_FCB FCB)
 
 static NTSTATUS
 CopyDatagramToIrp(PAFD_FCB FCB, PIRP Irp, PTRANSPORT_ADDRESS Source,
-                  PVOID Payload, ULONG PayloadLength)
+                  PVOID Payload, ULONG PayloadLength, const AFD_IP_PKTINFO *PacketInfo)
 {
     NTSTATUS Status = STATUS_SUCCESS;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -387,6 +387,12 @@ CopyDatagramToIrp(PAFD_FCB FCB, PIRP Irp, PTRANSPORT_ADDRESS Source,
         AddressBytes = MIN(Source->Address->AddressLength + sizeof(USHORT),
                            RecvReq->BufferArray[Count].len);
         RtlCopyMemory(Address, &Source->Address->AddressType, AddressBytes);
+        if (PacketInfo && (RecvReq->AfdFlags & AFD_RECV_PKTINFO) &&
+            AddressBytes == sizeof(SOCKADDR_IN) &&
+            MmGetMdlByteCount(Map[Count].Mdl) >= AddressBytes + sizeof(*PacketInfo))
+        {
+            RtlCopyMemory((PUCHAR)Address + AddressBytes, PacketInfo, sizeof(*PacketInfo));
+        }
         *Length = AddressBytes;
     }
 
@@ -462,7 +468,8 @@ SatisfyPacketRecvRequest(PAFD_FCB FCB, PIRP Irp, PAFD_STORED_DATAGRAM DatagramRe
 {
     PAFD_RECV_INFO RecvReq = GetLockedData(Irp, IoGetCurrentIrpStackLocation(Irp));
     NTSTATUS Status = CopyDatagramToIrp(FCB, Irp, DatagramRecv->Address,
-                                        DatagramRecv->Buffer, DatagramRecv->Len);
+                                        DatagramRecv->Buffer, DatagramRecv->Len,
+                                        &DatagramRecv->PacketInfo);
     if ((RecvReq->TdiFlags & TDI_RECEIVE_PEEK) || Status == STATUS_INSUFFICIENT_RESOURCES)
     {
         InsertHeadList(&FCB->DatagramList, &DatagramRecv->ListEntry);
@@ -616,7 +623,8 @@ AfdConnectedSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 }
 
 static NTSTATUS
-QueueDatagram(PAFD_FCB FCB, PTRANSPORT_ADDRESS Address, PVOID Data, ULONG Length)
+QueueDatagram(PAFD_FCB FCB, PTRANSPORT_ADDRESS Address, PVOID Data, ULONG Length,
+              const AFD_IP_PKTINFO *PacketInfo)
 {
     PLIST_ENTRY ListEntry;
     PAFD_STORED_DATAGRAM DatagramRecv;
@@ -631,7 +639,7 @@ QueueDatagram(PAFD_FCB FCB, PTRANSPORT_ADDRESS Address, PVOID Data, ULONG Length
     /* Peeks and failed mappings need a persistent copy. Never bypass older data. */
     if (IsListEmpty(&FCB->DatagramList) && (NextIrp = TakeDatagramRead(FCB, TRUE)))
     {
-        Status = CopyDatagramToIrp(FCB, NextIrp, Address, Data, Length);
+        Status = CopyDatagramToIrp(FCB, NextIrp, Address, Data, Length, PacketInfo);
         if (Status != STATUS_INSUFFICIENT_RESOURCES)
         {
             UpdateDatagramReadiness(FCB);
@@ -654,6 +662,10 @@ QueueDatagram(PAFD_FCB FCB, PTRANSPORT_ADDRESS Address, PVOID Data, ULONG Length
     DatagramRecv->Address = (PTRANSPORT_ADDRESS)((PUCHAR)DatagramRecv + Offset);
     RtlCopyMemory(DatagramRecv->Address, Address, AddressSize);
     DatagramRecv->Len = Length;
+    if (PacketInfo)
+        DatagramRecv->PacketInfo = *PacketInfo;
+    else
+        RtlZeroMemory(&DatagramRecv->PacketInfo, sizeof(DatagramRecv->PacketInfo));
     if (Length)
         RtlCopyMemory(DatagramRecv->Buffer, Data, Length);
 
@@ -685,6 +697,7 @@ AfdReceiveDatagram(PVOID Context, LONG AddressLength, PVOID Address, LONG Option
 {
     PAFD_FCB FCB = Context;
     PTA_IP_ADDRESS Source = Address;
+    const AFD_IP_PKTINFO *PacketInfo = NULL;
     NTSTATUS Status = STATUS_DATA_NOT_ACCEPTED;
 
     UNREFERENCED_PARAMETER(OptionsLength);
@@ -692,6 +705,13 @@ AfdReceiveDatagram(PVOID Context, LONG AddressLength, PVOID Address, LONG Option
     *Taken = 0;
     if (Request)
         *Request = NULL;
+
+    if (Source && (Flags & TDI_RECEIVE_CONTROL_INFO) &&
+        AddressLength == sizeof(AFD_TDI_DATAGRAM))
+    {
+        PacketInfo = &((const AFD_TDI_DATAGRAM *)Address)->Info;
+        AddressLength = sizeof(*Source);
+    }
 
     if (KeGetCurrentIrql() > APC_LEVEL || !(Flags & TDI_RECEIVE_ENTIRE_MESSAGE) ||
         Indicated != Available || Available > MAXUSHORT || (!Data && Available) ||
@@ -709,7 +729,7 @@ AfdReceiveDatagram(PVOID Context, LONG AddressLength, PVOID Address, LONG Option
         FCB->SharedData.State != SOCKET_STATE_CREATED &&
         FCB->Recv.Content < FCB->Recv.Size)
     {
-        Status = QueueDatagram(FCB, Address, Data, Available);
+        Status = QueueDatagram(FCB, Address, Data, Available, PacketInfo);
         if (NT_SUCCESS(Status))
             *Taken = Available;
     }
@@ -772,7 +792,7 @@ PacketSocketRecvComplete(
     }
 
     Status = QueueDatagram(FCB, FCB->AddressFrom->RemoteAddress,
-                           FCB->Recv.Window, Irp->IoStatus.Information);
+                           FCB->Recv.Window, Irp->IoStatus.Information, NULL);
     RefillDatagramBuffer(FCB);
     SocketStateUnlock(FCB);
     return Status;

@@ -69,8 +69,15 @@ NTSTATUS WarmSocketForBind( PAFD_FCB FCB, ULONG ShareType ) {
             FCB->DatagramDetachIrp = IoAllocateIrp(Device->StackSize + 1, FALSE);
             if (FCB->DatagramDetachIrp)
             {
-                Status = TdiSetEventHandler(FCB->AddressFile.Object, TDI_EVENT_RECEIVE_DATAGRAM,
+                Status = TdiSetEventHandler(FCB->AddressFile.Object, AFD_TDI_EVENT_RECEIVE_PKTINFO,
                                             AfdReceiveDatagram, FCB);
+                if (Status == STATUS_INVALID_PARAMETER || Status == STATUS_NOT_SUPPORTED ||
+                    Status == STATUS_INVALID_DEVICE_REQUEST || Status == STATUS_NOT_IMPLEMENTED)
+                {
+                    /* Older transports support only the standard source address. */
+                    Status = TdiSetEventHandler(FCB->AddressFile.Object, TDI_EVENT_RECEIVE_DATAGRAM,
+                                                AfdReceiveDatagram, FCB);
+                }
                 if (!NT_SUCCESS(Status))
                 {
                     IoFreeIrp(FCB->DatagramDetachIrp);

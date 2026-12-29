@@ -2818,7 +2818,7 @@ WSPIoctl(IN  SOCKET Handle,
             Ret = NO_ERROR;
             break;
         case SIO_GET_EXTENSION_FUNCTION_POINTER:
-            if (cbOutBuffer == 0)
+            if (cbOutBuffer == 0 || IS_INTRESOURCE(lpvInBuffer) || IS_INTRESOURCE(lpvOutBuffer))
             {
                 cbRet = sizeof(PVOID);
                 Errno = WSAEFAULT;
@@ -2837,6 +2837,7 @@ WSPIoctl(IN  SOCKET Handle,
                 GUID ConnectExGUID = WSAID_CONNECTEX;
                 GUID DisconnectExGUID = WSAID_DISCONNECTEX;
                 GUID GetAcceptExSockaddrsGUID = WSAID_GETACCEPTEXSOCKADDRS;
+                GUID RecvMsgGUID = WSAID_WSARECVMSG;
 
                 if (IsEqualGUID(&AcceptExGUID, lpvInBuffer))
                 {
@@ -2862,6 +2863,13 @@ WSPIoctl(IN  SOCKET Handle,
                 else if (IsEqualGUID(&GetAcceptExSockaddrsGUID, lpvInBuffer))
                 {
                     *((PVOID *)lpvOutBuffer) = WSPGetAcceptExSockaddrs;
+                    cbRet = sizeof(PVOID);
+                    Errno = NO_ERROR;
+                    Ret = NO_ERROR;
+                }
+                else if (IsEqualGUID(&RecvMsgGUID, lpvInBuffer) && MsafdIsIPv4Udp(Socket))
+                {
+                    *(LPFN_WSARECVMSG *)lpvOutBuffer = WSPRecvMsg;
                     cbRet = sizeof(PVOID);
                     Errno = NO_ERROR;
                     Ret = NO_ERROR;
@@ -2975,6 +2983,24 @@ WSPGetSockOpt(IN SOCKET Handle,
     {
         if (lpErrno) *lpErrno = WSAEFAULT;
         return SOCKET_ERROR;
+    }
+
+    if (Level == IPPROTO_IP && OptionName == IP_PKTINFO)
+    {
+        if (!MsafdIsIPv4Udp(Socket))
+        {
+            if (lpErrno) *lpErrno = WSAENOPROTOOPT;
+            return SOCKET_ERROR;
+        }
+        if (*OptionLength < (INT)sizeof(BOOL))
+        {
+            if (lpErrno) *lpErrno = WSAEFAULT;
+            *OptionLength = sizeof(BOOL);
+            return SOCKET_ERROR;
+        }
+        RtlCopyMemory(OptionValue, &Socket->ReceivePacketInfo, sizeof(BOOL));
+        *OptionLength = sizeof(BOOL);
+        return NO_ERROR;
     }
 
     switch (Level)
@@ -3261,6 +3287,24 @@ WSPSetSockOpt(
         return SOCKET_ERROR;
     }
 
+    if (level == IPPROTO_IP && optname == IP_PKTINFO)
+    {
+        BOOL Enable;
+
+        if (!MsafdIsIPv4Udp(Socket))
+        {
+            if (lpErrno) *lpErrno = WSAENOPROTOOPT;
+            return SOCKET_ERROR;
+        }
+        if (!optval || optlen < (INT)sizeof(Enable))
+        {
+            if (lpErrno) *lpErrno = WSAEFAULT;
+            return SOCKET_ERROR;
+        }
+        RtlCopyMemory(&Enable, optval, sizeof(Enable));
+        Socket->ReceivePacketInfo = (Enable != FALSE);
+        return NO_ERROR;
+    }
 
     /* FIXME: We should handle some more cases here */
     if (level == SOL_SOCKET)

@@ -27,6 +27,7 @@ BOOLEAN DGRemoveIRP(
 
 VOID DGDeliverData(
   PADDRESS_FILE AddrFile,
+  ULONG InterfaceIndex,
   PIP_ADDRESS SrcAddress,
   PIP_ADDRESS DstAddress,
   USHORT SrcPort,

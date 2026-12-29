@@ -47,6 +47,7 @@ TCPSendDataCallback(struct netif *netif, struct pbuf *p, const ip4_addr_t *dest)
     NdisStatus = AllocatePacketWithBuffer(&Packet.NdisPacket, NULL, p->tot_len);
     if (NdisStatus != NDIS_STATUS_SUCCESS)
     {
+        NBDereferenceNeighbor(NCE);
         return ERR_MEM;
     }
 
@@ -77,6 +78,7 @@ TCPSendDataCallback(struct netif *netif, struct pbuf *p, const ip4_addr_t *dest)
         ((PIPv4_HEADER)Packet.Header)->FlagsFragOfs |= WH2N(IPv4_DF_MASK);
 
     NdisStatus = IPSendDatagram(&Packet, NCE);
+    NBDereferenceNeighbor(NCE);
     if (!NT_SUCCESS(NdisStatus))
         return ERR_RTE;
 

@@ -249,11 +249,15 @@ NTSTATUS RawIPSendDatagram(
     UnlockObject(AddrFile);
 
     if( !NT_SUCCESS(Status) )
+    {
+        NBDereferenceNeighbor(NCE);
         return Status;
+    }
 
     TI_DbgPrint(MID_TRACE,("About to send datagram\n"));
 
     Status = IPSendDatagram(&Packet, NCE);
+    NBDereferenceNeighbor(NCE);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -316,7 +320,8 @@ VOID RawIpReceive(PIP_INTERFACE Interface, PIP_PACKET IPPacket)
   if (AddrFile) {
     do {
       DGDeliverData(AddrFile,
-		    SrcAddress,
+                    Interface->Index,
+                    SrcAddress,
                     DstAddress,
                     0,
                     0,

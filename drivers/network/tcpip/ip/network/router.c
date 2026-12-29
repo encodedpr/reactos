@@ -46,61 +46,11 @@ ProcessAutoMetric(
 }
 
 
-VOID FreeFIB(
-    PVOID Object)
-/*
- * FUNCTION: Frees an forward information base object
- * ARGUMENTS:
- *     Object = Pointer to an forward information base structure
- */
+static VOID DestroyFIBE(PFIB_ENTRY Entry)
 {
-    ExFreePoolWithTag(Object, FIB_TAG);
+    RemoveEntryList(&Entry->ListEntry);
+    ExFreePoolWithTag(Entry, FIB_TAG);
 }
-
-
-VOID DestroyFIBE(
-    PFIB_ENTRY FIBE)
-/*
- * FUNCTION: Destroys an forward information base entry
- * ARGUMENTS:
- *     FIBE = Pointer to FIB entry
- * NOTES:
- *     The forward information base lock must be held when called
- */
-{
-    TI_DbgPrint(DEBUG_ROUTER, ("Called. FIBE (0x%X).\n", FIBE));
-
-    /* Unlink the FIB entry from the list */
-    RemoveEntryList(&FIBE->ListEntry);
-
-    /* And free the FIB entry */
-    FreeFIB(FIBE);
-}
-
-
-VOID DestroyFIBEs(
-    VOID)
-/*
- * FUNCTION: Destroys all forward information base entries
- * NOTES:
- *     The forward information base lock must be held when called
- */
-{
-    PLIST_ENTRY CurrentEntry;
-    PLIST_ENTRY NextEntry;
-    PFIB_ENTRY Current;
-
-    /* Search the list and remove every FIB entry we find */
-    CurrentEntry = FIBListHead.Flink;
-    while (CurrentEntry != &FIBListHead) {
-        NextEntry = CurrentEntry->Flink;
-	Current = CONTAINING_RECORD(CurrentEntry, FIB_ENTRY, ListEntry);
-        /* Destroy the FIB entry */
-        DestroyFIBE(Current);
-        CurrentEntry = NextEntry;
-    }
-}
-
 
 UINT CopyFIBs(PIP_INTERFACE IF, PFIB_ENTRY Target, UINT Capacity)
 {
@@ -144,14 +94,12 @@ FindRoute(PIP_ADDRESS Network, PIP_ADDRESS Netmask, PIP_ADDRESS Gateway, PIP_INT
 BOOLEAN RouterAddRoute(PIP_ADDRESS NetworkAddress, PIP_ADDRESS Netmask,
                        PIP_ADDRESS Gateway, PIP_INTERFACE Interface, UINT Metric)
 {
-    ULONG HostBits = ~DN2H(Netmask->Address.IPv4Address);
     PFIB_ENTRY Entry;
     KIRQL OldIrql, FibIrql;
     BOOLEAN Added = FALSE;
     PLIST_ENTRY Link;
 
-    if ((HostBits & (HostBits + 1)) ||
-        (NetworkAddress->Address.IPv4Address & ~Netmask->Address.IPv4Address))
+    if (NetworkAddress->Address.IPv4Address & ~Netmask->Address.IPv4Address)
         return FALSE;
 
     Entry = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Entry), FIB_TAG);
@@ -197,7 +145,7 @@ BOOLEAN RouterAddRoute(PIP_ADDRESS NetworkAddress, PIP_ADDRESS Netmask,
     }
     TcpipReleaseSpinLock(&InterfaceListLock, OldIrql);
     if (!Added)
-        FreeFIB(Entry);
+        ExFreePoolWithTag(Entry, FIB_TAG);
     return Added;
 }
 
@@ -261,24 +209,17 @@ PNEIGHBOR_CACHE_ENTRY RouteGetRouteToDestination(PIP_ADDRESS Destination)
 
 VOID RouterRemoveRoutesForInterface(PIP_INTERFACE Interface)
 {
+    PLIST_ENTRY Link, Next;
     KIRQL OldIrql;
-    PLIST_ENTRY CurrentEntry;
-    PLIST_ENTRY NextEntry;
-    PFIB_ENTRY Current;
 
     TcpipAcquireSpinLock(&FIBLock, &OldIrql);
-
-    CurrentEntry = FIBListHead.Flink;
-    while (CurrentEntry != &FIBListHead) {
-        NextEntry = CurrentEntry->Flink;
-        Current = CONTAINING_RECORD(CurrentEntry, FIB_ENTRY, ListEntry);
-
-        if (Interface == Current->Interface)
-            DestroyFIBE(Current);
-
-        CurrentEntry = NextEntry;
+    for (Link = FIBListHead.Flink; Link != &FIBListHead; Link = Next)
+    {
+        PFIB_ENTRY Entry = CONTAINING_RECORD(Link, FIB_ENTRY, ListEntry);
+        Next = Link->Flink;
+        if (!Interface || Entry->Interface == Interface)
+            DestroyFIBE(Entry);
     }
-
     TcpipReleaseSpinLock(&FIBLock, OldIrql);
 }
 
@@ -322,15 +263,7 @@ NTSTATUS RouterShutdown(
  *     Status of operation
  */
 {
-    KIRQL OldIrql;
-
-    TI_DbgPrint(DEBUG_ROUTER, ("Called.\n"));
-
-    /* Clear Forward Information Base */
-    TcpipAcquireSpinLock(&FIBLock, &OldIrql);
-    DestroyFIBEs();
-    TcpipReleaseSpinLock(&FIBLock, OldIrql);
-
+    RouterRemoveRoutesForInterface(NULL);
     return STATUS_SUCCESS;
 }
 

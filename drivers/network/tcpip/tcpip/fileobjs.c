@@ -187,11 +187,12 @@ LogActiveObjects(VOID)
 #endif
 }
 
-/* Caller holds AddressFileListLock. A wildcard overlaps every local address. */
+/* A shared bind can reuse an address file only for the exact local address. */
 static PADDRESS_FILE FindAddressFileLocked(
     PIP_ADDRESS BindAddress,
     USHORT Port,
-    USHORT Protocol)
+    USHORT Protocol,
+    BOOLEAN Exact)
 {
     PLIST_ENTRY CurrentEntry;
     PADDRESS_FILE Current;
@@ -202,9 +203,9 @@ static PADDRESS_FILE FindAddressFileLocked(
 
         /* See if this address matches the search criteria */
         if (Current->Port == Port && Current->Protocol == Protocol &&
-            (!BindAddress || AddrIsUnspecified(BindAddress) ||
-             AddrIsUnspecified(&Current->Address) ||
-             AddrIsEqual(BindAddress, &Current->Address)))
+            (!BindAddress || AddrIsEqual(BindAddress, &Current->Address) ||
+             (!Exact && (AddrIsUnspecified(BindAddress) ||
+                         AddrIsUnspecified(&Current->Address)))))
             return Current;
 
         CurrentEntry = CurrentEntry->Flink;
@@ -240,16 +241,15 @@ static PADDRESS_FILE BindUdpAddress(PADDRESS_FILE AddrFile, BOOLEAN Shared)
         AddrFile->Port = Port;
     else if (AddrFile->Port)
     {
-        Existing = FindAddressFileLocked(&AddrFile->Address, AddrFile->Port, IPPROTO_UDP);
+        Existing = FindAddressFileLocked(&AddrFile->Address, AddrFile->Port, IPPROTO_UDP, Shared);
         if (Existing)
         {
-            if (!Shared || !AddrIsEqual(&Existing->Address, &AddrFile->Address) ||
-                !ShareAddressFile(Existing))
+            if (!Shared || !ShareAddressFile(Existing))
                 Existing = NULL;
             TcpipReleaseSpinLock(&AddressFileListLock, OldIrql);
             return Existing;
         }
-        /* Only distinct specific addresses already own this port. */
+        /* Keep the new local address on the existing port reservation. */
     }
     if (AddrFile->Port)
         InsertTailList(&AddressFileListHead, &AddrFile->ListEntry);
@@ -358,7 +358,7 @@ VOID AddrFileFree(
   TcpipAcquireSpinLock(&AddressFileListLock, &OldIrql);
   RemoveEntryList(&AddrFile->ListEntry);
   if (AddrFile->Protocol == IPPROTO_UDP &&
-      !FindAddressFileLocked(NULL, AddrFile->Port, IPPROTO_UDP))
+      !FindAddressFileLocked(NULL, AddrFile->Port, IPPROTO_UDP, FALSE))
       UDPFreePort(AddrFile->Port);
   TcpipReleaseSpinLock(&AddressFileListLock, OldIrql);
 
@@ -441,7 +441,7 @@ NTSTATUS FileOpenAddress(
   {
     KIRQL OldIrql;
     TcpipAcquireSpinLock(&AddressFileListLock, &OldIrql);
-    AddrFile = FindAddressFileLocked(NULL, Address->Address[0].Address[0].sin_port, Protocol);
+    AddrFile = FindAddressFileLocked(NULL, Address->Address[0].Address[0].sin_port, Protocol, FALSE);
     if (AddrFile && !ShareAddressFile(AddrFile))
         AddrFile = NULL;
     TcpipReleaseSpinLock(&AddressFileListLock, OldIrql);

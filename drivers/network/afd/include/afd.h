@@ -21,6 +21,7 @@
 #include <windef.h>
 #include <winsock2.h>
 #include <afd/shared.h>
+#include <afd/tdipkt.h>
 #include <pseh/pseh2.h>
 
 #include "tdi_proto.h"
@@ -156,6 +157,7 @@ typedef struct _AFD_DATA_WINDOW {
 typedef struct _AFD_STORED_DATAGRAM {
     LIST_ENTRY ListEntry;
     UINT Len;
+    AFD_IP_PKTINFO PacketInfo;
     PTRANSPORT_ADDRESS Address;
     CHAR Buffer[1];
 } AFD_STORED_DATAGRAM, *PAFD_STORED_DATAGRAM;

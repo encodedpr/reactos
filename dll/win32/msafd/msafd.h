@@ -17,6 +17,7 @@
 #include <windef.h>
 #include <winbase.h>
 #include <ws2spi.h>
+#include <ws2ipdef.h>
 #define NTOS_MODE_USER
 #include <ndk/exfuncs.h>
 #include <ndk/iofuncs.h>
@@ -59,9 +60,19 @@ typedef struct _SOCKET_INFORMATION {
 	CRITICAL_SECTION Lock;
 	PVOID SanData;
 	BOOL TrySAN;
+	BOOL ReceivePacketInfo;
 	WSAPROTOCOL_INFOW ProtocolInfo;
 	struct _SOCKET_INFORMATION *NextSocket;
 } SOCKET_INFORMATION, *PSOCKET_INFORMATION;
+
+static inline
+BOOL
+MsafdIsIPv4Udp(PSOCKET_INFORMATION Socket)
+{
+    return Socket->SharedData->AddressFamily == AF_INET &&
+           Socket->SharedData->SocketType == SOCK_DGRAM &&
+           (Socket->SharedData->Protocol == IPPROTO_UDP || Socket->SharedData->Protocol == 0);
+}
 
 
 typedef struct _SOCKET_CONTEXT {
@@ -311,6 +322,15 @@ WSPRecvFrom(
     IN      LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine,
     IN      LPWSATHREADID lpThreadId,
     OUT     LPINT lpErrno);
+
+INT
+WSAAPI
+WSPRecvMsg(
+    SOCKET Handle,
+    LPWSAMSG Msg,
+    LPDWORD BytesReceived,
+    LPWSAOVERLAPPED Overlapped,
+    LPWSAOVERLAPPED_COMPLETION_ROUTINE CompletionRoutine);
 
 INT
 WSPAPI

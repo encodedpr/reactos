@@ -331,6 +331,7 @@ NTSTATUS UDPSendDatagram(
          * Preserve local delivery and route remote replies via their next hop. */
         if (NCE->Interface != Loopback && !AddrIsEqual(&LocalAddress, &RemoteAddress))
         {
+            NBDereferenceNeighbor(NCE);
             NCE = RouteGetRouteToDestination(&RemoteAddress);
             if (!NCE)
             {
@@ -352,6 +353,7 @@ NTSTATUS UDPSendDatagram(
     if (!NT_SUCCESS(Status))
     {
         UnlockObject(AddrFile);
+        NBDereferenceNeighbor(NCE);
         goto Done;
     }
 
@@ -371,6 +373,7 @@ NTSTATUS UDPSendDatagram(
                                        BufferData,
                                        DataSize)))
         {
+            NBDereferenceNeighbor(LoopNCE);
             LoopNCE = NULL;
         }
     }
@@ -378,6 +381,7 @@ NTSTATUS UDPSendDatagram(
     UnlockObject(AddrFile);
 
     Status = IPSendDatagram(&Packet, NCE);
+    NBDereferenceNeighbor(NCE);
 
     if (LoopNCE != NULL)
     {
@@ -385,6 +389,7 @@ NTSTATUS UDPSendDatagram(
             IPSendDatagram(&LoopPacket, LoopNCE);
         else
             LoopPacket.Free(&LoopPacket);
+        NBDereferenceNeighbor(LoopNCE);
     }
 
 Done:
@@ -504,6 +509,7 @@ VOID UDPReceive(PIP_INTERFACE Interface, PIP_PACKET IPPacket)
           /* AFD posts its next receive during completion, with the address lock dropped. */
           KeWaitForSingleObject(&AddrFile->UdpDeliveryMutex, Executive, KernelMode, FALSE, NULL);
           DGDeliverData(AddrFile,
+                        Interface->Index,
                         SrcAddress,
                         DstAddress,
                         UDPHeader->SourcePort,

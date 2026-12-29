@@ -12,6 +12,7 @@
 #include "precomp.h"
 
 #include <datagram.h>
+#include <drivers/afd/tdipkt.h>
 #include <pseh/pseh2.h>
 
 typedef struct _QUERY_HW_WORK_ITEM {
@@ -1236,6 +1237,7 @@ NTSTATUS DispTdiSetEventHandler(PIRP Irp)
     }
     break;
 
+  case AFD_TDI_EVENT_RECEIVE_PKTINFO:
   case TDI_EVENT_RECEIVE_DATAGRAM:
     if (AddrFile->Protocol == IPPROTO_UDP)
     {
@@ -1254,7 +1256,13 @@ NTSTATUS DispTdiSetEventHandler(PIRP Irp)
         ExInitializeRundownProtection(&TranContext->DatagramRundown);
         TranContext->DatagramHandler = (PTDI_IND_RECEIVE_DATAGRAM)Parameters->EventHandler;
         TranContext->DatagramContext = Parameters->EventContext;
+        TranContext->DatagramPacketInfo = Parameters->EventType == AFD_TDI_EVENT_RECEIVE_PKTINFO;
         InsertHeadList(&AddrFile->DatagramHandlers, &TranContext->DatagramEntry);
+        break;
+    }
+    if (Parameters->EventType == AFD_TDI_EVENT_RECEIVE_PKTINFO)
+    {
+        Status = STATUS_NOT_SUPPORTED;
         break;
     }
     if (Parameters->EventHandler == NULL) {
@@ -1716,7 +1724,6 @@ WaitForHwAddress ( PDEVICE_OBJECT DeviceObject, PVOID Context) {
     LARGE_INTEGER Wait;
     IP_ADDRESS Remote;
     PIRP Irp;
-    PNEIGHBOR_CACHE_ENTRY NCE = NULL;
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
 
     IoFreeWorkItem(WorkItem->WorkItem);
@@ -1724,28 +1731,16 @@ WaitForHwAddress ( PDEVICE_OBJECT DeviceObject, PVOID Context) {
     AddrInitIPv4(&Remote, WorkItem->RemoteIP);
     KeQuerySystemTime(&Now);
     while (Now.QuadPart - WorkItem->StartTime.QuadPart < 10000 * 1000 && !Irp->Cancel) {
-        NCE = NBLocateNeighbor(&Remote, WorkItem->Interface);
-        if (NCE && !(NCE->State & NUD_INCOMPLETE)) {
+        Status = NBCopyLinkAddress(WorkItem->Interface, &Remote,
+                                   Irp->AssociatedIrp.SystemBuffer,
+                                   WorkItem->IrpSp->Parameters.DeviceIoControl.OutputBufferLength,
+                                   &Irp->IoStatus.Information);
+        if (Status != STATUS_UNSUCCESSFUL)
             break;
-        }
 
-        NCE = NULL;
         Wait.QuadPart = -10000;
         KeDelayExecutionThread(KernelMode, FALSE, &Wait);
         KeQuerySystemTime(&Now);
-    }
-
-    if (NCE) {
-        PVOID OutputBuffer;
-
-        if (NCE->LinkAddressLength > WorkItem->IrpSp->Parameters.DeviceIoControl.OutputBufferLength) {
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-        } else {
-            OutputBuffer = Irp->AssociatedIrp.SystemBuffer;
-            RtlCopyMemory(OutputBuffer, NCE->LinkAddress, NCE->LinkAddressLength);
-            Irp->IoStatus.Information = NCE->LinkAddressLength;
-            Status = STATUS_SUCCESS;
-        }
     }
 
     ExFreePoolWithTag(WorkItem, QUERY_CONTEXT_TAG);
@@ -1805,6 +1800,7 @@ NTSTATUS DispTdiQueryIpHwAddress( PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STA
         }
 
         Interface = NCE->Interface;
+        NBDereferenceNeighbor(NCE);
     }
     else {
         Interface = AddrLocateInterface(&Local);
@@ -1843,7 +1839,7 @@ NTSTATUS DispTdiQueryIpHwAddress( PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STA
         goto Exit;
     }
 
-    NBUpdateNeighbor(Interface, &Remote, NULL, TRUE);
+    NBUpdateNeighbor(Interface, &Remote, NULL, TRUE, FALSE);
 
     if (!ARPTransmit(&Remote, NULL, Interface)) {
         IoFreeWorkItem(WorkItem->WorkItem);

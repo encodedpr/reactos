@@ -425,19 +425,20 @@ WSPRecv(SOCKET Handle,
     return MsafdReturnWithErrno(Status, lpErrno, NumberOfBytesRead, lpNumberOfBytesRead);
 }
 
-int
-WSPAPI
-WSPRecvFrom(SOCKET Handle,
-            LPWSABUF lpBuffers,
-            DWORD dwBufferCount,
-            LPDWORD lpNumberOfBytesRead,
-            LPDWORD ReceiveFlags,
-            struct sockaddr *SocketAddress,
-            int *SocketAddressLength,
-            LPWSAOVERLAPPED lpOverlapped,
-            LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine,
-            LPWSATHREADID lpThreadId,
-            LPINT lpErrno )
+static
+INT
+MsafdRecvFrom(SOCKET Handle,
+              LPWSABUF lpBuffers,
+              DWORD dwBufferCount,
+              LPDWORD lpNumberOfBytesRead,
+              LPDWORD ReceiveFlags,
+              struct sockaddr *SocketAddress,
+              int *SocketAddressLength,
+              LPWSAOVERLAPPED lpOverlapped,
+              LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine,
+              LPWSATHREADID lpThreadId,
+              LPINT lpErrno,
+              PBOOL PacketInfo)
 {
     PIO_STATUS_BLOCK            IOSB;
     IO_STATUS_BLOCK             DummyIOSB;
@@ -459,6 +460,22 @@ WSPRecvFrom(SOCKET Handle,
         if (lpErrno)
             *lpErrno = WSAENOTSOCK;
         return SOCKET_ERROR;
+    }
+    if (PacketInfo)
+    {
+        if (!MsafdIsIPv4Udp(Socket))
+        {
+            *lpErrno = WSAEOPNOTSUPP;
+            return SOCKET_ERROR;
+        }
+        if (Socket->SharedData->State == SocketOpen)
+        {
+            *lpErrno = WSAEINVAL;
+            return SOCKET_ERROR;
+        }
+        *PacketInfo = Socket->ReceivePacketInfo;
+        if (!*PacketInfo)
+            *SocketAddressLength = sizeof(SOCKADDR_IN);
     }
     if (!lpNumberOfBytesRead && !lpOverlapped)
     {
@@ -512,6 +529,8 @@ WSPRecvFrom(SOCKET Handle,
     RecvInfo.BufferCount = dwBufferCount;
     RecvInfo.TdiFlags = 0;
     RecvInfo.AfdFlags = Socket->SharedData->NonBlocking ? AFD_IMMEDIATE : 0;
+    if (PacketInfo && *PacketInfo)
+        RecvInfo.AfdFlags |= AFD_RECV_PKTINFO;
     RecvInfo.AddressLength = SocketAddressLength;
     RecvInfo.Address = SocketAddress;
 
@@ -659,9 +678,113 @@ WSPRecvFrom(SOCKET Handle,
     }
 
     TRACE("Leaving (%lx %ld)\n", Status, NumberOfBytesRead);
+    if (PacketInfo && Status == STATUS_BUFFER_OVERFLOW)
+    {
+        /* Preserve the count and return the truncated message to WSPRecvMsg. */
+        *ReceiveFlags |= MSG_TRUNC;
+        Status = STATUS_SUCCESS;
+    }
     return MsafdReturnWithErrno(Status, lpErrno, NumberOfBytesRead, lpNumberOfBytesRead);
 }
 
+INT
+WSPAPI
+WSPRecvFrom(SOCKET Handle,
+            LPWSABUF lpBuffers,
+            DWORD dwBufferCount,
+            LPDWORD lpNumberOfBytesRead,
+            LPDWORD ReceiveFlags,
+            struct sockaddr *SocketAddress,
+            int *SocketAddressLength,
+            LPWSAOVERLAPPED lpOverlapped,
+            LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine,
+            LPWSATHREADID lpThreadId,
+            LPINT lpErrno)
+{
+    return MsafdRecvFrom(Handle, lpBuffers, dwBufferCount, lpNumberOfBytesRead,
+                         ReceiveFlags, SocketAddress, SocketAddressLength, lpOverlapped,
+                         lpCompletionRoutine, lpThreadId, lpErrno, NULL);
+}
+
+INT
+WSAAPI
+WSPRecvMsg(SOCKET Handle,
+           LPWSAMSG Msg,
+           LPDWORD BytesReceived,
+           LPWSAOVERLAPPED Overlapped,
+           LPWSAOVERLAPPED_COMPLETION_ROUTINE CompletionRoutine)
+{
+    /* AFD_RECV_PKTINFO appends the destination and interface to the source address. */
+    struct
+    {
+        SOCKADDR_IN Address;
+        IN_PKTINFO Info;
+    } Source = { 0 };
+    INT AddressLength = sizeof(Source);
+    INT Error = WSAENOBUFS;
+    BOOL PacketInfo;
+    DWORD Flags;
+
+    if (Overlapped || CompletionRoutine)
+    {
+        SetLastError(WSAEOPNOTSUPP);
+        return SOCKET_ERROR;
+    }
+    if (!Msg || !BytesReceived || !Msg->lpBuffers || !Msg->dwBufferCount ||
+        (Msg->lpBuffers[0].len && !Msg->lpBuffers[0].buf) ||
+        (Msg->name && Msg->namelen < (INT)sizeof(Source.Address)) ||
+        (Msg->Control.len && !Msg->Control.buf))
+    {
+        SetLastError(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    if (Msg->dwFlags & ~MSG_PEEK)
+    {
+        SetLastError(WSAEOPNOTSUPP);
+        return SOCKET_ERROR;
+    }
+
+    Flags = Msg->dwFlags;
+    if (MsafdRecvFrom(Handle, Msg->lpBuffers, Msg->dwBufferCount, BytesReceived, &Flags,
+                      (PSOCKADDR)&Source.Address, &AddressLength, NULL, NULL, NULL,
+                      &Error, &PacketInfo) == SOCKET_ERROR)
+    {
+        SetLastError(Error);
+        return SOCKET_ERROR;
+    }
+
+    if (Msg->name)
+        RtlCopyMemory(Msg->name, &Source.Address, sizeof(Source.Address));
+    Msg->namelen = Msg->name ? sizeof(Source.Address) : 0;
+    /* Older transports can return the source address without packet metadata. */
+    if (!Source.Info.ipi_ifindex && !Source.Info.ipi_addr.s_addr)
+        PacketInfo = FALSE;
+    if (PacketInfo && Msg->Control.len >= WSA_CMSG_SPACE(sizeof(Source.Info)))
+    {
+        WSACMSGHDR Header;
+
+        Header.cmsg_len = WSA_CMSG_LEN(sizeof(Source.Info));
+        Header.cmsg_level = IPPROTO_IP;
+        Header.cmsg_type = IP_PKTINFO;
+        RtlCopyMemory(Msg->Control.buf, &Header, sizeof(Header));
+        RtlCopyMemory(WSA_CMSG_DATA(Msg->Control.buf), &Source.Info, sizeof(Source.Info));
+        Msg->Control.len = WSA_CMSG_SPACE(sizeof(Source.Info));
+    }
+    else
+    {
+        if (PacketInfo)
+            Flags |= MSG_CTRUNC;
+        Msg->Control.len = 0;
+    }
+
+    Msg->dwFlags = Flags;
+    if (Flags & (MSG_TRUNC | MSG_CTRUNC))
+    {
+        SetLastError(WSAEMSGSIZE);
+        return SOCKET_ERROR;
+    }
+    return NO_ERROR;
+}
 
 int
 WSPAPI

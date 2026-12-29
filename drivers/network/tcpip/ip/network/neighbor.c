@@ -25,30 +25,43 @@ VOID NBCompleteSend( PVOID Context,
     TI_DbgPrint(MID_TRACE, ("Freed\n"));
 }
 
-/* Must be called with table lock acquired */
-VOID NBFlushPacketQueue( PNEIGHBOR_CACHE_ENTRY NCE,
-			 NTSTATUS ErrorCode ) {
-    PLIST_ENTRY PacketEntry;
-    PNEIGHBOR_PACKET Packet;
+VOID NBDereferenceNeighbor(PNEIGHBOR_CACHE_ENTRY NCE)
+{
+    if (InterlockedDecrement(&NCE->RefCount) == 0)
+    {
+        ASSERT(IsListEmpty(&NCE->PacketQueue));
+        ExFreePoolWithTag(NCE, NCE_TAG);
+    }
+}
 
-    while( !IsListEmpty(&NCE->PacketQueue) ) {
-        PacketEntry = RemoveHeadList(&NCE->PacketQueue);
-	Packet = CONTAINING_RECORD
-	    ( PacketEntry, NEIGHBOR_PACKET, Next );
+/* Transfer ownership under the bucket lock. Completion may reenter the cache. */
+static VOID NBDetachFailed(PNEIGHBOR_CACHE_ENTRY NCE, PLIST_ENTRY Failed, NDIS_STATUS Status)
+{
+    while (!IsListEmpty(&NCE->PacketQueue))
+    {
+        PLIST_ENTRY Entry = RemoveHeadList(&NCE->PacketQueue);
+        PNEIGHBOR_PACKET Pending = CONTAINING_RECORD(Entry, NEIGHBOR_PACKET, Next);
+        Pending->FailureStatus = Status;
+        InsertTailList(Failed, Entry);
+    }
+}
 
-        ASSERT_KM_POINTER(Packet);
+static VOID NBUnlinkNeighbor(PNEIGHBOR_CACHE_ENTRY *Link, PLIST_ENTRY Failed, NDIS_STATUS Status)
+{
+    PNEIGHBOR_CACHE_ENTRY NCE = *Link;
 
-	TI_DbgPrint
-	    (MID_TRACE,
-	     ("PacketEntry: %x, NdisPacket %x\n",
-	      PacketEntry, Packet->Packet));
+    *Link = NCE->Next;
+    NBDetachFailed(NCE, Failed, Status);
+    NBDereferenceNeighbor(NCE);
+}
 
-        ASSERT_KM_POINTER(Packet->Complete);
-	Packet->Complete( Packet->Context,
-                          Packet->Packet,
-                          ErrorCode );
-
-	ExFreePoolWithTag( Packet, NEIGHBOR_PACKET_TAG );
+static VOID NBCompleteFailed(PLIST_ENTRY Failed)
+{
+    while (!IsListEmpty(Failed))
+    {
+        PLIST_ENTRY Entry = RemoveHeadList(Failed);
+        PNEIGHBOR_PACKET Pending = CONTAINING_RECORD(Entry, NEIGHBOR_PACKET, Next);
+        NBCompleteSend(Pending, Pending->Packet, Pending->FailureStatus);
     }
 }
 
@@ -64,6 +77,9 @@ VOID NBTimeout(VOID)
     PNEIGHBOR_CACHE_ENTRY *PrevNCE;
     PNEIGHBOR_CACHE_ENTRY NCE;
     NDIS_STATUS Status;
+    LIST_ENTRY Failed;
+
+    InitializeListHead(&Failed);
 
     for (i = 0; i <= NB_HASHMASK; i++) {
         TcpipAcquireSpinLockAtDpcLevel(&NeighborCache[i].Lock);
@@ -80,7 +96,7 @@ VOID NBTimeout(VOID)
                     NCE->EventCount++;
                     if (NCE->EventCount == ARP_INCOMPLETE_TIMEOUT)
                     {
-                        NBFlushPacketQueue(NCE, NDIS_STATUS_NETWORK_UNREACHABLE);
+                        NBDetachFailed(NCE, &Failed, NDIS_STATUS_NETWORK_UNREACHABLE);
                         NCE->EventCount = 0;
                     }
                 }
@@ -100,26 +116,11 @@ VOID NBTimeout(VOID)
                     NCE->State |= NUD_STALE;
                     NBSendSolicit(NCE);
                 }
-                if (NCE->EventTimer - NCE->EventCount == 0) {
-                    /* Unlink and destroy the NCE */
-                    *PrevNCE = NCE->Next;
-
-                    /* Choose the proper failure status */
-                    if (NCE->State & NUD_INCOMPLETE)
-                    {
-                        /* We couldn't get an address to this IP at all */
-                        Status = NDIS_STATUS_HOST_UNREACHABLE;
-                    }
-                    else
-                    {
-                        /* This guy was stale for way too long */
-                        Status = NDIS_STATUS_REQUEST_ABORTED;
-                    }
-
-                    NBFlushPacketQueue(NCE, Status);
-
-                    ExFreePoolWithTag(NCE, NCE_TAG);
-
+                if (NCE->EventCount == NCE->EventTimer)
+                {
+                    Status = (NCE->State & NUD_INCOMPLETE) ?
+                             NDIS_STATUS_HOST_UNREACHABLE : NDIS_STATUS_REQUEST_ABORTED;
+                    NBUnlinkNeighbor(PrevNCE, &Failed, Status);
                     continue;
                 }
             }
@@ -127,6 +128,7 @@ VOID NBTimeout(VOID)
         }
 
         TcpipReleaseSpinLockFromDpcLevel(&NeighborCache[i].Lock);
+        NBCompleteFailed(&Failed);
     }
 }
 
@@ -150,36 +152,19 @@ VOID NBShutdown(VOID)
  * FUNCTION: Shuts down the neighbor cache
  */
 {
-  PNEIGHBOR_CACHE_ENTRY NextNCE;
-  PNEIGHBOR_CACHE_ENTRY CurNCE;
-  KIRQL OldIrql;
-  UINT i;
+    UINT i;
+    KIRQL OldIrql;
+    LIST_ENTRY Failed;
 
-  TI_DbgPrint(DEBUG_NCACHE, ("Called.\n"));
-
-  /* Remove possible entries from the cache */
-  for (i = 0; i <= NB_HASHMASK; i++)
+    InitializeListHead(&Failed);
+    for (i = 0; i <= NB_HASHMASK; i++)
     {
-      TcpipAcquireSpinLock(&NeighborCache[i].Lock, &OldIrql);
-
-      CurNCE = NeighborCache[i].Cache;
-      while (CurNCE) {
-          NextNCE = CurNCE->Next;
-
-          /* Flush wait queue */
-	  NBFlushPacketQueue( CurNCE, NDIS_STATUS_NOT_ACCEPTED );
-
-          ExFreePoolWithTag(CurNCE, NCE_TAG);
-
-	  CurNCE = NextNCE;
-      }
-
-    NeighborCache[i].Cache = NULL;
-
-    TcpipReleaseSpinLock(&NeighborCache[i].Lock, OldIrql);
-  }
-
-  TI_DbgPrint(MAX_TRACE, ("Leaving.\n"));
+        TcpipAcquireSpinLock(&NeighborCache[i].Lock, &OldIrql);
+        while (NeighborCache[i].Cache)
+            NBUnlinkNeighbor(&NeighborCache[i].Cache, &Failed, NDIS_STATUS_NOT_ACCEPTED);
+        TcpipReleaseSpinLock(&NeighborCache[i].Lock, OldIrql);
+        NBCompleteFailed(&Failed);
+    }
 }
 
 VOID NBSendSolicit(PNEIGHBOR_CACHE_ENTRY NCE)
@@ -204,7 +189,9 @@ VOID NBDestroyNeighborsForInterface(PIP_INTERFACE Interface)
     PNEIGHBOR_CACHE_ENTRY *PrevNCE;
     PNEIGHBOR_CACHE_ENTRY NCE;
     ULONG i;
+    LIST_ENTRY Failed;
 
+    InitializeListHead(&Failed);
     KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
     for (i = 0; i <= NB_HASHMASK; i++)
     {
@@ -214,22 +201,13 @@ VOID NBDestroyNeighborsForInterface(PIP_INTERFACE Interface)
              (NCE = *PrevNCE) != NULL;)
         {
             if (NCE->Interface == Interface)
-            {
-                /* Unlink and destroy the NCE */
-                *PrevNCE = NCE->Next;
-
-                NBFlushPacketQueue(NCE, NDIS_STATUS_REQUEST_ABORTED);
-                ExFreePoolWithTag(NCE, NCE_TAG);
-
-                continue;
-            }
+                NBUnlinkNeighbor(PrevNCE, &Failed, NDIS_STATUS_REQUEST_ABORTED);
             else
-            {
                 PrevNCE = &NCE->Next;
-            }
         }
 
         TcpipReleaseSpinLockFromDpcLevel(&NeighborCache[i].Lock);
+        NBCompleteFailed(&Failed);
     }
     KeLowerIrql(OldIrql);
 }
@@ -277,6 +255,7 @@ static PNEIGHBOR_CACHE_ENTRY NBAllocateNeighbor(
   if ((InternalAddress.Address.IPv4Address & LOOPBACK_ADDRMASK_IPv4) == (LOOPBACK_ADDRESS_IPv4 & LOOPBACK_ADDRMASK_IPv4))
     InternalAddress.Address.IPv4Address = LOOPBACK_ADDRESS_IPv4;
 
+  NCE->RefCount = 1; /* Cache reference */
   NCE->Interface = Interface;
   NCE->Address = InternalAddress;
   NCE->LinkAddressLength = LinkAddressLength;
@@ -304,34 +283,6 @@ static UINT NBHash(PIP_ADDRESS Address)
     return Hash & NB_HASHMASK;
 }
 
-PNEIGHBOR_CACHE_ENTRY NBAddNeighbor(
-  PIP_INTERFACE Interface,
-  PIP_ADDRESS Address,
-  PVOID LinkAddress,
-  UINT LinkAddressLength,
-  UCHAR State,
-  UINT EventTimer)
-{
-  KIRQL OldIrql;
-  UINT HashValue;
-  PNEIGHBOR_CACHE_ENTRY NCE;
-
-  NCE = NBAllocateNeighbor(Interface, Address, LinkAddress, LinkAddressLength, State, EventTimer);
-  if (!NCE)
-      return NULL;
-
-  HashValue = NBHash(&NCE->Address);
-  TcpipAcquireSpinLock(&NeighborCache[HashValue].Lock, &OldIrql);
-
-  NCE->Next = NeighborCache[HashValue].Cache;
-  NeighborCache[HashValue].Cache = NCE;
-
-  TcpipReleaseSpinLock(&NeighborCache[HashValue].Lock, OldIrql);
-
-  return NCE;
-}
-
-/* Caller holds the bucket lock. */
 static PNEIGHBOR_CACHE_ENTRY
 NBLookupLocked(PNEIGHBOR_CACHE_TABLE Bucket, PIP_INTERFACE Interface, PIP_ADDRESS Address)
 {
@@ -345,14 +296,79 @@ NBLookupLocked(PNEIGHBOR_CACHE_TABLE Bucket, PIP_INTERFACE Interface, PIP_ADDRES
     return NCE;
 }
 
-VOID NBUpdateNeighbor(PIP_INTERFACE Interface, PIP_ADDRESS Address,
-                      PVOID LinkAddress, BOOLEAN ExistingOnly)
+PNEIGHBOR_CACHE_ENTRY NBAddNeighbor(
+  PIP_INTERFACE Interface,
+  PIP_ADDRESS Address,
+  PVOID LinkAddress,
+  UINT LinkAddressLength,
+  UCHAR State,
+  UINT EventTimer)
+{
+  KIRQL OldIrql;
+  UINT HashValue;
+  PNEIGHBOR_CACHE_ENTRY NCE, Existing;
+
+  NCE = NBAllocateNeighbor(Interface, Address, LinkAddress, LinkAddressLength, State, EventTimer);
+  if (!NCE)
+      return NULL;
+
+  HashValue = NBHash(&NCE->Address);
+  TcpipAcquireSpinLock(&NeighborCache[HashValue].Lock, &OldIrql);
+
+  /* Another lookup may have populated this bucket while we allocated. */
+  Existing = NBLookupLocked(&NeighborCache[HashValue], Interface, &NCE->Address);
+  if (Existing)
+  {
+      InterlockedIncrement(&Existing->RefCount);
+      TcpipReleaseSpinLock(&NeighborCache[HashValue].Lock, OldIrql);
+      NBDereferenceNeighbor(NCE);
+      return Existing;
+  }
+
+  NCE->Next = NeighborCache[HashValue].Cache;
+  NeighborCache[HashValue].Cache = NCE;
+  InterlockedIncrement(&NCE->RefCount);
+  TcpipReleaseSpinLock(&NeighborCache[HashValue].Lock, OldIrql);
+
+  if (State & NUD_INCOMPLETE)
+      ARPTransmit(&NCE->Address, NULL, Interface);
+  return NCE;
+}
+
+NTSTATUS NBCopyLinkAddress(PIP_INTERFACE Interface, PIP_ADDRESS Address,
+                           PVOID Buffer, ULONG Capacity, PULONG_PTR Length)
+{
+    PNEIGHBOR_CACHE_TABLE Bucket = &NeighborCache[NBHash(Address)];
+    PNEIGHBOR_CACHE_ENTRY NCE;
+    KIRQL OldIrql;
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+
+    TcpipAcquireSpinLock(&Bucket->Lock, &OldIrql);
+    NCE = NBLookupLocked(Bucket, Interface, Address);
+    if (NCE && !(NCE->State & NUD_INCOMPLETE))
+    {
+        if (NCE->LinkAddressLength > Capacity)
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+        else
+        {
+            RtlCopyMemory(Buffer, NCE->LinkAddress, NCE->LinkAddressLength);
+            *Length = NCE->LinkAddressLength;
+            Status = STATUS_SUCCESS;
+        }
+    }
+    TcpipReleaseSpinLock(&Bucket->Lock, OldIrql);
+    return Status;
+}
+
+BOOLEAN NBUpdateNeighbor(PIP_INTERFACE Interface, PIP_ADDRESS Address,
+                         PVOID LinkAddress, BOOLEAN ExistingOnly, BOOLEAN Permanent)
 {
     PNEIGHBOR_CACHE_TABLE Bucket = &NeighborCache[NBHash(Address)];
     PNEIGHBOR_CACHE_ENTRY NCE;
     LIST_ENTRY Ready;
     KIRQL OldIrql;
     UCHAR Mac[IEEE_802_ADDR_LENGTH];
+    BOOLEAN Updated = FALSE;
 
     /* Copy the sender address before raising IRQL. ARP buffers are paged. */
     if (LinkAddress)
@@ -361,16 +377,17 @@ VOID NBUpdateNeighbor(PIP_INTERFACE Interface, PIP_ADDRESS Address,
     InitializeListHead(&Ready);
     TcpipAcquireSpinLock(&Bucket->Lock, &OldIrql);
     NCE = NBLookupLocked(Bucket, Interface, Address);
-    if ((!NCE && ExistingOnly) || (NCE && (NCE->State & NUD_PERMANENT)))
+    if ((!NCE && ExistingOnly) || (!Permanent && NCE && (NCE->State & NUD_PERMANENT)))
     {
         TcpipReleaseSpinLock(&Bucket->Lock, OldIrql);
-        return;
+        return FALSE;
     }
     if (!LinkAddress)
     {
         if (NCE && !(NCE->State & NUD_INCOMPLETE))
         {
             RtlFillMemory(NCE->LinkAddress, NCE->LinkAddressLength, 0xff);
+            Updated = TRUE;
             NCE->State = NUD_INCOMPLETE;
             NCE->EventCount = 0;
             if (NCE->EventTimer)
@@ -379,20 +396,23 @@ VOID NBUpdateNeighbor(PIP_INTERFACE Interface, PIP_ADDRESS Address,
     }
     else if (!NCE)
     {
-        NCE = NBAllocateNeighbor(Interface, Address, Mac, sizeof(Mac), 0, ARP_COMPLETE_TIMEOUT);
+        NCE = NBAllocateNeighbor(Interface, Address, Mac, sizeof(Mac),
+                                 Permanent ? NUD_PERMANENT : 0,
+                                 Permanent ? 0 : ARP_COMPLETE_TIMEOUT);
         if (NCE)
         {
             NCE->Next = Bucket->Cache;
             Bucket->Cache = NCE;
+            Updated = TRUE;
         }
     }
     else if (NCE->LinkAddressLength == sizeof(Mac))
     {
         RtlCopyMemory(NCE->LinkAddress, Mac, sizeof(Mac));
-        NCE->State = 0;
+        NCE->State = Permanent ? NUD_PERMANENT : 0;
         NCE->EventCount = 0;
-        if (NCE->EventTimer)
-            NCE->EventTimer = ARP_COMPLETE_TIMEOUT;
+        NCE->EventTimer = Permanent ? 0 : ARP_COMPLETE_TIMEOUT;
+        Updated = TRUE;
 
         /* Transfer the entire queue before expiry can remove this neighbor. */
         InsertHeadList(&NCE->PacketQueue, &Ready);
@@ -410,6 +430,7 @@ VOID NBUpdateNeighbor(PIP_INTERFACE Interface, PIP_ADDRESS Address,
         PC(Pending->Packet)->Context = Pending;
         Interface->Transmit(Interface->Context, Pending->Packet, 0, Mac, LAN_PROTO_IPv4);
     }
+    return Updated;
 }
 
 VOID
@@ -496,6 +517,8 @@ PNEIGHBOR_CACHE_ENTRY NBLocateNeighbor(
       }
   }
 
+  if (NCE)
+      InterlockedIncrement(&NCE->RefCount);
   TcpipReleaseSpinLock(&NeighborCache[HashValue].Lock, OldIrql);
 
   TI_DbgPrint(MAX_TRACE, ("Leaving.\n"));
@@ -535,29 +558,27 @@ PNEIGHBOR_CACHE_ENTRY NBFindOrCreateNeighbor(
         } else {
             NCE = NBAddNeighbor(Interface, Address, NULL,
                                 Interface->AddressLength, NUD_INCOMPLETE, NoTimeout ? 0 : ARP_INCOMPLETE_TIMEOUT);
-            if (!NCE) return NULL;
-            NBSendSolicit(NCE);
         }
     }
 
   return NCE;
 }
 
-/* Lookup and enqueue under one lock. Expiry may free the entry as soon as we unlock. */
+/* Reject a removed entry even if the same key was inserted again. */
 static BOOLEAN NBSubmitPacket(PIP_INTERFACE Interface, PIP_ADDRESS Address,
                               PNDIS_PACKET Packet, PNEIGHBOR_PACKET_COMPLETE Complete,
-                              PVOID Context, BOOLEAN Forward)
+                              PVOID Context, PNEIGHBOR_CACHE_ENTRY Expected)
 {
     PNEIGHBOR_CACHE_TABLE Bucket = &NeighborCache[NBHash(Address)];
     PNEIGHBOR_CACHE_ENTRY NCE;
     PNEIGHBOR_PACKET Pending;
     BOOLEAN Solicit = FALSE;
-    UCHAR Mac[IEEE_802_ADDR_LENGTH];
+    UCHAR Mac[IEEE_802_ADDR_LENGTH] = {0};
     KIRQL OldIrql;
 
     TcpipAcquireSpinLock(&Bucket->Lock, &OldIrql);
     NCE = NBLookupLocked(Bucket, Interface, Address);
-    if (!NCE && !Forward)
+    if (Expected && NCE != Expected)
         goto Failure;
 
     if (NCE && !(NCE->State & NUD_INCOMPLETE))
@@ -565,7 +586,7 @@ static BOOLEAN NBSubmitPacket(PIP_INTERFACE Interface, PIP_ADDRESS Address,
         if (Interface != Loopback)
         {
             if (NCE->LinkAddressLength != sizeof(Mac) ||
-                (Forward && (*(PUCHAR)NCE->LinkAddress & 1)))
+                (!Expected && (*(PUCHAR)NCE->LinkAddress & 1)))
                 goto Failure;
             RtlCopyMemory(Mac, NCE->LinkAddress, sizeof(Mac));
         }
@@ -612,55 +633,35 @@ Failure:
 BOOLEAN NBForwardPacket(PIP_INTERFACE Interface, PIP_ADDRESS Address,
                         PNDIS_PACKET Packet, PNEIGHBOR_PACKET_COMPLETE Complete)
 {
-    return NBSubmitPacket(Interface, Address, Packet, Complete, NULL, TRUE);
+    return NBSubmitPacket(Interface, Address, Packet, Complete, NULL, NULL);
 }
 
 BOOLEAN NBQueuePacket(PNEIGHBOR_CACHE_ENTRY NCE, PNDIS_PACKET Packet,
                       PNEIGHBOR_PACKET_COMPLETE Complete, PVOID Context)
 {
     IP_ADDRESS Address = NCE->Address;
-    return NBSubmitPacket(NCE->Interface, &Address, Packet, Complete, Context, FALSE);
+    return NBSubmitPacket(NCE->Interface, &Address, Packet, Complete, Context, NCE);
 }
 
-VOID NBRemoveNeighbor(
-  PNEIGHBOR_CACHE_ENTRY NCE)
-/*
- * FUNCTION: Removes a neighbor from the neighbor cache
- * ARGUMENTS:
- *   NCE = Pointer to NCE to remove from cache
- * NOTES:
- *   The NCE must be in a safe state
- */
+VOID NBRemoveNeighbor(PNEIGHBOR_CACHE_ENTRY NCE)
 {
-  PNEIGHBOR_CACHE_ENTRY *PrevNCE;
-  PNEIGHBOR_CACHE_ENTRY CurNCE;
-  ULONG HashValue;
-  KIRQL OldIrql;
+    PNEIGHBOR_CACHE_TABLE Bucket = &NeighborCache[NBHash(&NCE->Address)];
+    PNEIGHBOR_CACHE_ENTRY *Link;
+    KIRQL OldIrql;
+    LIST_ENTRY Failed;
 
-  TI_DbgPrint(DEBUG_NCACHE, ("Called. NCE (0x%X).\n", NCE));
-
-  HashValue = NBHash(&NCE->Address);
-
-  TcpipAcquireSpinLock(&NeighborCache[HashValue].Lock, &OldIrql);
-
-  /* Search the list and remove the NCE from the list if found */
-  for (PrevNCE = &NeighborCache[HashValue].Cache;
-    (CurNCE = *PrevNCE) != NULL;
-    PrevNCE = &CurNCE->Next)
+    InitializeListHead(&Failed);
+    TcpipAcquireSpinLock(&Bucket->Lock, &OldIrql);
+    for (Link = &Bucket->Cache; *Link; Link = &(*Link)->Next)
     {
-      if (CurNCE == NCE)
+        if (*Link == NCE)
         {
-          /* Found it, now unlink it from the list */
-          *PrevNCE = CurNCE->Next;
-
-	  NBFlushPacketQueue( CurNCE, NDIS_STATUS_REQUEST_ABORTED );
-          ExFreePoolWithTag(CurNCE, NCE_TAG);
-
-	  break;
+            NBUnlinkNeighbor(Link, &Failed, NDIS_STATUS_REQUEST_ABORTED);
+            break;
         }
     }
-
-  TcpipReleaseSpinLock(&NeighborCache[HashValue].Lock, OldIrql);
+    TcpipReleaseSpinLock(&Bucket->Lock, OldIrql);
+    NBCompleteFailed(&Failed);
 }
 
 ULONG NBCopyNeighbors

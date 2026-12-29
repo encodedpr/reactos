@@ -281,14 +281,14 @@ VOID ARPReceive(
     {
         /* Announcements can refresh a known neighbor, never create one. */
         if (AddrIsEqual(&SrcAddress, &DstAddress) && !AddrIsUnspecified(&SrcAddress))
-            NBUpdateNeighbor(Interface, &SrcAddress, SenderHWAddress, TRUE);
+            NBUpdateNeighbor(Interface, &SrcAddress, SenderHWAddress, TRUE, FALSE);
         ExFreePool(DataBuffer);
         Packet->Free(Packet);
         return;
     }
 
     if (!AddrIsUnspecified(&SrcAddress))
-        NBUpdateNeighbor(Interface, &SrcAddress, SenderHWAddress, FALSE);
+        NBUpdateNeighbor(Interface, &SrcAddress, SenderHWAddress, FALSE, FALSE);
 
     if (Header->Opcode != ARP_OPCODE_REQUEST)
     {

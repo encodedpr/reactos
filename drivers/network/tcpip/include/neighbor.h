@@ -15,6 +15,7 @@ typedef VOID (*PNEIGHBOR_PACKET_COMPLETE)
 typedef struct _NEIGHBOR_PACKET {
     LIST_ENTRY Next;
     PNDIS_PACKET Packet;
+    NDIS_STATUS FailureStatus;
     PNEIGHBOR_PACKET_COMPLETE Complete;
     PVOID Context;
 } NEIGHBOR_PACKET, *PNEIGHBOR_PACKET;
@@ -27,6 +28,7 @@ typedef struct NEIGHBOR_CACHE_TABLE {
 /* Information about a neighbor */
 typedef struct NEIGHBOR_CACHE_ENTRY {
     struct NEIGHBOR_CACHE_ENTRY *Next;  /* Pointer to next entry */
+    LONG RefCount;                      /* Cache and active callers */
     UCHAR State;                        /* State of NCE */
     UINT EventTimer;                    /* Ticks since last event */
     UINT EventCount;                    /* Number of events */
@@ -69,6 +71,12 @@ VOID NBShutdown(
 VOID NBSendSolicit(
     PNEIGHBOR_CACHE_ENTRY NCE);
 
+/* Add, locate and route lookup return a caller reference. */
+VOID NBDereferenceNeighbor(PNEIGHBOR_CACHE_ENTRY NCE);
+
+NTSTATUS NBCopyLinkAddress(PIP_INTERFACE Interface, PIP_ADDRESS Address,
+                           PVOID Buffer, ULONG Capacity, PULONG_PTR Length);
+
 PNEIGHBOR_CACHE_ENTRY NBAddNeighbor(
     PIP_INTERFACE Interface,
     PIP_ADDRESS Address,
@@ -77,11 +85,12 @@ PNEIGHBOR_CACHE_ENTRY NBAddNeighbor(
     UCHAR Type,
     UINT EventTimer);
 
-VOID NBUpdateNeighbor(
+BOOLEAN NBUpdateNeighbor(
     PIP_INTERFACE Interface,
     PIP_ADDRESS Address,
     PVOID LinkAddress,
-    BOOLEAN ExistingOnly);
+    BOOLEAN ExistingOnly,
+    BOOLEAN Permanent);
 
 PNEIGHBOR_CACHE_ENTRY NBLocateNeighbor(
     PIP_ADDRESS Address,

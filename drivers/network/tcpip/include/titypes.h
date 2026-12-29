@@ -295,6 +295,7 @@ typedef struct _TRANSPORT_CONTEXT {
         HANDLE ControlChannel;
     } Handle;
     BOOLEAN CancelIrps;
+    BOOLEAN DatagramPacketInfo;
     KEVENT CleanupEvent;
     LIST_ENTRY DatagramEntry;
     EX_RUNDOWN_REF DatagramRundown;

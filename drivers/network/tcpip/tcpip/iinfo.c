@@ -234,25 +234,17 @@ TDI_STATUS InfoTdiSetArptableMIB(PIP_INTERFACE IF, PVOID Buffer, UINT BufferSize
 {
     PIPARP_ENTRY ArpEntry = Buffer;
     IP_ADDRESS Address;
-    PNEIGHBOR_CACHE_ENTRY NCE;
 
-    if (!Buffer || BufferSize < sizeof(IPARP_ENTRY))
+    if (!Buffer || BufferSize < sizeof(IPARP_ENTRY) ||
+        ArpEntry->AddrSize != IEEE_802_ADDR_LENGTH ||
+        ArpEntry->AddrSize != IF->AddressLength)
         return TDI_INVALID_PARAMETER;
 
     AddrInitIPv4(&Address, ArpEntry->LogAddr);
+    if (!NBUpdateNeighbor(IF, &Address, ArpEntry->PhysAddr, FALSE, TRUE))
+        return TDI_NO_RESOURCES;
 
-    if ((NCE = NBLocateNeighbor(&Address, IF)))
-        NBRemoveNeighbor(NCE);
-
-    if (NBAddNeighbor(IF,
-                      &Address,
-                      ArpEntry->PhysAddr,
-                      ArpEntry->AddrSize,
-                      NUD_PERMANENT,
-                      0))
-        return TDI_SUCCESS;
-    else
-        return TDI_INVALID_PARAMETER;
+    return TDI_SUCCESS;
 }
 
 VOID InsertTDIInterfaceEntity( PIP_INTERFACE Interface ) {

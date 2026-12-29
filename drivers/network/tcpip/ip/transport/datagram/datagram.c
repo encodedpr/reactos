@@ -9,6 +9,7 @@
  */
 
 #include "precomp.h"
+#include <drivers/afd/tdipkt.h>
 
 BOOLEAN DGRemoveIRP(
     PADDRESS_FILE AddrFile,
@@ -62,10 +63,10 @@ DGSetSourceAddress(PTA_IP_ADDRESS Address, PIP_ADDRESS SrcAddress, USHORT SrcPor
 /* Called with the address locked. Each shared open has its own receive queue. */
 static VOID
 DGIndicateUdp(PADDRESS_FILE AddrFile, PIP_ADDRESS SrcAddress, USHORT SrcPort,
-              PIP_PACKET Packet, UINT DataSize)
+              PIP_PACKET Packet, UINT DataSize, ULONG InterfaceIndex)
 {
     PLIST_ENTRY Entry = AddrFile->DatagramHandlers.Flink;
-    TA_IP_ADDRESS Address;
+    AFD_TDI_DATAGRAM Datagram;
     /* UDPIsBroadcastAddress excludes loopback for transmit-side replication. */
     BOOLEAN FanOut = AddrFile->Sharers > 1 &&
                      (AddrIsEqualIPv4(&Packet->DstAddr, LOOPBACK_BCASTADDR_IPv4) ||
@@ -75,7 +76,9 @@ DGIndicateUdp(PADDRESS_FILE AddrFile, PIP_ADDRESS SrcAddress, USHORT SrcPort,
                         Packet->HeaderSize - sizeof(IPv4_HEADER) : 0;
     PVOID Options = OptionsSize ? (PUCHAR)Packet->Header + sizeof(IPv4_HEADER) : NULL;
 
-    DGSetSourceAddress(&Address, SrcAddress, SrcPort);
+    DGSetSourceAddress(&Datagram.Source, SrcAddress, SrcPort);
+    Datagram.Info.Address = Packet->DstAddr.Address.IPv4Address;
+    Datagram.Info.InterfaceIndex = InterfaceIndex;
     while (Entry != &AddrFile->DatagramHandlers)
     {
         PTRANSPORT_CONTEXT Open = CONTAINING_RECORD(Entry, TRANSPORT_CONTEXT, DatagramEntry);
@@ -89,8 +92,11 @@ DGIndicateUdp(PADDRESS_FILE AddrFile, PIP_ADDRESS SrcAddress, USHORT SrcPort,
         }
 
         UnlockObject(AddrFile);
-        Handler(Open->DatagramContext, sizeof(Address), &Address, OptionsSize, Options,
-                TDI_RECEIVE_ENTIRE_MESSAGE, DataSize, DataSize, &Taken, Packet->Data, NULL);
+        Handler(Open->DatagramContext,
+                Open->DatagramPacketInfo ? sizeof(Datagram) : sizeof(Datagram.Source),
+                &Datagram.Source, OptionsSize, Options,
+                TDI_RECEIVE_ENTIRE_MESSAGE | (Open->DatagramPacketInfo ? TDI_RECEIVE_CONTROL_INFO : 0),
+                DataSize, DataSize, &Taken, Packet->Data, NULL);
         LockObject(AddrFile);
 
         /* Unregister keeps this entry linked until the last callback returns. */
@@ -104,6 +110,7 @@ DGIndicateUdp(PADDRESS_FILE AddrFile, PIP_ADDRESS SrcAddress, USHORT SrcPort,
 VOID
 DGDeliverData(
     PADDRESS_FILE AddrFile,
+    ULONG InterfaceIndex,
     PIP_ADDRESS SrcAddress,
     PIP_ADDRESS DstAddress,
     USHORT SrcPort,
@@ -114,6 +121,7 @@ DGDeliverData(
  * FUNCTION: Delivers datagram data to a user
  * ARGUMENTS:
  *     AddrFile = Address file to deliver data to
+ *     InterfaceIndex = Incoming IPv4 interface
  *     Address  = Remote address the packet came from
  *     IPPacket = Pointer to IP packet to deliver
  *     DataSize = Number of bytes in data area
@@ -214,7 +222,7 @@ DGDeliverData(
         if (AddrIsEqual(DstAddress, &AddrFile->Address) ||
             AddrIsUnspecified(&AddrFile->Address) || AddrIsUnspecified(DstAddress))
         {
-            DGIndicateUdp(AddrFile, SrcAddress, SrcPort, IPPacket, DataSize);
+            DGIndicateUdp(AddrFile, SrcAddress, SrcPort, IPPacket, DataSize, InterfaceIndex);
         }
         UnlockObject(AddrFile);
     }

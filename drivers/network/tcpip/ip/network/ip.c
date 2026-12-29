@@ -277,6 +277,7 @@ VOID IPAddInterfaceRoute( PIP_INTERFACE IF ) {
         return;
     }
 
+    NBDereferenceNeighbor(NCE);
     AddrWidenAddress( &NetworkAddress, &IF->Unicast, &IF->Netmask );
 
     if (!RouterAddRoute(&NetworkAddress, &IF->Netmask, NULL, IF, 1)) {
@@ -302,7 +303,8 @@ BOOLEAN IPRegisterInterface(
  */
 {
     KIRQL OldIrql;
-    UINT ChosenIndex = 0;
+    /* Index zero means unspecified in IPv4 packet information. */
+    UINT ChosenIndex = 1;
     BOOLEAN IndexHasBeenChosen;
     IF_LIST_ITER(Interface);
 
@@ -341,7 +343,10 @@ VOID IPRemoveInterfaceRoute( PIP_INTERFACE IF ) {
     RouterRemoveRoute(&GeneralRoute, &IF->Netmask, &IF->Unicast, IF);
     NCE = NBLocateNeighbor(&IF->Unicast, IF);
     if (NCE)
+    {
         NBRemoveNeighbor(NCE);
+        NBDereferenceNeighbor(NCE);
+    }
 }
 
 VOID IPUnregisterInterface(
