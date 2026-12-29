@@ -10,22 +10,23 @@ LANGUAGE LANG_SLOVAK, SUBLANG_DEFAULT
 STRINGTABLE
 BEGIN
     /* menovka zväzku = volume label, drive = jednotka */
-    STRING_HELP "Použitie: %s jednotka: [-FS:systém súborov] [-V:menovka] [-Q] [-A:veľkosť] [-C]\n\n\
+    STRING_HELP "Použitie: %s jednotka: [/FS:systém súborov] [/V:menovka] [/Q] [/A:veľkosť] [/C]\n\n\
   [jednotka:]         Určuje jednotku k naformátovaniu.\n\
-  -FS:systém súborov  Určuje typ súborového systému (%s).\n\
-  -V:menovka          Určuje menovku zväzku.\n\
-  -Q                  Vykonáva rýchle formátovanie.\n\
-  -A:veľkosť          Prepíše predvolenú veľkosť alokačnej jednotky. Pre všeobecné\n\
+  /FS:systém súborov  Určuje typ súborového systému (%s).\n\
+  /V:menovka          Určuje menovku zväzku.\n\
+  /Q                  Vykonáva rýchle formátovanie.\n\
+  /A:veľkosť          Prepíše predvolenú veľkosť alokačnej jednotky. Pre všeobecné\n\
                       použitie sú dôrazne odporúčané predvolené nastavenia\n\
                       NTFS podporuje 512, 1024, 2048, 4096, 8192, 16K, 32K, 64K.\n\
                       FAT podporuje 8192, 16K, 32K, 64K, 128K, 256K.\n\
                       NTFS kompresia nie je podporovaná pre veľkosti alokačnej\n\
                       jednotky nad 4096.\n\
-  -C                  Súbory vytvorené na novom zväzku budú automaticky\n\
+  /C                  Súbory vytvorené na novom zväzku budú automaticky\n\
                       komprimované.\n\n"
     STRING_COMPLETE "Dokončené na %lu percent.\r"
     STRING_FORMAT_FAIL "FormatEx nebol schopný úspešne skončiť.\n\n"
-    STRING_NO_SUPPORT "Operácia nie je podporovaná"
+    STRING_FORMAT_NOT_AVAILABLE "FormatEx nie je k dispozícii pre %s.\n"
+    STRING_NO_SUPPORT "Operácia nie je podporovaná\n"
     STRING_FMIFS_FAIL "Nepodarilo sa lokalizovať vstupné body FMIFS.\n\n"
     STRING_UNKNOW_ARG "Neznámy argument: %s\n"
     STRING_DRIVE_PARM "Chýba nevyhnutný parameter jednotky.\n\n"
@@ -34,17 +35,21 @@ BEGIN
     STRING_NO_VOLUME "Nemožno dotazovať zväzok"
     STRING_NO_VOLUME_SIZE "Nemožno dotazovať veľkosť zväzku"
     STRING_FILESYSTEM "Typ systému súborov je %s.\n"
-    STRING_LABEL_NAME_EDIT "Vložte súčasnú menovku zväzku pre jednotku %C: "
+    STRING_NEW_FILESYSTEM "Nový súborový systém je %s.\n"
+    STRING_LABEL_NAME_EDIT "Zadajte súčasnú menovku zväzku pre jednotku %C: "
     STRING_ERROR_LABEL "Bola zadaná nesprávna menovka zväzku pre túto jednotku.\n"
     STRING_YN_FORMAT "\nUPOZORNENIE: VŠETKY ÚDAJE NA NIE_VYMENITEĽNEJ DISKOVEJ\n\
 JEDNOTKE %C: BUDÚ STRATENÉ!\nPokračovať s formátovaním (A/N)? "
     STRING_YES_NO_FAQ "AN"
-    STRING_VERIFYING "Overovanie"
-    STRING_FAST_FMT "Rýchle formátovanie"
+    STRING_FORMATTING "Formátovanie %s"
+    STRING_VERIFYING "Overovanie %s"
+    STRING_QUICKFMT "Rýchle formátovanie %s"
     STRING_CREATE_FSYS "Vytváram štruktúru súborového systému.\n"
     STRING_FMT_COMPLETE "Formátovanie dokončené.\n"
     STRING_VOL_COMPRESS "Zväzok nepodporuje kompresiu.\n"
-    STRING_ENTER_LABEL "Menovka zväzku (11 znakov, ak nechcete zadať, stlačte ENTER)? "
+    STRING_ENTER_LABEL_11 "Menovka zväzku (11 znakov, ak nechcete zadať, stlačte ENTER)? "
+    STRING_ENTER_LABEL_15 "Menovka zväzku (15 znakov, ak nechcete zadať, stlačte ENTER)? "
+    STRING_ENTER_LABEL_32 "Menovka zväzku (32 znakov, ak nechcete zadať, stlačte ENTER)? "
     STRING_NO_LABEL "Zväzok sa nedá pomenovať"
     STRING_FREE_SPACE "\nCelkové diskové miesto: %I64d bajtov.\nDostupné miesto na disku: %I64d bajtov.\n"
     STRING_SERIAL_NUMBER "\nSériové číslo zväzku je %04X-%04X\n"
