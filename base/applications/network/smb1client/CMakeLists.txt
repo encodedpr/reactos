@@ -1,5 +1,0 @@
-add_executable(smb1client smb1client.c)
-set_module_type(smb1client win32cui)
-target_include_directories(smb1client PRIVATE ${REACTOS_SOURCE_DIR}/sdk/lib/3rdparty/libsmb2/lib)
-target_link_libraries(smb1client smb2)
-add_importlibs(smb1client ws2_32 advapi32 msvcrt kernel32)

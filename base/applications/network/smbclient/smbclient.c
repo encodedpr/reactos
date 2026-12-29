@@ -1,27 +1,29 @@
 /*
  * PROJECT:     ReactOS Applications
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     SMB2 and SMB3 command-line file client
+ * PURPOSE:     SMB command line, shell and transfer handling
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  */
 
-#include <winsock2.h>
-#include <windows.h>
-#include <fcntl.h>
-#include <stdint.h>
+#include "smbclient.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <smb2/smb2.h>
 #include <smb2/libsmb2.h>
-#include <smb2/libsmb2-raw.h>
-#include <smb2/libsmb2-share-enum.h>
+
+static const SMB_BACKEND *Backend = &Smb2;
 
 static int
 Usage(int Result)
 {
-    puts("Usage: smbclient (-U USER [-W DOMAIN] | -N) [-m 2.1|3.1.1] COMMAND");
-    puts("  shares SERVER");
+    puts("Usage: smbclient (-U USER [-W DOMAIN] | -N) [-m VERSION] COMMAND");
+    puts("  Default: SMB2/3. Use -m 2.1 or -m 3.1.1 to require that version.");
+#ifdef WITH_SMB1
+    puts("  -m NT1 or -m 1.0 selects signed SMB1 explicitly. Use -U for file commands.");
+    puts("  -m NT1 negotiate SERVER   (no credentials)");
+#endif
+    puts("  shares SERVER   (SMB2/3 only)");
     puts("  shell SERVER SHARE");
     puts("  ls SERVER SHARE [DIRECTORY]");
     puts("  get SERVER SHARE REMOTE LOCAL");
@@ -32,12 +34,12 @@ Usage(int Result)
     return Result;
 }
 
-static int
-ReadPassword(struct smb2_context *Context)
+BOOL
+ReadPassword(char *Password)
 {
     HANDLE Input = GetStdHandle(STD_INPUT_HANDLE);
     DWORD Mode, Count, Length = 0;
-    char Password[512], Ch;
+    char Ch;
 
     if (GetConsoleMode(Input, &Mode))
     {
@@ -45,7 +47,7 @@ ReadPassword(struct smb2_context *Context)
         DWORD Flags = (Mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & ~ENABLE_ECHO_INPUT;
 
         if (!SetConsoleMode(Input, Flags))
-            return 2;
+            return FALSE;
         fprintf(stderr, "Password: ");
         fflush(stderr);
         if (ReadConsoleW(Input, Wide, ARRAYSIZE(Wide), &Count, NULL) &&
@@ -56,7 +58,7 @@ ReadPassword(struct smb2_context *Context)
                 --Count;
             if (Count)
                 Length = WideCharToMultiByte(CP_UTF8, 0, Wide, Count, Password,
-                                             sizeof(Password) - 1, NULL, NULL);
+                                             PASSWORD_SIZE - 1, NULL, NULL);
         }
         SecureZeroMemory(Wide, sizeof(Wide));
         if (!SetConsoleMode(Input, Mode))
@@ -75,74 +77,25 @@ ReadPassword(struct smb2_context *Context)
                     --Length;
                 break;
             }
-            if (!Ch || Used == sizeof(Password) - 1)
+            if (!Ch || Used == PASSWORD_SIZE - 1)
                 break;
             Password[Used++] = Ch;
         }
     }
-    if (Length && !memchr(Password, 0, Length))
+    if (!Length || memchr(Password, 0, Length))
     {
-        Password[Length] = 0;
-        smb2_set_password(Context, Password);
+        fputs("Expected a nonempty password line on stdin.\n", stderr);
+        return FALSE;
     }
-    else
-        Length = 0;
-    SecureZeroMemory(Password, sizeof(Password));
-    return Length ? 0 : 2;
+    Password[Length] = 0;
+    return TRUE;
 }
 
 static int
-ListShares(struct smb2_context *Context)
-{
-    struct smb2_share_enum_reply *Reply;
-    uint32_t Index;
-    int Result = 1;
-
-    Reply = smb2_share_enum_sync(Context, SMB2_SHARE_INFO_0);
-    if (!Reply)
-        return 1;
-
-    if (Reply->level == SMB2_SHARE_INFO_0 && (!Reply->entries_read || Reply->share_info.info_0))
-    {
-        for (Index = 0; Index < Reply->entries_read; ++Index)
-        {
-            const char *Name = Reply->share_info.info_0[Index].netname;
-            if (!Name)
-                break;
-            puts(Name);
-        }
-        Result = Index != Reply->entries_read;
-    }
-    smb2_free_data(Context, Reply);
-    return Result;
-}
-
-static int
-ListDirectory(struct smb2_context *Context, const char *Path)
-{
-    struct smb2dir *Directory = smb2_opendir(Context, Path);
-    struct smb2dirent *Entry;
-
-    if (!Directory)
-        return 1;
-
-    while ((Entry = smb2_readdir(Context, Directory)) != NULL)
-    {
-        if (!strcmp(Entry->name, ".") || !strcmp(Entry->name, ".."))
-            continue;
-        printf("%s %I64u %s\n", Entry->st.smb2_type == SMB2_TYPE_DIRECTORY ? "DIR " : "FILE",
-               Entry->st.smb2_size, Entry->name);
-    }
-    smb2_closedir(Context, Directory);
-    return 0;
-}
-
-static int
-Transfer(struct smb2_context *Context, const char *Local, const char *Remote, BOOL Upload)
+Transfer(const char *Local, const char *Remote, BOOL Upload)
 {
     unsigned char Buffer[32768];
-    struct smb2_stat_64 Info;
-    struct smb2fh *File = NULL;
+    BOOL Opened = FALSE;
     HANDLE Handle = INVALID_HANDLE_VALUE;
     LARGE_INTEGER Size;
     uint64_t Offset = 0, Length = 0;
@@ -158,16 +111,12 @@ Transfer(struct smb2_context *Context, const char *Local, const char *Remote, BO
             !GetFileSizeEx(Handle, &Size))
             goto LocalError;
         Length = Size.QuadPart;
-        File = smb2_open(Context, Remote, _O_WRONLY | _O_CREAT | _O_EXCL);
-        if (!File)
-            goto Done;
     }
-    else
+    Opened = Backend->Open(Remote, Upload, &Length);
+    if (!Opened)
+        goto Done;
+    if (!Upload)
     {
-        File = smb2_open(Context, Remote, _O_RDONLY);
-        if (!File || smb2_fstat(Context, File, &Info) || Info.smb2_type != SMB2_TYPE_FILE)
-            goto Done;
-        Length = Info.smb2_size;
         Handle = CreateFileA(Local, GENERIC_WRITE, 0, NULL, CREATE_NEW,
                              FILE_ATTRIBUTE_NORMAL, NULL);
         if (Handle == INVALID_HANDLE_VALUE)
@@ -190,14 +139,14 @@ Transfer(struct smb2_context *Context, const char *Local, const char *Remote, BO
             Count = Done;
             for (Done = 0; Done < Count; Done += Status)
             {
-                Status = smb2_pwrite(Context, File, Buffer + Done, Count - Done, Offset + Done);
+                Status = Backend->Write(Buffer + Done, Count - Done, Offset + Done);
                 if (Status <= 0 || (DWORD)Status > Count - Done)
                     goto Done;
             }
         }
         else
         {
-            Status = smb2_pread(Context, File, Buffer, Count, Offset);
+            Status = Backend->Read(Buffer, Count, Offset);
             if (Status <= 0 || (DWORD)Status > Count)
                 goto Done;
             Count = Status;
@@ -206,8 +155,6 @@ Transfer(struct smb2_context *Context, const char *Local, const char *Remote, BO
         }
         Offset += Count;
     }
-    if (Upload && smb2_fsync(Context, File))
-        goto Done;
     if (!Upload && !FlushFileBuffers(Handle))
         goto LocalError;
     Failed = 0;
@@ -216,7 +163,7 @@ Transfer(struct smb2_context *Context, const char *Local, const char *Remote, BO
 LocalError:
     fprintf(stderr, "Local file error %lu: %s\n", GetLastError(), Local);
 Done:
-    if (File && smb2_close(Context, File))
+    if (Opened && !Backend->Close(Upload))
         Failed = 1;
     if (Handle != INVALID_HANDLE_VALUE && !CloseHandle(Handle))
         Failed = 1;
@@ -271,7 +218,7 @@ SplitLine(char *Line, char **Args)
     }
 }
 
-/* libsmb2 takes share-relative paths. An empty string denotes the root. */
+/* Both backends take share-relative paths. An empty string denotes the root. */
 static BOOL
 RemotePath(char *Path, const char *Cwd, const char *Input, BOOL RequireName)
 {
@@ -314,10 +261,9 @@ RemotePath(char *Path, const char *Cwd, const char *Input, BOOL RequireName)
 }
 
 static int
-ShellCommand(struct smb2_context *Context, char *Cwd, int Count, char **Args)
+ShellCommand(char *Cwd, int Count, char **Args)
 {
     char Path[SHELL_LIMIT], Destination[SHELL_LIMIT];
-    struct smb2_stat_64 Info;
     const char *Verb = Args[0];
     BOOL Cd = !_stricmp(Verb, "cd");
     BOOL List = !_stricmp(Verb, "ls");
@@ -327,7 +273,7 @@ ShellCommand(struct smb2_context *Context, char *Cwd, int Count, char **Args)
     BOOL Mkdir = !_stricmp(Verb, "mkdir");
     BOOL Rmdir = !_stricmp(Verb, "rmdir");
     BOOL Delete = !_stricmp(Verb, "delete");
-    int Status;
+    BOOL Ok;
 
     if (Count == 1 && !_stricmp(Verb, "pwd"))
     {
@@ -359,13 +305,8 @@ ShellCommand(struct smb2_context *Context, char *Cwd, int Count, char **Args)
             Cwd[0] = 0;
             return 0;
         }
-        if (smb2_stat(Context, Path, &Info))
+        if (!Backend->Path(Delete ? SmbFile : SmbDirectory, Path, NULL))
             goto Error;
-        if (Info.smb2_type != (Delete ? SMB2_TYPE_FILE : SMB2_TYPE_DIRECTORY))
-        {
-            fputs(Delete ? "Expected a file.\n" : "Expected a directory.\n", stderr);
-            return 1;
-        }
         if (Cd)
         {
             strcpy(Cwd, Path);
@@ -382,27 +323,20 @@ ShellCommand(struct smb2_context *Context, char *Cwd, int Count, char **Args)
         }
     }
 
-    if (List)
-        Status = ListDirectory(Context, Path);
-    else if (Get || Put)
-        Status = Transfer(Context, Args[Put ? 1 : 2], Path, Put);
-    else if (Mkdir)
-        Status = smb2_mkdir(Context, Path);
-    else if (Rename)
-        Status = smb2_rename(Context, Path, Destination);
-    else if (Delete)
-        Status = smb2_unlink(Context, Path);
+    if (Get || Put)
+        Ok = !Transfer(Args[Put ? 1 : 2], Path, Put);
     else
-        Status = smb2_rmdir(Context, Path);
-    if (!Status)
+        Ok = Backend->Path(List ? SmbList : Mkdir ? SmbMkdir : Rename ? SmbRename :
+                           Delete ? SmbDelete : SmbRmdir, Path, Rename ? Destination : NULL);
+    if (Ok)
         return 0;
 Error:
-    fprintf(stderr, "%s failed: %s\n", Verb, smb2_get_error(Context));
+    fprintf(stderr, "%s failed.\n", Verb);
     return 1;
 }
 
 static int
-RunCommands(struct smb2_context *Context, BOOL Interactive)
+RunCommands(BOOL Interactive)
 {
     char Cwd[SHELL_LIMIT] = "", Line[SHELL_LIMIT], *Args[3];
     int Count, Ch;
@@ -446,7 +380,7 @@ RunCommands(struct smb2_context *Context, BOOL Interactive)
             return 0;
         if (Count < 0)
             fputs("Bad quoting or too many arguments.\n", stderr);
-        else if (!ShellCommand(Context, Cwd, Count, Args))
+        else if (!ShellCommand(Cwd, Count, Args))
             continue;
 
         /* Do not run a script's remaining commands in the wrong directory after a failure. */
@@ -456,20 +390,20 @@ RunCommands(struct smb2_context *Context, BOOL Interactive)
 }
 
 static int
-Shell(struct smb2_context *Context)
+Shell(void)
 {
     HANDLE Input = GetStdHandle(STD_INPUT_HANDLE);
     DWORD Mode;
     int Result;
 
     if (!GetConsoleMode(Input, &Mode))
-        return RunCommands(Context, FALSE);
+        return RunCommands(FALSE);
 
     /* ReactOS only appends LF on Enter when processed input is enabled. */
     if (!SetConsoleMode(Input, Mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT |
                                ENABLE_ECHO_INPUT))
         return 1;
-    Result = RunCommands(Context, TRUE);
+    Result = RunCommands(TRUE);
     if (!SetConsoleMode(Input, Mode))
         return 1;
     return Result;
@@ -479,7 +413,7 @@ int main(int argc, char **argv)
 {
     enum smb2_negotiate_version Dialect = SMB2_VERSION_ANY;
     const char *User = NULL, *Domain = NULL, *Command, *Share;
-    struct smb2_context *Context;
+    BOOL Legacy = FALSE, Probe = FALSE;
     BOOL Guest = FALSE, Shares, List, Get, Put, Mkdir, RunShell;
     WSADATA Data;
     int Index, Result = 1;
@@ -507,8 +441,16 @@ int main(int argc, char **argv)
             User = argv[1];
         else if (!strcmp(argv[0], "-W") && !Domain)
             Domain = argv[1];
-        else if (!strcmp(argv[0], "-m") && Dialect == SMB2_VERSION_ANY)
+        else if (!strcmp(argv[0], "-m") && !Legacy && Dialect == SMB2_VERSION_ANY)
         {
+#ifdef WITH_SMB1
+            if (!_stricmp(argv[1], "NT1") || !strcmp(argv[1], "1.0"))
+            {
+                Legacy = TRUE;
+                Backend = &Smb1;
+            }
+            else
+#endif
             if (!strcmp(argv[1], "2.1"))
                 Dialect = SMB2_VERSION_0210;
             else if (!strcmp(argv[1], "3.1.1"))
@@ -521,18 +463,21 @@ int main(int argc, char **argv)
         argv += 2;
         argc -= 2;
     }
-    if (argc < 2 || (User && Guest) || (!User && (!Guest || Domain)))
+    if (argc < 2)
         return Usage(2);
     Command = argv[0];
-    Shares = !strcmp(Command, "shares") && argc == 2;
+    Probe = Legacy && !strcmp(Command, "negotiate") && argc == 2;
+    if (Probe ? (User || Guest || Domain) : (User ? Guest : (!Guest || Domain || Legacy)))
+        return Usage(2);
+    Shares = !Legacy && !strcmp(Command, "shares") && argc == 2;
     RunShell = !strcmp(Command, "shell") && argc == 3;
     List = !strcmp(Command, "ls") && (argc == 3 || argc == 4);
     Get = !strcmp(Command, "get") && argc == 5;
     Put = !strcmp(Command, "put") && argc == 5;
     Mkdir = !strcmp(Command, "mkdir") && argc == 4;
-    if (!Shares && !RunShell && !List && !Get && !Put && !Mkdir)
+    if (!Probe && !Shares && !RunShell && !List && !Get && !Put && !Mkdir)
         return Usage(2);
-    Share = Shares ? "IPC$" : argv[2];
+    Share = Probe ? NULL : Shares ? "IPC$" : argv[2];
 
     if (getenv("NTLM_USER_FILE"))
     {
@@ -541,57 +486,25 @@ int main(int argc, char **argv)
     }
     if (WSAStartup(MAKEWORD(2, 2), &Data))
         return 1;
-    Context = smb2_init_context();
-    if (!Context)
-        goto Done;
-    smb2_set_timeout(Context, 20);
-    smb2_set_version(Context, Dialect);
-    smb2_set_authentication(Context, SMB2_SEC_NTLMSSP);
-    smb2_set_user(Context, User ? User : "Guest");
-    if (User)
+    Result = Backend->Connect(argv[1], Share, User, Domain, Dialect);
+    if (!Result && !Probe)
     {
-        if (Domain)
-            smb2_set_domain(Context, Domain);
-        smb2_set_sign(Context, 1);
-        if (ReadPassword(Context))
+        if (Shares)
+            Result = ListShares();
+        else if (RunShell)
+            Result = Shell();
+        else
         {
-            fputs("Expected a nonempty password line on stdin.\n", stderr);
-            Result = 2;
-            goto Done;
+            char Cwd[SHELL_LIMIT] = "";
+            char *Args[] = {argv[0], argc > 3 ? argv[3] : NULL, argc > 4 ? argv[4] : NULL};
+            Result = ShellCommand(Cwd, argc - 2, Args);
         }
     }
-    if (smb2_connect_share(Context, argv[1], Share, NULL))
-    {
-        if (smb2_get_nterror(Context))
-            fprintf(stderr, "Connection failed (NT status %08x): %s\n",
-                    smb2_get_nterror(Context), smb2_get_error(Context));
-        else
-            fprintf(stderr, "Connection failed: %s\n", smb2_get_error(Context));
-        goto Done;
-    }
-    printf("SMB dialect 0x%04x\n", smb2_get_dialect(Context));
-    if (Dialect != SMB2_VERSION_ANY && smb2_get_dialect(Context) != Dialect)
-        fputs("Unexpected dialect.\n", stderr);
-    else if (Shares)
-        Result = ListShares(Context);
-    else if (RunShell)
-        Result = Shell(Context);
-    else if (List)
-        Result = ListDirectory(Context, argc == 4 ? argv[3] : "");
-    else if (Mkdir)
-        Result = smb2_mkdir(Context, argv[3]) != 0;
-    else
-        Result = Transfer(Context, Put ? argv[3] : argv[4], Put ? argv[4] : argv[3], Put);
-
-    if (Result && !RunShell && *smb2_get_error(Context))
-        fprintf(stderr, "%s failed: %s\n", Command, smb2_get_error(Context));
-    if (smb2_disconnect_share(Context))
+    if (!Backend->Disconnect())
     {
         fputs("Disconnect failed.\n", stderr);
         Result = 1;
     }
-Done:
-    smb2_destroy_context(Context);
     WSACleanup();
     return Result;
 }

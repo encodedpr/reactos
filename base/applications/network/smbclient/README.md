@@ -62,7 +62,7 @@ smbclient -U routerqa ls 10.0.2.2 routertest incoming
   nonempty UTF-8 line terminated by LF or CRLF through standard input.
   Keep passwords off the command line and unset `NTLM_USER_FILE`.
 - Use `-N` instead of `-U USER` only for a server that permits guest access.
-- Omit `-m` for automatic negotiation. Add `-m 2.1` or `-m 3.1.1` before the
+- Omit `-m` for SMB2/3 negotiation only. Add `-m 2.1` or `-m 3.1.1` before the
   command to require that dialect. Signing does not encrypt file contents.
 - `shares` uses SRVSVC on IPC$. Server policy can restrict this separately
   from access to a known share. Use share-relative remote paths with forward
@@ -74,6 +74,27 @@ smbclient -U routerqa ls 10.0.2.2 routertest incoming
   one directory under an existing parent.
 - Exit codes are 0 for success, 1 for connection or operation failure, and
   2 for invalid arguments or password input. `--help` prints the syntax.
+
+## Windows Server 2003 on an isolated network
+
+Use `-m NT1` or `-m 1.0` explicitly for SMB1. The client never falls back to
+SMB1. The first command below checks negotiation without credentials.
+
+```bat
+smbclient -m NT1 negotiate 10.0.2.3
+smbclient -m NT1 -U labuser shell 10.0.2.3 routertest
+smbclient -m 1.0 -U labuser ls 10.0.2.3 routertest
+```
+
+Use a known share with the same shell and one-shot file commands as above.
+NT1 requires direct TCP over IPv4, Unicode, extended security and signed
+NTLMv2 sessions. Files must be smaller than 4 GiB. Guest access (`-N`) and
+share enumeration (`shares`) are available only with SMB2/3.
+
+To omit SMB1 entirely, configure the Router build with
+`-DSMBCLIENT_ENABLE_SMB1=OFF` and rebuild `smbclient`. The NT1 code uses
+private NTLMv2 and MD5 interfaces from libsmb2 7.0.0. Recheck these when
+updating the library. Samba-TNG 0.5-rc1 was a protocol reference only.
 
 ## Integration check
 

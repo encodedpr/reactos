@@ -1,4 +1,12 @@
-add_executable(smbclient smbclient.c)
+option(SMBCLIENT_ENABLE_SMB1 "Include explicit NT1 support in smbclient" ON)
+
+add_executable(smbclient smbclient.c smb2.c)
+if(SMBCLIENT_ENABLE_SMB1)
+    target_sources(smbclient PRIVATE smb1.c)
+    target_compile_definitions(smbclient PRIVATE WITH_SMB1)
+    target_include_directories(smbclient PRIVATE ${REACTOS_SOURCE_DIR}/sdk/lib/3rdparty/libsmb2/lib)
+    add_importlibs(smbclient advapi32)
+endif()
 set_module_type(smbclient win32cui)
 target_link_libraries(smbclient smb2)
 add_importlibs(smbclient ws2_32 msvcrt kernel32)

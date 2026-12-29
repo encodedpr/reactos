@@ -5,8 +5,7 @@
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  */
 
-#include <winsock2.h>
-#include <windows.h>
+#include "smbclient.h"
 #include <wincrypt.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -195,12 +194,10 @@ Login(const char *Host, const char *User, const char *Domain)
     struct smb2_context *Context;
     struct auth_data *Auth = NULL;
     HCRYPTPROV Provider;
-    char Password[512] = {0}, Nonce[8];
+    char Password[PASSWORD_SIZE] = {0}, Nonce[8];
     BYTE *Blob, *Challenge = NULL;
     WORD Size, ChallengeSize = 0;
-    HANDLE Input = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD Mode = 0;
-    BOOL Console, Ok = FALSE;
+    BOOL Ok = FALSE;
     int Step;
 
     if (!Signing || (Get32(52) & 0x80000004) != 0x80000004 || MaxBuffer < 4096)
@@ -222,21 +219,7 @@ Login(const char *Host, const char *User, const char *Domain)
     Context->server = _strdup(Host);
     if (!Context->server)
         goto Done;
-    Console = GetConsoleMode(Input, &Mode);
-    if (Console)
-    {
-        if (!SetConsoleMode(Input, (Mode | ENABLE_LINE_INPUT) & ~ENABLE_ECHO_INPUT))
-            goto Done;
-        fputs("Password: ", stderr);
-    }
-    if (!fgets(Password, sizeof(Password), stdin))
-        Password[0] = 0;
-    if (Console && !SetConsoleMode(Input, Mode))
-        goto Done;
-    if (!strchr(Password, '\n'))
-        goto Done;
-    Password[strcspn(Password, "\r\n")] = 0;
-    if (!*Password || !strncmp(Password, "ntlm:", 5))
+    if (!ReadPassword(Password) || !strncmp(Password, "ntlm:", 5))
         goto Done;
     smb2_set_user(Context, User);
     smb2_set_domain(Context, Domain);
@@ -399,7 +382,8 @@ List(const char *Directory)
             if (!WideCharToMultiByte(CP_UTF8, 0, Wide, -1, Text, sizeof(Text), NULL, NULL))
                 return FALSE;
             if (strcmp(Text, ".") && strcmp(Text, ".."))
-                printf("%s %s\n", Get32(Data + 56) & 16 ? "DIR " : "FILE", Text);
+                printf("%s %I64u %s\n", Get32(Data + 56) & 16 ? "DIR " : "FILE",
+                       ((uint64_t)Get32(Data + 44) << 32) | Get32(Data + 40), Text);
             if (I + 1 < Records && (Next < 94 + Bytes || Next > End - Data))
                 return FALSE;
             Data += Next;
@@ -408,90 +392,6 @@ List(const char *Directory)
             return TRUE;
     }
     return FALSE;
-}
-
-static BOOL
-Transfer(const char *Remote, const char *Local, BOOL Upload)
-{
-    HANDLE File = INVALID_HANDLE_VALUE;
-    DWORD Offset = 0, Total, Count, Done, Data;
-    LARGE_INTEGER Size;
-    WORD Fid;
-    BOOL Ok = FALSE;
-
-    if (Upload)
-    {
-        File = CreateFileA(Local, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-        if (File == INVALID_HANDLE_VALUE || GetFileType(File) != FILE_TYPE_DISK ||
-            !GetFileSizeEx(File, &Size) || Size.HighPart)
-            goto Finish;
-    }
-    Begin(0xa2, 24);
-    Packet[33] = 0xff;
-    Put32(48, Upload ? GENERIC_WRITE : GENERIC_READ);
-    Put32(60, FILE_ATTRIBUTE_NORMAL);
-    Put32(64, FILE_SHARE_READ);
-    Put32(68, Upload ? 2 : 1); /* FILE_CREATE or FILE_OPEN, never overwrite */
-    Put32(72, 0x40);
-    Put32(76, 2);
-    if (!Name(Remote))
-        goto Finish;
-    Put16(38, (WORD)(Length - 86));
-    if (!Exchange(34, 0))
-        goto Finish;
-    Fid = Get16(38);
-    if (!Upload)
-    {
-        if (Get32(92))
-            goto Close;
-        File = CreateFileA(Local, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (File == INVALID_HANDLE_VALUE || GetFileType(File) != FILE_TYPE_DISK)
-            goto Close;
-    }
-    Total = Upload ? Size.LowPart : Get32(88);
-    while (Offset < Total)
-    {
-        Count = min(Total - Offset, min(16384, MaxBuffer - 128));
-        Begin(Upload ? 0x2f : 0x2e, Upload ? 14 : 12);
-        Packet[33] = 0xff;
-        Put16(37, Fid);
-        Put32(39, Offset);
-        if (Upload)
-        {
-            Put16(53, (WORD)Count);
-            Put16(55, 64);
-            Packet[63] = 0;
-            if (!ReadFile(File, Packet + 64, Count, &Done, NULL) || Done != Count)
-                goto Close;
-            Length = 64 + Count;
-            if (!Exchange(6, 0) || Get16(37) != Count || Get16(41))
-                goto Close;
-        }
-        else
-        {
-            Put16(43, (WORD)Count);
-            if (!Exchange(12, 0))
-                goto Close;
-            Data = Get16(45);
-            Done = Get16(43);
-            if (!Done || Done > Count || Data < 59 || Data + Done > Length ||
-                !WriteFile(File, Packet + Data, Done, &Count, NULL) || Count != Done)
-                goto Close;
-        }
-        Offset += Count;
-    }
-    Ok = TRUE;
-Close:
-    Begin(4, 3);
-    Put16(33, Fid);
-    if (!Exchange(0, 0))
-        Ok = FALSE;
-Finish:
-    if (File != INVALID_HANDLE_VALUE && !CloseHandle(File))
-        Ok = FALSE;
-    if (Ok)
-        printf("%s %lu bytes\n", Upload ? "Uploaded" : "Downloaded", Offset);
-    return Ok;
 }
 
 static BOOL
@@ -509,65 +409,164 @@ ValidPath(const char *Path)
     return TRUE;
 }
 
-int main(int argc, char **argv)
+static int
+Connect(char *Host, const char *Share, const char *User, const char *Domain, int Dialect)
 {
-    WSADATA Data;
-    BOOL Probe = argc == 3 && !strcmp(argv[1], "negotiate");
-    BOOL Ls, Get, Put, Ok = FALSE;
-    const char *Domain = NULL, *User = NULL, *Remote = "";
-    char *Host;
-
-    if (Probe)
-        Host = argv[2];
-    else
+    if (!Negotiate(Host))
     {
-        if (argc < 6 || strcmp(argv[1], "-U") || !*argv[2])
-            goto Usage;
-        User = argv[2];
-        if (!strcmp(argv[3], "-W") && argc >= 8 && *argv[4])
-        {
-            Domain = argv[4];
-            argv += 2;
-            argc -= 2;
-        }
-        Ls = !strcmp(argv[3], "ls") && (argc == 6 || argc == 7);
-        Get = !strcmp(argv[3], "get") && argc == 8;
-        Put = !strcmp(argv[3], "put") && argc == 8;
-        if ((!Ls && !Get && !Put) || !*argv[5] || strpbrk(argv[5], "/\\:*?"))
-            goto Usage;
-        Host = argv[4];
-        if (argc >= 7)
-            Remote = argv[Put ? 7 : 6];
-        if ((!Ls && !*Remote) || !ValidPath(Remote))
-            goto Usage;
-    }
-    if (getenv("NTLM_USER_FILE") || WSAStartup(MAKEWORD(2, 2), &Data))
+        fputs("NT1 negotiation failed.\n", stderr);
         return 1;
-    if (Negotiate(Host))
-    {
-        if (Probe)
-            Ok = TRUE;
-        else if (Login(Host, User, Domain) && ConnectTree(Host, argv[5]))
-            Ok = Ls ? List(Remote) : Transfer(Remote, argv[Put ? 6 : 7], Put);
     }
-    if (!Ok)
-        fputs("NT1 operation failed. Check server policy, credentials and paths.\n", stderr);
+    if (!Share)
+        return 0;
+    if (!User || !Login(Host, User, Domain) || !ConnectTree(Host, Share))
+    {
+        fputs("Connection failed. Check signing, credentials and share name.\n", stderr);
+        return 1;
+    }
+    return 0;
+}
+
+static BOOL
+Disconnect(void)
+{
     if (Key)
     {
         SecureZeroMemory(Key, KeySize);
         free(Key);
     }
     SecureZeroMemory(Packet, sizeof(Packet));
-    if (Sock != INVALID_SOCKET)
-        closesocket(Sock);
-    WSACleanup();
-    return Ok ? 0 : 1;
-Usage:
-    puts("Isolated SMB1 servers only. Use an IPv4 address, optionally with :port.");
-    puts("smb1client negotiate SERVER");
-    puts("smb1client -U USER [-W DOMAIN] ls SERVER SHARE [DIRECTORY]");
-    puts("smb1client -U USER [-W DOMAIN] get SERVER SHARE REMOTE LOCAL");
-    puts("smb1client -U USER [-W DOMAIN] put SERVER SHARE LOCAL REMOTE");
-    puts("Supply a password line on stdin. Transfers create new files only.");
-    return 2;
+    return Sock == INVALID_SOCKET || !closesocket(Sock);
 }
+
+static BOOL
+PathAction(enum SMB_ACTION Action, const char *Path, const char *Destination)
+{
+    BYTE Command;
+
+    if (!ValidPath(Path))
+        return FALSE;
+    switch (Action)
+    {
+        case SmbList:
+            return List(Path);
+        case SmbFile:
+        case SmbDirectory:
+            Command = 0x08; /* SMB_COM_QUERY_INFORMATION */
+            break;
+        case SmbMkdir:
+            Command = 0x00;
+            break;
+        case SmbRmdir:
+            Command = 0x01;
+            break;
+        case SmbDelete:
+            Command = 0x06;
+            break;
+        case SmbRename:
+            if (!ValidPath(Destination))
+                return FALSE;
+            Command = 0x07;
+            break;
+        default:
+            return FALSE;
+    }
+    Begin(Command, Action == SmbDelete || Action == SmbRename);
+    if (Packet[32])
+        Put16(33, Action == SmbDelete ? 0x06 : 0x16);
+    Packet[Length++] = 4; /* SMB_STRING */
+    if (!Name(Path))
+        return FALSE;
+    if (Action == SmbRename)
+    {
+        Packet[Length++] = 4;
+        if (!Name(Destination))
+            return FALSE;
+    }
+    if (Command != 0x08)
+        return Exchange(0, 0);
+    return Exchange(10, 0) && !!(Get16(33) & FILE_ATTRIBUTE_DIRECTORY) ==
+           (Action == SmbDirectory);
+}
+
+static WORD Fid;
+
+static BOOL
+Close(BOOL Upload)
+{
+    Begin(4, 3);
+    Put16(33, Fid);
+    return Exchange(0, 0);
+}
+
+static BOOL
+Open(const char *Remote, BOOL Upload, uint64_t *Size)
+{
+    if (!ValidPath(Remote) || (Upload && *Size > UINT32_MAX))
+        return FALSE;
+    Begin(0xa2, 24);
+    Packet[33] = 0xff;
+    Put32(48, Upload ? GENERIC_WRITE : GENERIC_READ);
+    Put32(60, FILE_ATTRIBUTE_NORMAL);
+    Put32(64, FILE_SHARE_READ);
+    Put32(68, Upload ? 2 : 1); /* FILE_CREATE or FILE_OPEN, never overwrite */
+    Put32(72, 0x40);
+    Put32(76, 2);
+    if (!Name(Remote))
+        return FALSE;
+    Put16(38, (WORD)(Length - 86));
+    if (!Exchange(34, 0))
+        return FALSE;
+    Fid = Get16(38);
+    if (!Upload)
+    {
+        if (Get32(92))
+        {
+            Close(FALSE);
+            return FALSE;
+        }
+        *Size = Get32(88);
+    }
+    return TRUE;
+}
+
+static int
+Read(BYTE *Buffer, DWORD Count, uint64_t Offset)
+{
+    DWORD Data, Done;
+
+    Count = min(Count, min(16384, MaxBuffer - 128));
+    Begin(0x2e, 12);
+    Packet[33] = 0xff;
+    Put16(37, Fid);
+    Put32(39, (DWORD)Offset);
+    Put16(43, (WORD)Count);
+    if (!Exchange(12, 0))
+        return -1;
+    Data = Get16(45);
+    Done = Get16(43);
+    if (!Done || Done > Count || Data < 59 || Data + Done > Length)
+        return -1;
+    memcpy(Buffer, Packet + Data, Done);
+    return Done;
+}
+
+static int
+Write(const BYTE *Buffer, DWORD Count, uint64_t Offset)
+{
+    Count = min(Count, min(16384, MaxBuffer - 128));
+    Begin(0x2f, 14);
+    Packet[33] = 0xff;
+    Put16(37, Fid);
+    Put32(39, (DWORD)Offset);
+    Put16(53, (WORD)Count);
+    Put16(55, 64);
+    Packet[63] = 0;
+    memcpy(Packet + 64, Buffer, Count);
+    Length = 64 + Count;
+    if (!Exchange(6, 0) || Get16(41))
+        return -1;
+    return Get16(37);
+}
+
+const SMB_BACKEND Smb1 = {Connect, Disconnect, PathAction, Open, Read, Write, Close};
