@@ -4,7 +4,7 @@
 extern DHCPLIST *list;
 int find_lease( DHCPLEASE *, u32b, u8b * );
 int init_leases_list();
-int confirm_lease( DHCPLEASE *, u32b );
+int confirm_lease( DHCPLEASE *, u32b, u8b *, u32b );
 int release_lease( DHCPLEASE *, u32b, u8b * );
 
 #endif

@@ -9,6 +9,7 @@
 #define _INC_WINDOWS
 #define COM_NO_WINDOWS_H
 #include <windef.h>
+#include <winbase.h>
 #include <wingdi.h>
 #include <winuser.h>
 
@@ -46,26 +47,22 @@ GetDpiForWindow(
     return GetDpiForSystem();
 }
 
-/*
- * @stub
- */
+/* Track the process opt-in until win32k implements DPI virtualization. */
+static LONG SystemDpiAware;
+
 BOOL
 WINAPI
 IsProcessDPIAware(VOID)
 {
-    UNIMPLEMENTED;
-    return FALSE;
+    return InterlockedCompareExchange(&SystemDpiAware, 0, 0) != 0;
 }
 
-/*
- * @stub
- */
 BOOL
 WINAPI
 SetProcessDPIAware(VOID)
 {
-    UNIMPLEMENTED;
-    return FALSE;
+    InterlockedExchange(&SystemDpiAware, TRUE);
+    return TRUE;
 }
 
 /*

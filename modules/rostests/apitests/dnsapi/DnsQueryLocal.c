@@ -10,6 +10,57 @@
 #include <stdio.h>
 #include <apitest.h>
 
+static BOOL
+CacheMiss(DNS_STATUS Status)
+{
+    return Status == DNS_INFO_NO_RECORDS || Status == DNS_ERROR_RCODE_NAME_ERROR ||
+           Status == DNS_ERROR_RECORD_DOES_NOT_EXIST;
+}
+
+static void
+TestCacheRecordType(void)
+{
+    PDNS_RECORD Records = NULL, Record;
+    DNS_STATUS Status;
+
+    /* The default hosts file supplies a cached A record without a network query. */
+    Status = DnsQuery_W(L"localhost", DNS_TYPE_A, DNS_QUERY_NO_WIRE_QUERY, NULL,
+                        &Records, NULL);
+    if (CacheMiss(Status))
+    {
+        skip("No cached localhost A record\n");
+        if (Records)
+            DnsRecordListFree(Records, DnsFreeRecordList);
+        return;
+    }
+
+    ok(Status == ERROR_SUCCESS, "Cache-only localhost A returned %lu\n", Status);
+    for (Record = Records; Record && Record->wType != DNS_TYPE_A; Record = Record->pNext)
+        ;
+    ok(Record != NULL, "Missing localhost A record\n");
+    if (Records)
+        DnsRecordListFree(Records, DnsFreeRecordList);
+
+    Records = NULL;
+    Status = DnsQuery_W(L"localhost", DNS_TYPE_MX, DNS_QUERY_NO_WIRE_QUERY, NULL,
+                        &Records, NULL);
+    if (Status == ERROR_SUCCESS)
+    {
+        /* A genuine MX answer may include additional address records. */
+        for (Record = Records; Record && Record->wType != DNS_TYPE_MX; Record = Record->pNext)
+            ;
+        ok(Record != NULL, "Cache-only localhost MX succeeded without an MX record\n");
+    }
+    else
+    {
+        ok(CacheMiss(Status),
+           "Cache-only localhost MX returned %lu\n", Status);
+        ok(!Records, "Unexpected records after a cache miss\n");
+    }
+    if (Records)
+        DnsRecordListFree(Records, DnsFreeRecordList);
+}
+
 START_TEST(DnsQueryLocal)
 {
     PDNS_RECORD Records = NULL;
@@ -35,9 +86,11 @@ START_TEST(DnsQueryLocal)
     sprintf(Name, "core-14028-%lu-%lu.test.", GetCurrentProcessId(), GetTickCount());
     Records = NULL;
     Status = DnsQuery_A(Name, DNS_TYPE_A, DNS_QUERY_NO_WIRE_QUERY, NULL, &Records, NULL);
-    ok(Status == DNS_INFO_NO_RECORDS || Status == DNS_ERROR_RCODE_NAME_ERROR,
+    ok(CacheMiss(Status),
        "Cache-only query returned %lu\n", Status);
     ok(!Records, "Unexpected answer for %s\n", Name);
     if (Records)
         DnsRecordListFree(Records, DnsFreeRecordList);
+
+    TestCacheRecordType();
 }

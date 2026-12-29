@@ -1057,14 +1057,29 @@ NTSTATUS DispTdiSendDatagram(
         (PDRIVER_CANCEL)DispCancelRequest);
 
     if (NT_SUCCESS(Status)) {
-	PVOID DataBuffer;
-	UINT BufferSize;
+        PVOID DataBuffer = NULL;
+        UINT BufferSize = 0;
 
-	TI_DbgPrint(MID_TRACE,("About to query buffer %x\n", Irp->MdlAddress));
-
-	NdisQueryBuffer( (PNDIS_BUFFER)Irp->MdlAddress,
-			 &DataBuffer,
-			 &BufferSize );
+        if (DgramInfo->SendLength)
+        {
+            if (!Irp->MdlAddress || MmGetMdlByteCount(Irp->MdlAddress) < DgramInfo->SendLength)
+            {
+                Status = STATUS_INVALID_PARAMETER;
+                goto done;
+            }
+            DataBuffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+            if (!DataBuffer)
+            {
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                goto done;
+            }
+            BufferSize = DgramInfo->SendLength;
+        }
+        else if (((PADDRESS_FILE)Request.Handle.AddressHandle)->Protocol != IPPROTO_UDP)
+        {
+            Status = STATUS_SUCCESS;
+            goto done;
+        }
 
         /* FIXME: DgramInfo->SendDatagramInformation->RemoteAddress
            must be of type PTDI_ADDRESS_IP */
@@ -1099,6 +1114,26 @@ done:
     return STATUS_PENDING;
 }
 
+
+VOID
+DispRemoveDatagramHandler(PTRANSPORT_CONTEXT Context)
+{
+    PADDRESS_FILE AddrFile = Context->Handle.AddressHandle;
+
+    LockObject(AddrFile);
+    if (Context->DatagramHandler)
+    {
+        /* A callback can be waiting for the socket lock. Drain it outside the address lock. */
+        Context->DatagramHandler = NULL;
+        UnlockObject(AddrFile);
+        ExWaitForRundownProtectionRelease(&Context->DatagramRundown);
+        LockObject(AddrFile);
+        RemoveEntryList(&Context->DatagramEntry);
+        InitializeListHead(&Context->DatagramEntry);
+        Context->DatagramContext = NULL;
+    }
+    UnlockObject(AddrFile);
+}
 
 NTSTATUS DispTdiSetEventHandler(PIRP Irp)
 /*
@@ -1191,6 +1226,26 @@ NTSTATUS DispTdiSetEventHandler(PIRP Irp)
     break;
 
   case TDI_EVENT_RECEIVE_DATAGRAM:
+    if (AddrFile->Protocol == IPPROTO_UDP)
+    {
+        if (!Parameters->EventHandler)
+        {
+            UnlockObject(AddrFile);
+            DispRemoveDatagramHandler(TranContext);
+            return STATUS_SUCCESS;
+        }
+        if (!IsListEmpty(&TranContext->DatagramEntry))
+        {
+            Status = STATUS_DEVICE_BUSY;
+            break;
+        }
+
+        ExInitializeRundownProtection(&TranContext->DatagramRundown);
+        TranContext->DatagramHandler = (PTDI_IND_RECEIVE_DATAGRAM)Parameters->EventHandler;
+        TranContext->DatagramContext = Parameters->EventContext;
+        InsertHeadList(&AddrFile->DatagramHandlers, &TranContext->DatagramEntry);
+        break;
+    }
     if (Parameters->EventHandler == NULL) {
       AddrFile->ReceiveDatagramHandlerContext    = NULL;
       AddrFile->RegisteredReceiveDatagramHandler = FALSE;
@@ -1515,14 +1570,26 @@ NTSTATUS DispTdiSetInformationEx(
     PTCP_REQUEST_SET_INFORMATION_EX Info;
     TDI_REQUEST Request;
     TDI_STATUS Status;
+    ULONG InputLength = IrpSp->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG HeaderSize = FIELD_OFFSET(TCP_REQUEST_SET_INFORMATION_EX, Buffer);
 
     TI_DbgPrint(DEBUG_IRP, ("Called.\n"));
 
     TranContext = (PTRANSPORT_CONTEXT)IrpSp->FileObject->FsContext;
     Info        = (PTCP_REQUEST_SET_INFORMATION_EX)Irp->AssociatedIrp.SystemBuffer;
 
+    if (!TranContext || !Info || InputLength < HeaderSize ||
+        Info->BufferSize > InputLength - HeaderSize)
+        return STATUS_INVALID_PARAMETER;
+
     switch ((ULONG_PTR)IrpSp->FileObject->FsContext2) {
     case TDI_TRANSPORT_ADDRESS_FILE:
+        if (Info->ID.toi_class == INFO_CLASS_PROTOCOL &&
+            Info->ID.toi_type == INFO_TYPE_ADDRESS_OBJECT)
+        {
+            return SetAddressFileInfo(&Info->ID, TranContext->Handle.AddressHandle,
+                                      Info->Buffer, Info->BufferSize);
+        }
         Request.Handle.AddressHandle = TranContext->Handle.AddressHandle;
         break;
 

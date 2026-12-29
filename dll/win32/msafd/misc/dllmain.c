@@ -12,6 +12,7 @@
  */
 
 #include <msafd.h>
+#include <pseh/pseh2.h>
 
 #include <winuser.h>
 #include <wchar.h>
@@ -593,6 +594,9 @@ TranslateNtStatusError(NTSTATUS Status)
        case STATUS_ADDRESS_ALREADY_EXISTS:
           return WSAEADDRINUSE;
 
+       case STATUS_ADDRESS_NOT_ASSOCIATED:
+          return WSAEINVAL;
+
        case STATUS_LOCAL_DISCONNECT:
           return WSAECONNABORTED;
 
@@ -868,6 +872,8 @@ WSPBind(SOCKET Handle,
     PSOCKET_INFORMATION     Socket = NULL;
     NTSTATUS                Status;
     SOCKADDR_INFO           SocketInfo;
+    SOCKADDR_STORAGE        Address;
+    INT                     Error = 0;
     HANDLE                  SockEvent;
     ULONG connectSize;
 
@@ -889,10 +895,32 @@ WSPBind(SOCKET Handle,
         return SOCKET_ERROR;
     }
 
-    /* Get Address Information */
-    Socket->HelperData->WSHGetSockaddrType ((PSOCKADDR)SocketAddress,
-                                            SocketAddressLength,
-                                            &SocketInfo);
+    /* Capture the address once, before the helper or AFD can use it. */
+    SocketAddressLength = Socket->SharedData->SizeOfLocalAddress;
+    if ((UINT)SocketAddressLength > sizeof(Address))
+    {
+        if (lpErrno) *lpErrno = WSAEFAULT;
+        return SOCKET_ERROR;
+    }
+    _SEH2_TRY
+    {
+        RtlCopyMemory(&Address, SocketAddress, SocketAddressLength);
+    }
+    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Error = WSAEFAULT;
+    }
+    _SEH2_END;
+
+    if (!Error)
+        Error = Socket->HelperData->WSHGetSockaddrType((PSOCKADDR)&Address,
+                                                       SocketAddressLength,
+                                                       &SocketInfo);
+    if (Error)
+    {
+        if (lpErrno) *lpErrno = Error;
+        return SOCKET_ERROR;
+    }
 
     if (SocketInfo.AddressInfo == SockaddrAddressInfoBroadcast && !Socket->SharedData->Broadcast)
     {
@@ -911,22 +939,19 @@ WSPBind(SOCKET Handle,
         return SOCKET_ERROR;
     }
 
-    connectSize = FIELD_OFFSET(AFD_BIND_DATA, Address.Address[SocketAddressLength]);
+    connectSize = FIELD_OFFSET(AFD_BIND_DATA, Address.Address[0].AddressType) + SocketAddressLength;
 
-    /* See below */
     BindData = HeapAlloc(GlobalHeap, 0, connectSize);
     if (!BindData)
     {
+        NtClose(SockEvent);
         return MsafdReturnWithErrno(STATUS_INSUFFICIENT_RESOURCES, lpErrno, 0, NULL);
     }
 
     /* Set up Address in TDI Format */
     BindData->Address.TAAddressCount = 1;
-    BindData->Address.Address[0].AddressLength = (USHORT)(SocketAddressLength - sizeof(SocketAddress->sa_family));
-    BindData->Address.Address[0].AddressType = SocketAddress->sa_family;
-    RtlCopyMemory (BindData->Address.Address[0].Address,
-                   SocketAddress->sa_data,
-                   SocketAddressLength - sizeof(SocketAddress->sa_family));
+    BindData->Address.Address[0].AddressLength = (USHORT)(SocketAddressLength - sizeof(USHORT));
+    RtlCopyMemory(&BindData->Address.Address[0].AddressType, &Address, SocketAddressLength);
 
     /* Set the Share Type */
     if (Socket->SharedData->ExclusiveAddressUse)
@@ -3323,32 +3348,34 @@ WSPSetSockOpt(
               return NO_ERROR;
 
            case SO_RCVBUF:
-              if (optlen < sizeof(ULONG))
+           {
+              BOOL Datagram = Socket->SharedData->SocketType == SOCK_DGRAM;
+              ULONG Window;
+
+              if (optlen < sizeof(Window))
               {
                   if (lpErrno) *lpErrno = WSAEFAULT;
                   return SOCKET_ERROR;
               }
 
-              /* FIXME: We should not have to limit the packet receive buffer size like this. workaround for CORE-15804 */
-              if (*(PULONG)optval > 0x2000)
-                  *(PULONG)optval = 0x2000;
+              RtlCopyMemory(&Window, optval, sizeof(Window));
+              /* Keep the CORE-15804 workaround for streams. */
+              if (!Datagram && Window > 0x2000)
+                  Window = 0x2000;
 
-              SetSocketInformation(Socket,
-                                   AFD_INFO_RECEIVE_WINDOW_SIZE,
-                                   NULL,
-                                   (PULONG)optval,
-                                   NULL,
-                                   NULL,
-                                   NULL);
-              GetSocketInformation(Socket,
-                                   AFD_INFO_RECEIVE_WINDOW_SIZE,
-                                   NULL,
-                                   &Socket->SharedData->SizeOfRecvBuffer,
-                                   NULL,
-                                   NULL,
-                                   NULL);
-
+              Errno = SetSocketInformation(Socket, AFD_INFO_RECEIVE_WINDOW_SIZE,
+                                           NULL, &Window, NULL, NULL, NULL);
+              if (!Datagram || Errno == NO_ERROR)
+                  Errno = GetSocketInformation(Socket, AFD_INFO_RECEIVE_WINDOW_SIZE, NULL,
+                                               &Socket->SharedData->SizeOfRecvBuffer,
+                                               NULL, NULL, NULL);
+              if (Datagram && Errno != NO_ERROR)
+              {
+                  if (lpErrno) *lpErrno = WSAENOBUFS;
+                  return SOCKET_ERROR;
+              }
               return NO_ERROR;
+           }
 
            case SO_UPDATE_CONNECT_CONTEXT:
            case SO_UPDATE_ACCEPT_CONTEXT:

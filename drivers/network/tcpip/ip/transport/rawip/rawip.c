@@ -10,6 +10,8 @@
 
 #include "precomp.h"
 
+static LONG IPv4Identification;
+
 NTSTATUS AddGenericHeaderIPv4(
     PADDRESS_FILE AddrFile,
     PIP_ADDRESS RemoteAddress,
@@ -60,10 +62,10 @@ NTSTATUS AddGenericHeaderIPv4(
     IPHeader->Tos = 0;
     /* Length of header and data */
     IPHeader->TotalLength = WH2N((USHORT)IPPacket->TotalSize);
-    /* Identification */
-    IPHeader->Id = (USHORT)Random();
+    /* All fragments of this datagram inherit the same ID. */
+    IPHeader->Id = RtlUshortByteSwap((USHORT)InterlockedIncrement(&IPv4Identification));
     /* One fragment at offset 0 */
-    IPHeader->FlagsFragOfs = 0;
+    IPHeader->FlagsFragOfs = AddrFile->DF ? WH2N(IPv4_DF_MASK) : 0;
     /* Time-to-Live */
     IPHeader->Ttl = AddrFile->TTL;
     /* Protocol */

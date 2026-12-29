@@ -55,7 +55,11 @@ AfdGetInfo( PDEVICE_OBJECT DeviceObject, PIRP Irp,
         break;
 
     case AFD_INFO_RECEIVE_CONTENT_SIZE:
-        InfoReq->Information.Ulong = FCB->Recv.Content - FCB->Recv.BytesUsed;
+        /* A shrunken UDP queue still owns the complete datagrams. */
+        if (FCB->DatagramDetachIrp)
+            InfoReq->Information.Ulong = min(FCB->Recv.Content, FCB->Recv.Size);
+        else
+            InfoReq->Information.Ulong = FCB->Recv.Content - FCB->Recv.BytesUsed;
         break;
 
         case AFD_INFO_SENDS_IN_PROGRESS:
@@ -124,6 +128,15 @@ AfdSetInfo( PDEVICE_OBJECT DeviceObject, PIRP Irp,
                 FCB->OobInline = InfoReq->Information.Boolean;
                 break;
             case AFD_INFO_RECEIVE_WINDOW_SIZE:
+                if ((FCB->Flags & AFD_ENDPOINT_CONNECTIONLESS) && !(FCB->Flags & AFD_ENDPOINT_RAW))
+                {
+                    UINT NewSize = InfoReq->Information.Ulong;
+
+                    if (NewSize && NewSize <= MAXLONG)
+                        FCB->Recv.Size = NewSize;
+                    break;
+                }
+
                 if (FCB->SharedData.State == SOCKET_STATE_CONNECTED ||
                     FCB->Flags & AFD_ENDPOINT_CONNECTIONLESS)
                 {
@@ -235,6 +248,7 @@ AfdGetSockName( PDEVICE_OBJECT DeviceObject, PIRP Irp,
     PFILE_OBJECT FileObject = IrpSp->FileObject;
     PAFD_FCB FCB = FileObject->FsContext;
     PMDL Mdl = NULL;
+    PFILE_OBJECT QueryObject;
 
     UNREFERENCED_PARAMETER(DeviceObject);
     ASSERT(Irp->MdlAddress == NULL);
@@ -244,6 +258,13 @@ AfdGetSockName( PDEVICE_OBJECT DeviceObject, PIRP Irp,
     if( FCB->AddressFile.Object == NULL && FCB->Connection.Object == NULL ) {
          return UnlockAndMaybeComplete( FCB, STATUS_INVALID_PARAMETER, Irp, 0 );
     }
+
+    /* Prefer the address file for bound/listening sockets.
+       Only use the connection object when we are actually connected. */
+    if (FCB->SharedData.State == SOCKET_STATE_CONNECTED && FCB->Connection.Object)
+        QueryObject = FCB->Connection.Object;
+    else
+        QueryObject = FCB->AddressFile.Object ? FCB->AddressFile.Object : FCB->Connection.Object;
 
     Mdl = IoAllocateMdl( Irp->UserBuffer,
                          IrpSp->Parameters.DeviceIoControl.OutputBufferLength,
@@ -260,16 +281,11 @@ AfdGetSockName( PDEVICE_OBJECT DeviceObject, PIRP Irp,
         } _SEH2_END;
 
         if( NT_SUCCESS(Status) ) {
-                Status = TdiQueryInformation( FCB->Connection.Object
-                                                ? FCB->Connection.Object
-                                                : FCB->AddressFile.Object,
-                                              TDI_QUERY_ADDRESS_INFO,
-                                              Mdl );
-        }
+            Status = TdiQueryInformation( QueryObject,
+                                          TDI_QUERY_ADDRESS_INFO,
+                                          Mdl );
 
-        /* Check if MmProbeAndLockPages or TdiQueryInformation failed and
-         * clean up Mdl */
-        if (!NT_SUCCESS(Status) && Irp->MdlAddress != Mdl)
+        } else
             IoFreeMdl(Mdl);
     } else
         Status = STATUS_INSUFFICIENT_RESOURCES;

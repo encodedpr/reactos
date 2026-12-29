@@ -1,0 +1,7 @@
+set(DNSD_DIR ${REACTOS_SOURCE_DIR}/base/services/dnsd)
+add_executable(dnsd_apitest Forward.c Wire.c testlist.c ${DNSD_DIR}/wire.c ${DNSD_DIR}/server.c)
+target_include_directories(dnsd_apitest PRIVATE ${DNSD_DIR})
+target_link_libraries(dnsd_apitest wine)
+set_module_type(dnsd_apitest win32cui)
+add_importlibs(dnsd_apitest ws2_32 advapi32 msvcrt kernel32 ntdll)
+add_rostests_file(TARGET dnsd_apitest)

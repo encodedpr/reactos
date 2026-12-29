@@ -208,16 +208,17 @@ PAFD_WSABUF LockBuffers( PAFD_WSABUF Buf, UINT Count,
                          KPROCESSOR_MODE LockMode) {
     UINT i;
     /* Copy the buffer array so we don't lose it */
-    UINT Lock = LockAddress ? 2 : 0;
+    UINT Lock = LockAddress ? EXTRA_LOCK_BUFFERS : 0;
+    const UINT EntrySize = sizeof(AFD_WSABUF) + sizeof(AFD_MAPBUF);
     UINT Size;
     PAFD_WSABUF NewBuf;
     BOOLEAN LockFailed = FALSE;
     PAFD_MAPBUF MapBuf;
 
-    if (!Count || Count > MAXULONG / (sizeof(AFD_WSABUF) + sizeof(AFD_MAPBUF)) - Lock)
+    if (!Count || Count > MAXULONG / EntrySize - Lock)
         return NULL;
 
-    Size = (sizeof(AFD_WSABUF) + sizeof(AFD_MAPBUF)) * (Count + Lock);
+    Size = EntrySize * (Count + Lock);
     NewBuf = ExAllocatePoolWithTag(PagedPool, Size, TAG_AFD_WSA_BUFFER);
     AFD_DbgPrint(MID_TRACE,("Called(%p)\n", NewBuf));
 
@@ -235,7 +236,7 @@ PAFD_WSABUF LockBuffers( PAFD_WSABUF Buf, UINT Count,
                     NewBuf[Count + 1].buf = (PVOID)AddressLen;
                     NewBuf[Count + 1].len = sizeof(*AddressLen);
                 }
-                Count += 2;
+                Count += Lock;
             }
         } _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {
             AFD_DbgPrint(MIN_TRACE,("Access violation copying buffer info "
@@ -250,12 +251,9 @@ PAFD_WSABUF LockBuffers( PAFD_WSABUF Buf, UINT Count,
                                     i, NewBuf[i].buf, NewBuf[i].len));
 
             if (NewBuf[i].len && !NewBuf[i].buf)
-            {
-                UnlockBuffers(NewBuf, Count, FALSE);
-                return NULL;
-            }
+                goto Failed;
 
-            if( NewBuf[i].buf && NewBuf[i].len ) {
+            if (NewBuf[i].len) {
                 MapBuf[i].Mdl = IoAllocateMdl( NewBuf[i].buf,
                                                NewBuf[i].len,
                                                FALSE,
@@ -282,12 +280,10 @@ PAFD_WSABUF LockBuffers( PAFD_WSABUF Buf, UINT Count,
             AFD_DbgPrint(MIN_TRACE,("Failed to lock pages\n"));
                     IoFreeMdl( MapBuf[i].Mdl );
                     MapBuf[i].Mdl = NULL;
-                    UnlockBuffers(NewBuf, Count, FALSE);
-                    return NULL;
+                    goto Failed;
                 }
             } else {
-                UnlockBuffers(NewBuf, Count, FALSE);
-                return NULL;
+                goto Failed;
             }
         }
     }
@@ -295,10 +291,15 @@ PAFD_WSABUF LockBuffers( PAFD_WSABUF Buf, UINT Count,
     AFD_DbgPrint(MID_TRACE,("Leaving %p\n", NewBuf));
 
     return NewBuf;
+
+Failed:
+    /* Count already includes any address slots. */
+    UnlockBuffers(NewBuf, Count, FALSE);
+    return NULL;
 }
 
 VOID UnlockBuffers( PAFD_WSABUF Buf, UINT Count, BOOL Address ) {
-    UINT Lock = Address ? 2 : 0;
+    UINT Lock = Address ? EXTRA_LOCK_BUFFERS : 0;
     PAFD_MAPBUF Map = (PAFD_MAPBUF)(Buf + Count + Lock);
     UINT i;
 

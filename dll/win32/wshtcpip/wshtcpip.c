@@ -488,6 +488,31 @@ SendRequest(
     return NO_ERROR;
 }
 
+static BOOL
+IsIPv4SendOption(PTCP_REQUEST_SET_INFORMATION_EX Info)
+{
+    return Info->ID.toi_type == INFO_TYPE_ADDRESS_OBJECT &&
+           (Info->ID.toi_id == AO_OPTION_TTL || Info->ID.toi_id == AO_OPTION_IP_DONTFRAGMENT);
+}
+
+static INT
+SendSocketOption(HANDLE AddressHandle, PTCP_REQUEST_SET_INFORMATION_EX Info)
+{
+    DWORD Returned;
+    DWORD Size = FIELD_OFFSET(TCP_REQUEST_SET_INFORMATION_EX, Buffer) + Info->BufferSize;
+
+    if (!IsIPv4SendOption(Info))
+        return SendRequest(Info, sizeof(*Info) + Info->BufferSize, IOCTL_TCP_SET_INFORMATION_EX);
+
+    /* The address handle identifies this socket even when other sockets
+     * have bound since WSH_NOTIFY_BIND enumerated the transport entities. */
+    if (!DeviceIoControl(AddressHandle, IOCTL_TCP_SET_INFORMATION_EX, Info, Size,
+                         NULL, 0, &Returned, NULL))
+        return WSAEINVAL;
+
+    return NO_ERROR;
+}
+
 INT
 EXPORT
 WSHNotify(
@@ -560,9 +585,7 @@ WSHNotify(
                 QueuedRequest->Info->ID.toi_entity.tei_entity = Context->AddrFileEntityType;
                 QueuedRequest->Info->ID.toi_entity.tei_instance = Context->AddrFileInstance;
 
-                SendRequest(QueuedRequest->Info,
-                            sizeof(*QueuedRequest->Info) + QueuedRequest->Info->BufferSize,
-                            IOCTL_TCP_SET_INFORMATION_EX);
+                SendSocketOption(TdiAddressObjectHandle, QueuedRequest->Info);
 
                 NextQueuedRequest = QueuedRequest->Next;
 
@@ -771,6 +794,11 @@ WSHSetSocketInformation(
             {
                 case IP_TTL:
                 case IP_DONTFRAGMENT:
+                    if (!OptionValue || OptionLength < (INT)sizeof(ULONG))
+                        return WSAEFAULT;
+                    OptionLength = sizeof(ULONG);
+                    break;
+
                 case IP_HDRINCL:
                     /* Send these to TCPIP */
                     break;
@@ -820,7 +848,8 @@ WSHSetSocketInformation(
     Info->BufferSize = OptionLength;
     memcpy(Info->Buffer, OptionValue, OptionLength);
 
-    if (Context->SocketState == SocketStateCreated || Context->SocketState == SocketStateBound)
+    if (Context->SocketState == SocketStateCreated ||
+        (Context->SocketState == SocketStateBound && !IsIPv4SendOption(Info)))
     {
         if (Context->RequestQueue)
         {
@@ -857,7 +886,7 @@ WSHSetSocketInformation(
         return 0;
     }
 
-    Status = SendRequest(Info, sizeof(*Info) + Info->BufferSize, IOCTL_TCP_SET_INFORMATION_EX);
+    Status = SendSocketOption(TdiAddressObjectHandle, Info);
 
     HeapFree(GetProcessHeap(), 0, Info);
 

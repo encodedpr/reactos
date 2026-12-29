@@ -20,6 +20,7 @@ KSPIN_LOCK InterfaceListLock;
 LIST_ENTRY NetTableListHead;
 KSPIN_LOCK NetTableListLock;
 BOOLEAN IPForwardingEnabled;
+ULONG RouterLanAddress;
 LONG IPForwardedDatagrams;
 BOOLEAN IPInitialized = FALSE;
 BOOLEAN IpWorkItemQueued = FALSE;
@@ -412,6 +413,23 @@ ReadIPEnableRouter(PWSTR Name, ULONG Type, PVOID Data, ULONG Length,
     return STATUS_SUCCESS;
 }
 
+NTSYSAPI NTSTATUS NTAPI
+RtlIpv4StringToAddressW(PCWSTR String, BOOLEAN Strict, PCWSTR *End, struct in_addr *Address);
+
+static NTSTATUS NTAPI
+ReadRouterLanAddress(PWSTR Name, ULONG Type, PVOID Data, ULONG Length,
+                     PVOID Context, PVOID EntryContext)
+{
+    struct in_addr Address;
+    PCWSTR End;
+
+    if (Type == REG_SZ && Length >= sizeof(WCHAR) && Length <= 16 * sizeof(WCHAR) &&
+        Length % sizeof(WCHAR) == 0 && ((PWSTR)Data)[Length / sizeof(WCHAR) - 1] == 0 &&
+        NT_SUCCESS(RtlIpv4StringToAddressW(Data, TRUE, &End, &Address)) && !*End)
+        RouterLanAddress = Address.s_addr;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS IPStartup(PUNICODE_STRING RegistryPath)
 /*
  * FUNCTION: Initializes the IP subsystem
@@ -423,6 +441,10 @@ NTSTATUS IPStartup(PUNICODE_STRING RegistryPath)
 {
     UINT i;
     BOOLEAN Enabled = FALSE;
+    RTL_QUERY_REGISTRY_TABLE LanQuery[] = {
+        {ReadRouterLanAddress, RTL_QUERY_REGISTRY_NOEXPAND, L"Address"},
+        {0}
+    };
     RTL_QUERY_REGISTRY_TABLE Query[] = {
         {ReadIPEnableRouter, RTL_QUERY_REGISTRY_NOEXPAND, L"IPEnableRouter"},
         {0}
@@ -431,6 +453,10 @@ NTSTATUS IPStartup(PUNICODE_STRING RegistryPath)
     IPForwardingEnabled = NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,
                                                            L"Tcpip\\Parameters",
                                                            Query, &Enabled, NULL)) && Enabled;
+
+    RouterLanAddress = 0;
+    RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"Tcpip\\Parameters\\RouterLan",
+                           LanQuery, NULL, NULL);
 
     /* Initialize lookaside lists */
     ExInitializeNPagedLookasideList(

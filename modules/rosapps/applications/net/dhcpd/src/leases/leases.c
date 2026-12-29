@@ -127,6 +127,11 @@ int init_leases_list()
       temp->data.mask = inet_addr( textmask );
       temp->data.lease = lease;
       temp->data.siaddr = inet_addr( textserver );
+      if (i == highrange)
+        {
+          temp->next = NULL;
+          break;
+        }
       temp->next = (DHCPLIST *)malloc( sizeof( DHCPLIST ));
       temp->next->back = temp;
       temp = temp->next;
@@ -180,13 +185,15 @@ int find_lease( DHCPLEASE *dhcpl, u32b xid, u8b chaddr[] )
   return result;
 }
 
-int confirm_lease( DHCPLEASE *dhcpl, u32b xid )
+int confirm_lease( DHCPLEASE *dhcpl, u32b xid, u8b *chaddr, u32b address )
 {
   int result = -1;
   DHCPLIST *temp;
 
   for( temp = list; temp; temp=temp->next )
-    if( temp->xid == xid )
+    if( temp->available != FREE && temp->data.ip == address &&
+        !maccmp(temp->chaddr, chaddr) &&
+        (temp->available == BUSY || temp->xid == xid) )
       {
 	dhcpl->ip = temp->data.ip;
 	dhcpl->router = temp->data.router;

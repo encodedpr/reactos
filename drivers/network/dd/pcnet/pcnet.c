@@ -94,10 +94,12 @@ MiniportHandleInterrupt(
       if(Data & CSR0_RINT)
         {
           BOOLEAN IndicatedData = FALSE;
+          ULONG Remaining = Adapter->BufferCount;
 
           DPRINT("receive interrupt\n");
 
-          while(1)
+          /* Check TX and pending interrupts after at most one ring. */
+          while (Remaining--)
             {
               PRECEIVE_DESCRIPTOR Descriptor = Adapter->ReceiveDescriptorRingVirt + Adapter->CurrentReceiveDescriptorIndex;
               PCHAR Buffer;
@@ -109,6 +111,7 @@ MiniportHandleInterrupt(
                   break;
                 }
 
+              KeMemoryBarrier();
               if(Descriptor->FLAGS & RD_ERR)
                 {
                   DPRINT("receive descriptor error: 0x%x\n", Descriptor->FLAGS);
@@ -120,34 +123,41 @@ MiniportHandleInterrupt(
                     Adapter->Statistics.RcvOverflowErrors++;
                   if (Descriptor->FLAGS & RD_FRAM)
                     Adapter->Statistics.RcvFramingErrors++;
-                  break;
+                  goto RecycleReceive;
                 }
 
               if(!((Descriptor->FLAGS & RD_STP) && (Descriptor->FLAGS & RD_ENP)))
                 {
                   DPRINT("receive descriptor not start&end: 0x%x\n", Descriptor->FLAGS);
-                  break;
+                  Adapter->Statistics.RcvFramingErrors++;
+                  goto RecycleReceive;
                 }
 
               Buffer = Adapter->ReceiveBufferPtrVirt + Adapter->CurrentReceiveDescriptorIndex * BUFFER_SIZE;
               ByteCount = Descriptor->MCNT & 0xfff;
+              if (ByteCount < 14 || ByteCount > BUFFER_SIZE)
+                {
+                  Adapter->Statistics.RcvBufferErrors++;
+                  goto RecycleReceive;
+                }
 
               DPRINT("Indicating a %d-byte packet (index %d)\n", ByteCount, Adapter->CurrentReceiveDescriptorIndex);
 
               NdisMEthIndicateReceive(Adapter->MiniportAdapterHandle, 0, Buffer, 14, Buffer+14, ByteCount-14, ByteCount-14);
 
               IndicatedData = TRUE;
+              Adapter->Statistics.RcvGoodFrames++;
 
+RecycleReceive:
               RtlZeroMemory(Descriptor, sizeof(RECEIVE_DESCRIPTOR));
               Descriptor->RBADR = Adapter->ReceiveBufferPtrPhys.QuadPart +
                                   (Adapter->CurrentReceiveDescriptorIndex * BUFFER_SIZE);
               Descriptor->BCNT = (-BUFFER_SIZE) | 0xf000;
-              Descriptor->FLAGS |= RD_OWN;
+              KeMemoryBarrier();
+              Descriptor->FLAGS = RD_OWN;
 
               Adapter->CurrentReceiveDescriptorIndex++;
               Adapter->CurrentReceiveDescriptorIndex %= Adapter->BufferCount;
-
-              Adapter->Statistics.RcvGoodFrames++;
             }
 
             if (IndicatedData)
@@ -197,13 +207,12 @@ MiniportHandleInterrupt(
                     Adapter->Statistics.XmtBufferUnderflows++;
                   if (Descriptor->FLAGS2 & TD2_BUFF)
                     Adapter->Statistics.XmtBufferErrors++;
-                  break;
                 }
+              else
+                Adapter->Statistics.XmtGoodFrames++;
 
               Adapter->CurrentTransmitStartIndex++;
               Adapter->CurrentTransmitStartIndex %= Adapter->BufferCount;
-
-              Adapter->Statistics.XmtGoodFrames++;
             }
           NdisMSendResourcesAvailable(Adapter->MiniportAdapterHandle);
         }
@@ -1076,7 +1085,8 @@ MiniportISR(
   NdisRawWritePortUshort(Adapter->PortOffset + RAP, CSR0);
   NdisRawReadPortUshort(Adapter->PortOffset + RDP, &Data);
 
-  if(!(Data & CSR0_INTR))
+  /* A masked pending cause belongs to our DPC, not the shared IRQ. */
+  if (!(Data & CSR0_INTR) || !(Data & CSR0_IENA))
     {
       DPRINT("not our interrupt.\n");
       *InterruptRecognized = FALSE;
@@ -1134,8 +1144,12 @@ MiSyncStartTransmit(
  */
 {
   PADAPTER Adapter = (PADAPTER)SynchronizeContext;
+  USHORT Data;
+
+  /* Kicking the transmitter must preserve the interrupt mask. */
   NdisRawWritePortUshort(Adapter->PortOffset + RAP, CSR0);
-  NdisRawWritePortUshort(Adapter->PortOffset + RDP, CSR0_IENA | CSR0_TDMD);
+  NdisRawReadPortUshort(Adapter->PortOffset + RDP, &Data);
+  NdisRawWritePortUshort(Adapter->PortOffset + RDP, (Data & CSR0_IENA) | CSR0_TDMD);
   return TRUE;
 }
 
@@ -1220,8 +1234,11 @@ MiniportSend(
   Adapter->CurrentTransmitEndIndex++;
   Adapter->CurrentTransmitEndIndex %= Adapter->BufferCount;
 
-  Desc->FLAGS = TD1_OWN | TD1_STP | TD1_ENP;
   Desc->BCNT = 0xf000 | -(INT)TotalPacketLength;
+  Desc->FLAGS2 = 0;
+  Desc->TRC = 0;
+  KeMemoryBarrier();
+  Desc->FLAGS = TD1_OWN | TD1_STP | TD1_ENP;
 
   NdisMSynchronizeWithInterrupt(&Adapter->InterruptObject, MiSyncStartTransmit, Adapter);
 

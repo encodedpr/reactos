@@ -5,189 +5,51 @@
 #include <leases.h>
 #include <options.h>
 
-int parse_dhcp_options( DHCPMESSAGE *dhcpm, DHCPOPTIONS *dhcpo )
+#include <stddef.h>
+
+int parse_dhcp_options( DHCPMESSAGE *dhcpm, DHCPOPTIONS *dhcpo, int size )
 {
-  int pointer, opointer;
-  int olength;
+  static const u8b cookie[] = {99, 130, 83, 99};
+  const u8b *options = dhcpm->options;
+  int pos = sizeof(cookie), length;
 
-  pointer = 0;
+  if (size < (int)offsetof(DHCPMESSAGE, options) + pos || size > (int)sizeof(*dhcpm) ||
+      dhcpm->op != BOOTREQUEST || dhcpm->htype != 1 || dhcpm->hlen != 6 ||
+      memcmp(options, cookie, sizeof(cookie)))
+    return -1;
 
-  fprintf( stdout, "parse_dhcp_options [begin]!\n");
-
-  /* Options Initialization */
-  /* No message type */
-  dhcpo->type = 0;
-  /* No ip address, 0.0.0.0 */
-  dhcpo->r_ip = 0;
-  /* No mask address, 0.0.0.0 */
-  dhcpo->r_mask = 0;
-  /* No router, 0.0.0.0 */
-  dhcpo->r_router = 0;
-  /* No lease 0 */
-  dhcpo->r_lease = 0;
-  /* No name '\n' */
-  dhcpo->hostname = NULL;
-
-  while( pointer< 312 )
+  memset(dhcpo, 0, sizeof(*dhcpo));
+  size -= offsetof(DHCPMESSAGE, options);
+  while (pos < size)
     {
-      if(( dhcpm->options[0] != 99 ) && (dhcpm->options[1]!=130) && (dhcpm->options[2]!=83) && (dhcpm->options[3]!= 99))
-	{
-	  fprintf( stdout, "No magic cookie! Aborting! \n" );
-	  return -1;
-	}
-      switch( dhcpm->options[pointer] ){
-      case PAD:
-	pointer++;
-	break;
-      case MESSAGETYPE:
-	/* Try to figure out the kind of message and start the configuring process */
-	pointer += 2;
-	dhcpo->type = dhcpm->options[pointer++];
-	break;
-      case PREQUEST:
-	/* Take note of the requested parameters */
-	opointer = pointer + 2;
-	olength = pointer + dhcpm->options[pointer + 1];
-	while( opointer < olength )
-	  {
-	    switch( dhcpm->options[opointer] ){
-	    case IP:
-	      /* Take note of the requested ip */
-	      opointer += 2;
-	      dhcpo->r_ip += dhcpm->options[opointer++];
-	      dhcpo->r_ip = dhcpo->r_ip << 8;
-	      dhcpo->r_ip += dhcpm->options[opointer++];
-	      dhcpo->r_ip = dhcpo->r_ip << 8;
-	      dhcpo->r_ip += dhcpm->options[opointer++];
-	      dhcpo->r_ip = dhcpo->r_ip << 8;
-	      dhcpo->r_ip += dhcpm->options[opointer++];
-	      break;
-	    case MASK:
-	      /* Take note of the requested mask */
-	      opointer += 2;
-	      dhcpo->r_mask += dhcpm->options[opointer++];
-	      dhcpo->r_mask = dhcpo->r_ip << 8;
-	      dhcpo->r_mask += dhcpm->options[opointer++];
-	      dhcpo->r_mask = dhcpo->r_ip << 8;
-	      dhcpo->r_mask += dhcpm->options[opointer++];
-	      dhcpo->r_mask = dhcpo->r_ip << 8;
-	      dhcpo->r_mask += dhcpm->options[opointer++];
-	      break;
-	    case ROUTER:
-	      /* Take note of the requested router */
-	      opointer += 2;
-	      dhcpo->r_router += dhcpm->options[opointer++];
-	      dhcpo->r_router = dhcpo->r_ip << 8;
-	      dhcpo->r_router += dhcpm->options[opointer++];
-	      dhcpo->r_router = dhcpo->r_ip << 8;
-	      dhcpo->r_router += dhcpm->options[opointer++];
-	      dhcpo->r_router = dhcpo->r_ip << 8;
-	      dhcpo->r_router += dhcpm->options[opointer++];
-	      break;
-	    case LEASE:
-	      opointer += 2;
-	      dhcpo->r_lease += dhcpm->options[opointer++];
-	      dhcpo->r_lease = dhcpo->r_ip << 8;
-	      dhcpo->r_lease += dhcpm->options[opointer++];
-	      dhcpo->r_lease = dhcpo->r_ip << 8;
-	      dhcpo->r_lease += dhcpm->options[opointer++];
-	      dhcpo->r_lease = dhcpo->r_ip << 8;
-	      dhcpo->r_lease += dhcpm->options[opointer++];
-	      break;
-	    case HOSTNAME:
-	      opointer += 1;
-	      dhcpo->hostname = (char *)malloc( dhcpm->options[opointer] + 1);
-	      strncpy( dhcpo->hostname, &dhcpm->options[opointer+1], dhcpm->options[opointer] );
-	      opointer += dhcpm->options[opointer] + 1;
-	    default:
-	      /* Ignore option */
-	      opointer++;
-	      break;
-	    }
-	  }
-	pointer = opointer;
-	break;
-      case  TOFFSET:
-      case  TIMESERVER:
-      case  NS:
-      case  DNS:
-      case  LOGSERVER:
-      case  COOKIESERVER:
-      case  LPRSERVER:
-      case  IMPSERVER:
-      case  RESLOCSERVER:
-      case  BOOTFILESIZE:
-      case  MERITDUMPFILE:
-      case  DOMAINNAME:
-      case  SWAPSERVER:
-      case  ROOTPATH:
-      case  EXTENSIONPATH:
-      case  IPFORWARD:
-      case  NONLOCAL:
-      case  POLICYFILTER:
-      case  MAXIMUMDATAG:
-      case  DEFAULTTTL:
-      case  PATHMTUATO:
-      case  PATHMTUPTO:
-      case  IMTU:
-      case  ALLSUBLOCAL:
-      case  BROADCAST:
-      case  PMASKDISCOVERY:
-      case  MASKSUPPLIER:
-      case  PROUTERDISCOVE:
-      case  RSOLICIADDRESS:
-      case  STATICROUTE:
-      case  TENCAPSULATION:
-      case  ARPCACHE:
-      case  ETHENCAPSUL:
-      case  TCPDEFTTL:
-      case  TCPKAI:
-      case  TCPKAG:
-      case  NISDOMAIN:
-      case  NISSERVER:
-      case  NTPSERVER:
-      case  VENDORSP:
-      case  NBTCPIPNS:
-      case  NBTCPIPDDS:
-      case  NBTCPIPNT:
-      case  NBTCPIPSC:
-      case  XWINFONTSERVER:
-      case  XWINDISPLAY:
-      case  OVERLOAD:
-      case  SERVER:
-      case  MESSAGE:
-      case  MAXIMUMDHCP:
-      case  RENEWALTIME:
-      case  REBINDING:
-      case  VENDORCLASS:
-      case  NISPLUSDOMAIN:
-      case  NISPLUSSERVER:
-      case  TFTPSERVER:
-      case  BOOTFILE:
-      case  MOBILEIP:
-      case  SMTPSERVER:
-      case  POP3SERVER:
-      case  NNTPSERVER:
-      case  HTTPSERVER:
-      case  FINGERSERVER:
-      case  IRCSERVER:
-      case  STREETTALKSE:
-      case  STREETTALKDA:
-      case CLIENT:
-	pointer++;
-	pointer += dhcpm->options[pointer];
-      case END:
-	/* return to the calling functions because this is over */
-	fprintf( stdout, "parse_dhcp_options: END option found! [end]!\n");
-	return 0;
-      default:
-	/* ignored */
-	pointer++;
-	break;
-      }
+      u8b code = options[pos++];
+      if (code == PAD)
+        continue;
+      if (code == END)
+        return dhcpo->type == DHCPDISCOVER || dhcpo->type == DHCPREQUEST ? 0 : -1;
+      if (pos == size)
+        return -1;
+      length = options[pos++];
+      if (length > size - pos)
+        return -1;
+      if (code == MESSAGETYPE)
+        {
+          if (length != 1 || dhcpo->type || !options[pos])
+            return -1;
+          dhcpo->type = options[pos];
+        }
+      else if (code == IP)
+        {
+          /* Option 50 carries the address, option 55 only lists parameter codes. */
+          if (length != 4 || dhcpo->r_ip)
+            return -1;
+          memcpy(&dhcpo->r_ip, options + pos, 4);
+          if (!dhcpo->r_ip || dhcpm->ciaddr)
+            return -1;
+        }
+      pos += length;
     }
-  fprintf( stdout, "parse_dhcp_options [end]!\n");
-  return 0;
+  return -1;
 }
 
 int process_dhcp_packet( DHCPMESSAGE *dhcpm, DHCPOPTIONS *dhcpo )
@@ -270,7 +132,8 @@ int process_dhcp_packet( DHCPMESSAGE *dhcpm, DHCPOPTIONS *dhcpo )
     dhcpm->op = BOOTREPLY;
     dhcpm->yiaddr = dhcpm->ciaddr;
     strcpy(dhcpm->sname, VERSION);
-    if( confirm_lease( &dhcpl, dhcpm->xid ) < 0)
+    if( confirm_lease( &dhcpl, dhcpm->xid, dhcpm->chaddr,
+                       dhcpm->ciaddr ? dhcpm->ciaddr : dhcpo->r_ip ) < 0)
       {
 	dhcpm->options[pointer++] = MESSAGETYPE;
 	dhcpm->options[pointer++] = 1;
@@ -285,6 +148,7 @@ int process_dhcp_packet( DHCPMESSAGE *dhcpm, DHCPOPTIONS *dhcpo )
 	free( name );
 	return -1;
       }
+    dhcpm->yiaddr = dhcpl.ip;
     dhcpm->siaddr = dhcpl.siaddr;
     dhcpm->options[pointer++] = MESSAGETYPE;
     dhcpm->options[pointer++] = 1;
@@ -363,7 +227,7 @@ int write_packet( DHCPMESSAGE *dhcpm, char *name )
     exit(1);
   }
 
-  if( setsockopt( sockfd, SOL_SOCKET, SO_BROADCAST, &enable, sizeof( enable )) == -1 )
+  if( setsockopt( sockfd, SOL_SOCKET, SO_BROADCAST, (const char *)&enable, sizeof( enable )) == -1 )
     {
       perror("setsockopt");
       exit(1);
@@ -388,7 +252,7 @@ int write_packet( DHCPMESSAGE *dhcpm, char *name )
   fprintf( stdout, "IP a buscar: %s \n", name );
   memset(&(their_addr.sin_zero), '\0', 8); // zero the rest of the struct
 
-  if ((numbytes=sendto(sockfd, dhcpm, sizeof(DHCPMESSAGE), 0,
+  if ((numbytes=sendto(sockfd, (const char *)dhcpm, sizeof(DHCPMESSAGE), 0,
 		       (struct sockaddr *)&their_addr, sizeof(struct sockaddr))) == -1) {
     perror("sendto");
     exit(1);
@@ -397,7 +261,11 @@ int write_packet( DHCPMESSAGE *dhcpm, char *name )
   printf("sent %d bytes to %s\n", numbytes,
 	 inet_ntoa(their_addr.sin_addr));
 
+#ifdef __MINGW32__
+  closesocket(sockfd);
+#else
   close(sockfd);
+#endif
 
   fprintf( stdout, "write_packet [end]\n" );
 

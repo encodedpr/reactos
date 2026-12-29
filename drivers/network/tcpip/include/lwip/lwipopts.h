@@ -23,6 +23,9 @@
 
 #define IP_DEFAULT_TTL                  128
 
+/* ReactOS handles IPv4 fragmentation after TCPSendDataCallback applies DF. */
+#define IP_FRAG                         0
+
 #define IP_SOF_BROADCAST                1
 
 #define IP_SOF_BROADCAST_RECV           1
@@ -56,6 +59,14 @@
 #define TCP_LISTEN_BACKLOG              1
 
 #define LWIP_TCP_TIMESTAMPS             1
+
+/* Preserve DF on data and control segments without adding a TCP option. */
+#define LWIP_TCP_PCB_NUM_EXT_ARGS       1
+#define LWIP_PBUF_CUSTOM_DATA           u8_t tcp_dont_fragment;
+struct tcp_pcb;
+unsigned char LibTCPDontFragment(const struct tcp_pcb *pcb);
+#define LWIP_HOOK_TCP_OUT_ADD_TCPOPTS(p, hdr, pcb, opts) \
+    ((p)->tcp_dont_fragment = LibTCPDontFragment(pcb), (opts))
 
 #define LWIP_SOCKET                     0
 

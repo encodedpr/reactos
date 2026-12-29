@@ -190,7 +190,200 @@ Keep forwarding confined to the isolated lab. Both directions are open.
 The simulated upstream gateways have no outside connectivity. There is
 no firewall or NAT.
 
-### 3. Add gateway policy and services
+### 3. Serve a wired LAN, then enforce gateway policy
+
+#### 3a. Preserve Windows client behavior
+
+Target NT 5.2 on i386 first. Keep the existing [DHCP and Dnscache service
+registrations](media/inf/nettcpip.inf) and their startup accounts. Neither
+client requires a server role. Installing either server must leave
+`IPEnableRouter`, the WAN lease and the host resolver configuration alone.
+
+| Role | Owner | Regression checks |
+| --- | --- | --- |
+| WAN DHCP client | [dhcpcsvc.dll](base/services/dhcpcsvc) | Initialize and clean up twice, check client structure layout, renew and rebind during LAN requests |
+| Host DNS client | [dnsrslvr.dll](base/services/dnsrslvr) through DNSAPI | Literal IPv4, hosts and cache-only queries, caller-owned result cleanup, no packets on a cache miss |
+| LAN DHCPv4 server | Optional `dhcpd.exe` service | Scope, lease ownership and persistence, UDP/67 on the selected link |
+| LAN DNS server | Optional `dnsd.exe` service | Lease A/PTR records, UDP and TCP/53, bounded forwarding |
+
+- [x] Compare i386 export names and ordinal indexes, generated definitions,
+  specs, client headers, service registrations and both client RPC definitions.
+  Check DHCP option structure layout at compile time.
+- [ ] Check undocumented behavior with the same binaries on Server 2003
+  and ReactOS. Exercise WAN renewal while serving LAN requests.
+- [ ] Run the existing Winsock broadcast and DNSAPI local controls alongside
+  the new tests. Record the OS, build, service configuration and upstream
+  identity. Distinguish a missing test dependency from a failed assertion.
+
+#### 3b. Native DHCPv4 server
+
+Start with one explicitly enabled static LAN adapter selected by name and
+one scope. Require a unique live binding and validated subnet, range,
+exclusions, reservations, lease duration, router, DNS servers and domain.
+Reject invalid or ambiguous configuration. Stop serving on address loss.
+Use the bound UDP/67 socket for unicast replies and for limited broadcasts
+on ReactOS. On Server 2003, check that the subnet broadcast route selects
+the configured LAN interface. Use a privileged raw socket for this route
+and retain 255.255.255.255 as the IPv4 destination with TTL 1. Clients
+without a lease may ignore a subnet-directed broadcast. Never fall back
+to broadcasting on all adapters. Verify the ingress link even when a packet
+arriving on WAN targets the LAN address.
+
+- [x] Match DISCOVER, OFFER, REQUEST and ACK or NAK to the correct client.
+  Use option 61 when present and hardware type and address otherwise. The
+  transaction ID identifies an exchange. Test two clients sharing an ID,
+  a renewal with a new ID and a client selecting another server.
+- [x] Check lease renewal at T1, rebinding at T2, release and reuse,
+  a delayed release from the previous owner and exhaustion through renewal.
+- [ ] Complete coverage of INIT-REBOOT, INFORM without allocation,
+  RELEASE, DECLINE and address quarantine. Test pool exhaustion, duplicate
+  requests, truncated options and invalid client identities. Keep reserved
+  addresses out of the dynamic pool. Check broadcast and unicast replies,
+  options 1, 3, 6, 15, 51, 53, 54, 58, 59 and 61 where applicable.
+- [x] Write a replacement snapshot before ACK. Check reload, expiry and
+  visibility of committed names to DNS.
+- [ ] Interrupt a renewal during a guest restart. Verify recovery on FAT32
+  and confirm a failed write prevents an ACK on the wire.
+- [x] Run simultaneous LAN discovery and WAN renewal in the isolated lab.
+  Require no LAN server replies on WAN and no offers or ACKs on LAN for
+  the router's WAN hardware address, even if the upstream server wins.
+  Test with a delayed upstream offer. Leave relay, PXE, multiple scopes
+  and DHCPv6 for later milestones.
+
+Use [RFC 2131](https://www.rfc-editor.org/rfc/rfc2131),
+[RFC 2132](https://www.rfc-editor.org/rfc/rfc2132) and
+[RFC 6842](https://www.rfc-editor.org/rfc/rfc6842) for the wire contract.
+Compare dnsmasq on Debian. Reuse existing packet definitions where suitable.
+The separate [rosapps server](modules/rosapps/applications/net/dhcpd)
+now checks client and address, accepts a new transaction ID on renewal and
+reads option 50 from the request. The new service uses its own lease engine.
+
+#### 3c. Native DNS forwarder with selected Unbound routines
+
+Serve the selected LAN on UDP and TCP port 53. Use an explicit numeric
+upstream address and port, separate from the listener. Adapt only the
+wire name walker and record length checks from Unbound 1.26.3. Keep
+recursion, validation and caching on the upstream resolver. Never resolve through the
+host's configured DNS chain as a fallback. Reject self-referential targets.
+Keep local records usable during upstream outages.
+
+- [ ] Reconcile forward and reverse lease records at startup and on changes.
+  Validate host labels, handle duplicates deterministically and cap TTL at
+  remaining lease lifetime. Remove records on release, decline and expiry.
+  Answer local misses locally, including the configured reverse zone.
+- [ ] Verify arbitrary record types, EDNS, TCP framing, truncation and TCP
+  retry, mismatched replies, bounded outstanding queries, timeout and
+  SERVFAIL. Validate the upstream endpoint, ID and question before replying.
+  Require silence on WAN including requests for the LAN address.
+- [x] Test against an isolated DNS peer with fixture zones and no external
+  resolution. Keep Unbound's service, event loop and WSAPoll dependency
+  out of the image. Preserve the source and binary redistribution notices.
+
+Follow [RFC 5625](https://www.rfc-editor.org/rfc/rfc5625),
+[RFC 7766](https://www.rfc-editor.org/rfc/rfc7766) and
+[RFC 8375](https://www.rfc-editor.org/rfc/rfc8375). Keep server-specific
+tests separate from the public DHCP client and DNSAPI tests.
+
+##### Build and test the prototype
+
+In an i386 RosBE build configured with `ENABLE_ROSTESTS=ON`, build
+`ninja dhcpd dnsd tcpip dhcpcsvc dnsrslvr dnsapi dhcpd_apitest dnsd_apitest dhcpcsvc_apitest dnsapi_apitest`.
+The five native cases are `dhcpd_apitest Lease`, `dnsd_apitest Wire`,
+`dnsd_apitest Forward`, `dhcpcsvc_apitest client` and `dnsapi_apitest DnsQueryLocal`.
+Forward uses two loopback listeners on temporary ports. The client tests
+exercise the DLLs of the OS running them.
+
+The five cases passed 284 checks on an i386 build run on Windows. A separate loopback
+fixture linked the service objects with a simulated adapter and SCM, wrote
+and reloaded leases, and checked local A/PTR, upstream reply matching, TCP
+retry and timeout recovery.
+
+The i386 services also started under the Service Control Manager on both
+ReactOS and Windows Server 2003. Use separate private LAN and WAN links,
+an upstream DNS and HTTP peer with a return route, and no Internet access.
+Check the DHCP ACK, gateway ping, DNS A response and routed HTTP request
+against both client logs and packet captures. The UDP regression requires
+a separate client. A listener bound to the LAN address must send its
+unicast response to the next hop's MAC while keeping the bound source IP.
+Loopback alone missed this failure.
+
+ReactOS, Server 2003, Windows 7 and minimal Debian 13.6 clients passed
+these checks with each router OS. The original Server 2003 runs also
+sent 13 duplicate DHCP broadcasts on WAN. After the egress fix the
+Server 2003 rerun recorded 14 broadcasts and one unicast on LAN. No
+DHCP replies appeared on the WAN adapter or at the upstream guest.
+Check both captures for every run, including traffic before login.
+Require a successful upstream DNS query so an idle WAN cannot pass.
+
+The two-link ReactOS fixture also checked WAN DHCP and DNS request
+rejection, including requests to the LAN address. Stopping both services
+silenced the listeners. Restarting them restored the committed lease and
+its DNS name. The LAN and WAN recovered after separate cable changes.
+Persist the static IPAddress and SubnetMask multi-strings as NetCfg does
+before testing reconnect. A live address alone is lost on disconnect.
+The WAN client acquired a new lease while LAN discovery and local DNS
+remained available. A local copy of a DHCP broadcast must use the sending
+address or, before assignment, the client adapter's hardware address.
+
+Test upstream timeout and recovery, repeated queries, UDP truncation and
+TCP retry against the isolated peer. Check that repeated external questions
+reach the upstream resolver, which owns the cache. Keep packet loss and
+retry counts separate from successful responses in mixed-client runs.
+
+Build `ws2_32_apitest` and run `udpqueue` for the loopback burst and
+post-drain checks. Also run three LAN clients issuing six simultaneous
+queries per batch, half local and half forwarded. Before serialization
+per UDP endpoint, TCP/IP dropped ten datagrams during AFD receive reposts.
+Their transaction IDs matched the missing replies. With the fix, two
+65-second runs answered 1,848 and 2,016 timed queries without retries.
+Both runs renewed nine leases, reassigned the expired fourth address
+and left service handle counts unchanged. These runs exercise recovery
+and burst delivery at about 30 queries per second, not maximum throughput.
+
+The forwarder handles one query at a time and one
+question per TCP connection. ReactOS uses a predictable
+`RtlGenRandom` implementation for the upstream transaction ID. Keep this
+build on isolated networks until the randomness source is qualified.
+
+##### Configure a disposable ReactOS guest
+
+Set `ENABLE_ROUTER_SERVICES=ON` in the image build to include both binaries.
+The default is off. Registration and startup are manual. Use the matching
+`tcpip.sys`. Under `HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\RouterLan`
+set the following values. Use canonical dotted decimal for IPv4 addresses.
+
+| Service | REG_SZ values | REG_DWORD values |
+| --- | --- | --- |
+| Both | `Adapter` from `GetAdaptersInfo().AdapterName`, unique static LAN `Address`, `Domain` such as `home.arpa` | None |
+| DhcpServer | `PoolStart`, `PoolEnd`, `Router`, `Dns` | `LeaseSeconds` from 8 through 4294967294 |
+| DNS | `Upstream` for the isolated resolver | `UpstreamPort` from 1 through 65535 |
+
+Keep the 1–256 address pool on the LAN subnet and exclude the server and
+router. Set `Dns` to the LAN address to advertise DNSD. Under the optional
+`Reservations` subkey, use pool addresses as value names and six MAC bytes
+as REG_BINARY data. Six FF bytes exclude an address. The upstream endpoint
+must differ from the LAN listener. DNSD has no fallback to the host resolver.
+
+Reboot after setting or changing `Address`. At startup TCP/IP reads that value
+and drops packets to it arriving on a different non-loopback interface,
+before reassembly. This applies to all protocols for that address, even
+while the services are stopped. Leave the key absent for normal host mode.
+In a fresh guest with neither server role registered, run once as administrator
+
+```bat
+sc.exe create DhcpServer binPath= "%SystemRoot%\system32\dhcpd.exe" start= demand
+sc.exe create DNS binPath= "%SystemRoot%\system32\dnsd.exe" start= demand
+sc.exe start DhcpServer
+sc.exe start DNS
+```
+
+DHCPD owns `%SystemRoot%\System32\drivers\etc\router.leases`. DNSD reads
+this versioned snapshot on local queries. DHCPD ignores expired leases and
+pending offers on restart. It refuses an invalid snapshot, a changed pool
+or a changed reservation for a live entry. Preserve the original snapshot
+and restore the matching configuration before retrying.
+
+#### 3d. Gateway policy and administration
 
 - [ ] Evaluate [NPF](https://github.com/rmind/npf) for stateful filtering
   and NAT. Compare [Espressif NAPT](https://github.com/espressif/esp-lwip/blob/2.2.0-esp/src/core/ipv4/ip4_napt.c)
@@ -199,9 +392,6 @@ no firewall or NAT.
 - [ ] Reject unsolicited WAN traffic by default. Verify return traffic,
   concurrent mappings, timeouts, port forwards and behavior after link loss.
   Test filtering separately from translation.
-- [ ] Qualify [Dual DHCP DNS Server](https://sourceforge.net/projects/dhcp-dns-server/)
-  for DHCP leases, reservations, gateway and DNS options, local names, cache
-  and forwarding over UDP and TCP. Require no WAN offers or open recursion.
 - [ ] Qualify [wolfSSHD](https://github.com/wolfSSL/wolfssh) for LAN-only
   administration with per-install host keys and public-key login. Retain
   console recovery. Test time sync, event logs and service restart.

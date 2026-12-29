@@ -127,6 +127,8 @@ typedef struct _ADDRESS_FILE {
     PVOID Context;                        /* Delete request context */
     DATAGRAM_SEND_ROUTINE Send;           /* Routine to send a datagram */
     LIST_ENTRY ReceiveQueue;              /* List of outstanding receive requests */
+    LIST_ENTRY DatagramHandlers;          /* One UDP indication per address open */
+    KMUTEX UdpDeliveryMutex;              /* Serialize deliveries to this endpoint */
     LIST_ENTRY TransmitQueue;             /* List of outstanding transmit requests */
     struct _CONNECTION_ENDPOINT *Connection;
     /* Associated connection or NULL if no associated connection exist */
@@ -294,6 +296,10 @@ typedef struct _TRANSPORT_CONTEXT {
     } Handle;
     BOOLEAN CancelIrps;
     KEVENT CleanupEvent;
+    LIST_ENTRY DatagramEntry;
+    EX_RUNDOWN_REF DatagramRundown;
+    PTDI_IND_RECEIVE_DATAGRAM DatagramHandler;
+    PVOID DatagramContext;
 } TRANSPORT_CONTEXT, *PTRANSPORT_CONTEXT;
 
 typedef struct _TI_QUERY_CONTEXT {

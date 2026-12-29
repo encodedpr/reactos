@@ -3,6 +3,24 @@
 #define NDEBUG
 #include <debug.h>
 
+/*
+ * @unimplemented
+ */
+VOID
+WINAPI
+FlushProcessWriteBuffers(VOID)
+{
+    LONG Fence = 0;
+
+    /* shortcut: a local fence suffices on UP, SMP needs a kernel broadcast. */
+    if (NtCurrentPeb()->NumberOfProcessors > 1)
+    {
+        UNIMPLEMENTED_ONCE;
+    }
+
+    InterlockedExchange(&Fence, 0);
+}
+
 VOID
 WINAPI
 AcquireSRWLockExclusive(PSRWLOCK Lock)

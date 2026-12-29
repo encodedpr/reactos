@@ -141,7 +141,8 @@ NTSTATUS TiCreateFileObject(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    Context->CancelIrps = FALSE;
+    RtlZeroMemory(Context, sizeof(*Context));
+    InitializeListHead(&Context->DatagramEntry);
 
     IrpSp = IoGetCurrentIrpStackLocation(Irp);
     IrpSp->FileObject->FsContext = Context;
@@ -305,6 +306,8 @@ NTSTATUS TiCloseFileObject(
     switch ((ULONG_PTR)IrpSp->FileObject->FsContext2)
     {
         case TDI_TRANSPORT_ADDRESS_FILE:
+            if (Context->DatagramHandler)
+                DispRemoveDatagramHandler(Context);
             Request.Handle.AddressHandle = Context->Handle.AddressHandle;
             Status = FileCloseAddress(&Request);
             break;

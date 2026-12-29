@@ -204,12 +204,14 @@ typedef struct _AFD_FCB {
     PVOID OnConnectSendBuffer;
     UINT OnConnectSendBufferSize;
     LIST_ENTRY PendingIrpList[MAX_FUNCTIONS];
+    PIRP DatagramDetachIrp;
     LIST_ENTRY DatagramList;
     LIST_ENTRY PendingConnections;
 } AFD_FCB, *PAFD_FCB;
 
 /* bind.c */
 
+VOID DetachDatagramHandler(PAFD_FCB FCB);
 NTSTATUS WarmSocketForBind( PAFD_FCB FCB, ULONG ShareType );
 NTSTATUS NTAPI
 AfdBindSocket(PDEVICE_OBJECT DeviceObject, PIRP Irp,
@@ -322,6 +324,12 @@ IO_COMPLETION_ROUTINE AcceptExReceiveComplete;
 
 IO_COMPLETION_ROUTINE ReceiveComplete;
 
+NTSTATUS NTAPI
+AfdReceiveDatagram(PVOID Context, LONG AddressLength, PVOID Address, LONG OptionsLength,
+                   PVOID Options, ULONG Flags, ULONG Indicated, ULONG Available,
+                   PULONG Taken, PVOID Data, PIRP *Request);
+
+NTSTATUS RefillDatagramBuffer(PAFD_FCB FCB);
 IO_COMPLETION_ROUTINE PacketSocketRecvComplete;
 
 NTSTATUS NTAPI

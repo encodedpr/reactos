@@ -32,14 +32,19 @@ typedef struct ETH_HEADER {
 /* Offset of broadcast address */
 #define BCAST_ETH_OFFSET 0x00
 
-/* Max packets queued for a single adapter */
-#define IP_MAX_RECV_BACKLOG 0x20
+/* Limit nonpaged receive storage per adapter and work per dispatch. */
+#define LAN_RX_QUEUE_BYTES (4 * 1024 * 1024)
+#define LAN_RX_BATCH 32
 
 /* Per adapter information */
 typedef struct LAN_ADAPTER {
     LIST_ENTRY ListEntry;                   /* Entry on list */
     KSPIN_LOCK Lock;                        /* Lock for this structure */
     EX_RUNDOWN_REF Rundown;                 /* Receive, reconfiguration and transit work */
+    KSPIN_LOCK UdpQueueLock;                /* Receive indications can hold the miniport lock */
+    LIST_ENTRY UdpQueue;
+    ULONG UdpQueueBytes;
+    BOOLEAN UdpWorkerActive;
     UCHAR State, OldState;                  /* State of the adapter */
     BOOLEAN CompletingReset;                /* Reset is finishing */
     KEVENT Event;                           /* Opening event */

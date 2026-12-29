@@ -78,13 +78,14 @@ MiniportHandleInterrupt(
         PETH_HEADER EthHeader;
         ULONG BufferOffset;
         BOOLEAN bGotAny = FALSE;
-        ULONG RxDescHead, RxDescTail, CurrRxDesc;
+        ULONG RxDescHead, RxDescTail, OldTail, CurrRxDesc;
 
         /* Clear out these interrupts */
         InterruptPending &= ~(E1000_IMS_RXDMT0 | E1000_IMS_RXT0);
 
         E1000ReadUlong(Adapter, E1000_REG_RDH, &RxDescHead);
         E1000ReadUlong(Adapter, E1000_REG_RDT, &RxDescTail);
+        OldTail = RxDescTail;
 
         while (((RxDescTail + 1) % NUM_RECEIVE_DESCRIPTORS) != RxDescHead)
         {
@@ -113,7 +114,9 @@ MiniportHandleInterrupt(
                 goto NextReceiveDescriptor;
             }
 
-            if (ReceiveDescriptor->Length != 0 && ReceiveDescriptor->Address != 0)
+            if (ReceiveDescriptor->Length >= sizeof(ETH_HEADER) &&
+                ReceiveDescriptor->Length <= Adapter->ReceiveBufferEntrySize &&
+                ReceiveDescriptor->Address != 0)
             {
                 EthHeader = (PETH_HEADER)(Adapter->ReceiveBuffer + BufferOffset);
 
@@ -129,7 +132,7 @@ MiniportHandleInterrupt(
             }
             else
             {
-                NDIS_DbgPrint(MIN_TRACE, ("Got a NULL descriptor"));
+                NDIS_DbgPrint(MIN_TRACE, ("Invalid RX descriptor\n"));
             }
 
 NextReceiveDescriptor:
@@ -139,21 +142,21 @@ NextReceiveDescriptor:
             RxDescTail = CurrRxDesc;
         }
 
-        if (bGotAny)
+        /* Filtered and discarded frames also consume descriptors. */
+        if (RxDescTail != OldTail)
         {
-            /* Write back new tail value */
             E1000WriteUlong(Adapter, E1000_REG_RDT, RxDescTail);
 
             NDIS_DbgPrint(MAX_TRACE, ("Rx done (RDH: %u, RDT: %u)\n", RxDescHead, RxDescTail));
-
-            NdisMEthIndicateReceiveComplete(Adapter->AdapterHandle);
         }
+        if (bGotAny)
+            NdisMEthIndicateReceiveComplete(Adapter->AdapterHandle);
     }
 
     /* Handling transmit interrupts */
     if (InterruptPending & (E1000_IMS_TXD_LOW | E1000_IMS_TXDW | E1000_IMS_TXQE))
     {
-        PNDIS_PACKET AckPackets[40] = {0};
+        PNDIS_PACKET AckPackets[NUM_TRANSMIT_DESCRIPTORS];
         ULONG NumPackets = 0, i;
 
         /* Clear out these interrupts */

@@ -9,6 +9,22 @@
  */
 
 #include "afd.h"
+#include <tdikrnl.h>
+
+/* Called without the socket mutex. An in-progress indication may need it. */
+VOID
+DetachDatagramHandler(PAFD_FCB FCB)
+{
+    PDEVICE_OBJECT Device = IoGetRelatedDeviceObject(FCB->AddressFile.Object);
+    PIRP Irp = FCB->DatagramDetachIrp;
+
+    TdiBuildSetEventHandler(Irp, Device, FCB->AddressFile.Object, NULL, NULL,
+                            TDI_EVENT_RECEIVE_DATAGRAM, NULL, NULL);
+    IoSetNextIrpStackLocation(Irp);
+    NT_VERIFY(IoForwardIrpSynchronously(Device, Irp));
+    ASSERT(NT_SUCCESS(Irp->IoStatus.Status));
+    IoFreeIrp(Irp);
+}
 
 NTSTATUS WarmSocketForBind( PAFD_FCB FCB, ULONG ShareType ) {
     NTSTATUS Status;
@@ -25,6 +41,9 @@ NTSTATUS WarmSocketForBind( PAFD_FCB FCB, ULONG ShareType ) {
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (FCB->DatagramDetachIrp)
+        return STATUS_DEVICE_BUSY;
+
     Status = TdiOpenAddressFile(&FCB->TdiDeviceName,
                                 FCB->LocalAddress,
                                 ShareType,
@@ -35,35 +54,45 @@ NTSTATUS WarmSocketForBind( PAFD_FCB FCB, ULONG ShareType ) {
 
     if (FCB->Flags & AFD_ENDPOINT_CONNECTIONLESS)
     {
-        if (!FCB->Recv.Size)
+        if (FCB->Flags & AFD_ENDPOINT_RAW)
         {
-            Status = TdiQueryMaxDatagramLength(FCB->AddressFile.Object,
-                                               &FCB->Recv.Size);
-        }
-
-        if (NT_SUCCESS(Status) && !FCB->Recv.Window)
-        {
-            FCB->Recv.Window = ExAllocatePoolWithTag(PagedPool,
-                                                     FCB->Recv.Size,
-                                                     TAG_AFD_DATA_BUFFER);
-
             if (!FCB->Recv.Window)
+                FCB->Recv.Window = ExAllocatePoolWithTag(PagedPool, FCB->Recv.Size,
+                                                         TAG_AFD_DATA_BUFFER);
+            Status = FCB->Recv.Window ? RefillDatagramBuffer(FCB) : STATUS_NO_MEMORY;
+        }
+        else
+        {
+            PDEVICE_OBJECT Device = IoGetRelatedDeviceObject(FCB->AddressFile.Object);
+
+            /* Closing must be able to unregister even if the system is out of memory. */
+            FCB->DatagramDetachIrp = IoAllocateIrp(Device->StackSize + 1, FALSE);
+            if (FCB->DatagramDetachIrp)
+            {
+                Status = TdiSetEventHandler(FCB->AddressFile.Object, TDI_EVENT_RECEIVE_DATAGRAM,
+                                            AfdReceiveDatagram, FCB);
+                if (!NT_SUCCESS(Status))
+                {
+                    IoFreeIrp(FCB->DatagramDetachIrp);
+                    FCB->DatagramDetachIrp = NULL;
+                }
+            }
+            else
                 Status = STATUS_NO_MEMORY;
         }
 
-        if (NT_SUCCESS(Status) && FCB->Recv.Content < FCB->Recv.Size)
+        if (!NT_SUCCESS(Status))
         {
-            Status = TdiReceiveDatagram(&FCB->ReceiveIrp.InFlightRequest,
-                                        FCB->AddressFile.Object,
-                                        0,
-                                        FCB->Recv.Window,
-                                        FCB->Recv.Size,
-                                        FCB->AddressFrom,
-                                        PacketSocketRecvComplete,
-                                        FCB);
-
-            /* We don't want to wait for this read to complete. */
-            if( Status == STATUS_PENDING ) Status = STATUS_SUCCESS;
+            /* No receive was posted. Release the address so bind can be retried. */
+            ObDereferenceObject(FCB->AddressFile.Object);
+            ZwClose(FCB->AddressFile.Handle);
+            FCB->AddressFile.Object = NULL;
+            FCB->AddressFile.Handle = INVALID_HANDLE_VALUE;
+            if (FCB->Recv.Window)
+            {
+                ExFreePoolWithTag(FCB->Recv.Window, TAG_AFD_DATA_BUFFER);
+                FCB->Recv.Window = NULL;
+            }
         }
     }
 
@@ -100,12 +129,18 @@ AfdBindSocket(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
     FCB->LocalAddress = TaCopyTransportAddress( &BindReq->Address );
 
-    if( FCB->LocalAddress )
-        Status = TdiBuildConnectionInfo( &FCB->AddressFrom,
-                                         FCB->LocalAddress );
+    if (!FCB->LocalAddress)
+        return UnlockAndMaybeComplete(FCB, STATUS_NO_MEMORY, Irp, 0);
 
-    if( NT_SUCCESS(Status) )
-        Status = WarmSocketForBind( FCB, BindReq->ShareType );
+    if (FCB->Flags & AFD_ENDPOINT_RAW)
+        Status = TdiBuildConnectionInfo(&FCB->AddressFrom, FCB->LocalAddress);
+    if (NT_SUCCESS(Status))
+        Status = WarmSocketForBind(FCB, BindReq->ShareType);
+    if (!NT_SUCCESS(Status) && FCB->AddressFrom)
+    {
+        ExFreePoolWithTag(FCB->AddressFrom, TAG_AFD_TDI_CONNECTION_INFORMATION);
+        FCB->AddressFrom = NULL;
+    }
     AFD_DbgPrint(MID_TRACE,("FCB->Flags %x\n", FCB->Flags));
 
     if (NT_SUCCESS(Status))
@@ -119,6 +154,17 @@ AfdBindSocket(PDEVICE_OBJECT DeviceObject, PIRP Irp,
                                        &UserHandle);
         if (NT_SUCCESS(Status))
             FCB->SharedData.State = SOCKET_STATE_BOUND;
+        else if (FCB->DatagramDetachIrp)
+        {
+            SocketStateUnlock(FCB);
+            DetachDatagramHandler(FCB);
+            SocketAcquireStateLock(FCB);
+            FCB->DatagramDetachIrp = NULL;
+            ObDereferenceObject(FCB->AddressFile.Object);
+            ZwClose(FCB->AddressFile.Handle);
+            FCB->AddressFile.Object = NULL;
+            FCB->AddressFile.Handle = INVALID_HANDLE_VALUE;
+        }
     }
 
     /* MSAFD relies on us returning the address file handle in the IOSB */

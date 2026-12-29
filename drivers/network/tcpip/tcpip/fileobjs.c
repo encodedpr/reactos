@@ -187,38 +187,74 @@ LogActiveObjects(VOID)
 #endif
 }
 
-PADDRESS_FILE AddrFindShared(
+/* Caller holds AddressFileListLock. A wildcard overlaps every local address. */
+static PADDRESS_FILE FindAddressFileLocked(
     PIP_ADDRESS BindAddress,
     USHORT Port,
     USHORT Protocol)
 {
     PLIST_ENTRY CurrentEntry;
-    KIRQL OldIrql;
-    PADDRESS_FILE Current = NULL;
-
-    TcpipAcquireSpinLock(&AddressFileListLock, &OldIrql);
+    PADDRESS_FILE Current;
 
     CurrentEntry = AddressFileListHead.Flink;
     while (CurrentEntry != &AddressFileListHead) {
         Current = CONTAINING_RECORD(CurrentEntry, ADDRESS_FILE, ListEntry);
 
         /* See if this address matches the search criteria */
-        if ((Current->Port == Port) &&
-            (Current->Protocol == Protocol))
-        {
-            /* Increase the sharer count */
-            ASSERT(Current->Sharers != 0);
-            InterlockedIncrement(&Current->Sharers);
-            break;
-        }
+        if (Current->Port == Port && Current->Protocol == Protocol &&
+            (!BindAddress || AddrIsUnspecified(BindAddress) ||
+             AddrIsUnspecified(&Current->Address) ||
+             AddrIsEqual(BindAddress, &Current->Address)))
+            return Current;
 
         CurrentEntry = CurrentEntry->Flink;
-        Current = NULL;
     }
+    return NULL;
+}
 
+/* FileCloseAddress can drop the final sharer before unlinking the file. */
+static BOOLEAN ShareAddressFile(PADDRESS_FILE AddrFile)
+{
+    LONG Count;
+
+    do
+    {
+        Count = AddrFile->Sharers;
+        if (!Count)
+            return FALSE;
+    } while (InterlockedCompareExchange(&AddrFile->Sharers, Count + 1, Count) != Count);
+    return TRUE;
+}
+
+static PADDRESS_FILE BindUdpAddress(PADDRESS_FILE AddrFile, BOOLEAN Shared)
+{
+    PADDRESS_FILE Existing;
+    KIRQL OldIrql;
+    UINT Port;
+
+    /* The bitmap reserves a port for all its address files. Serialize the
+     * collision check and publication with removal of the last owner. */
+    TcpipAcquireSpinLock(&AddressFileListLock, &OldIrql);
+    Port = UDPAllocatePort(AddrFile->Port);
+    if (Port != (UINT)-1)
+        AddrFile->Port = Port;
+    else if (AddrFile->Port)
+    {
+        Existing = FindAddressFileLocked(&AddrFile->Address, AddrFile->Port, IPPROTO_UDP);
+        if (Existing)
+        {
+            if (!Shared || !AddrIsEqual(&Existing->Address, &AddrFile->Address) ||
+                !ShareAddressFile(Existing))
+                Existing = NULL;
+            TcpipReleaseSpinLock(&AddressFileListLock, OldIrql);
+            return Existing;
+        }
+        /* Only distinct specific addresses already own this port. */
+    }
+    if (AddrFile->Port)
+        InsertTailList(&AddressFileListHead, &AddrFile->ListEntry);
     TcpipReleaseSpinLock(&AddressFileListLock, OldIrql);
-
-    return Current;
+    return AddrFile->Port ? AddrFile : NULL;
 }
 
 /*
@@ -321,6 +357,9 @@ VOID AddrFileFree(
   /* Remove address file from the global list */
   TcpipAcquireSpinLock(&AddressFileListLock, &OldIrql);
   RemoveEntryList(&AddrFile->ListEntry);
+  if (AddrFile->Protocol == IPPROTO_UDP &&
+      !FindAddressFileLocked(NULL, AddrFile->Port, IPPROTO_UDP))
+      UDPFreePort(AddrFile->Port);
   TcpipReleaseSpinLock(&AddressFileListLock, OldIrql);
 
   /* FIXME: Kill TCP connections on this address file object */
@@ -351,19 +390,8 @@ VOID AddrFileFree(
   }
 #endif
 
-  /* Protocol specific handling */
-  switch (AddrFile->Protocol) {
-  case IPPROTO_TCP:
-    if (AddrFile->Port)
-    {
-        TCPFreePort(AddrFile->Port);
-    }
-    break;
-
-  case IPPROTO_UDP:
-    UDPFreePort( AddrFile->Port );
-    break;
-  }
+  if (AddrFile->Protocol == IPPROTO_TCP && AddrFile->Port)
+      TCPFreePort(AddrFile->Port);
 
   RemoveEntityByContext(AddrFile);
 
@@ -409,9 +437,14 @@ NTSTATUS FileOpenAddress(
   TI_DbgPrint(MID_TRACE, ("Called (Proto %d).\n", Protocol));
 
   /* If it's shared and has a port specified, look for a match */
-  if ((Shared != FALSE) && (Address->Address[0].Address[0].sin_port != 0))
+  if (Protocol != IPPROTO_UDP && Shared && Address->Address[0].Address[0].sin_port)
   {
-    AddrFile = AddrFindShared(NULL, Address->Address[0].Address[0].sin_port, Protocol);
+    KIRQL OldIrql;
+    TcpipAcquireSpinLock(&AddressFileListLock, &OldIrql);
+    AddrFile = FindAddressFileLocked(NULL, Address->Address[0].Address[0].sin_port, Protocol);
+    if (AddrFile && !ShareAddressFile(AddrFile))
+        AddrFile = NULL;
+    TcpipReleaseSpinLock(&AddressFileListLock, OldIrql);
     if (AddrFile != NULL)
     {
         Request->Handle.AddressHandle = AddrFile;
@@ -470,40 +503,14 @@ NTSTATUS FileOpenAddress(
   /* Protocol specific handling */
   switch (Protocol) {
   case IPPROTO_TCP:
-      if (Address->Address[0].Address[0].sin_port)
+      /* Even a wildcard bind must report a stable port before listen or connect. */
+      AllocatedPort = TCPAllocatePort(Address->Address[0].Address[0].sin_port);
+      if (AllocatedPort == (UINT)-1)
       {
-          /* The client specified an explicit port so we force a bind to this */
-          AllocatedPort = TCPAllocatePort(Address->Address[0].Address[0].sin_port);
-
-          /* Check for bind success */
-          if (AllocatedPort == (UINT)-1)
-          {
-              ExFreePoolWithTag(AddrFile, ADDR_FILE_TAG);
-              return STATUS_ADDRESS_ALREADY_EXISTS;
-          }
-          AddrFile->Port = AllocatedPort;
-
-          /* Sanity check */
-          ASSERT(Address->Address[0].Address[0].sin_port == AddrFile->Port);
+          ExFreePoolWithTag(AddrFile, ADDR_FILE_TAG);
+          return STATUS_ADDRESS_ALREADY_EXISTS;
       }
-      else if (!AddrIsUnspecified(&AddrFile->Address))
-      {
-          /* The client is trying to bind to a local address so allocate a port now too */
-          AllocatedPort = TCPAllocatePort(0);
-
-          /* Check for bind success */
-          if (AllocatedPort == (UINT)-1)
-          {
-              ExFreePoolWithTag(AddrFile, ADDR_FILE_TAG);
-              return STATUS_ADDRESS_ALREADY_EXISTS;
-          }
-          AddrFile->Port = AllocatedPort;
-      }
-      else
-      {
-          /* The client wants an unspecified port with an unspecified address so we wait to see what the TCP library gives us */
-          AddrFile->Port = 0;
-      }
+      AddrFile->Port = AllocatedPort;
 
       AddEntity(CO_TL_ENTITY, AddrFile, CO_TL_TCP);
 
@@ -511,24 +518,7 @@ NTSTATUS FileOpenAddress(
       break;
 
   case IPPROTO_UDP:
-      TI_DbgPrint(MID_TRACE,("Allocating udp port\n"));
-      AllocatedPort = UDPAllocatePort(Address->Address[0].Address[0].sin_port);
-
-      if ((Address->Address[0].Address[0].sin_port &&
-           AllocatedPort != Address->Address[0].Address[0].sin_port) ||
-           AllocatedPort == (UINT)-1)
-      {
-          ExFreePoolWithTag(AddrFile, ADDR_FILE_TAG);
-          return STATUS_ADDRESS_ALREADY_EXISTS;
-      }
-      AddrFile->Port = AllocatedPort;
-
-      TI_DbgPrint(MID_TRACE,("Setting port %d (wanted %d)\n",
-                             AddrFile->Port,
-                             Address->Address[0].Address[0].sin_port));
-
-      AddEntity(CL_TL_ENTITY, AddrFile, CL_TL_UDP);
-
+      AddrFile->Port = Address->Address[0].Address[0].sin_port;
       AddrFile->Send = UDPSendDatagram;
       break;
 
@@ -560,11 +550,30 @@ NTSTATUS FileOpenAddress(
   AddrFile->Protocol = Protocol;
 
   /* Initialize receive and transmit queues */
+  InitializeListHead(&AddrFile->DatagramHandlers);
   InitializeListHead(&AddrFile->ReceiveQueue);
+  if (Protocol == IPPROTO_UDP)
+      KeInitializeMutex(&AddrFile->UdpDeliveryMutex, 0);
   InitializeListHead(&AddrFile->TransmitQueue);
 
   /* Initialize spin lock that protects the address file object */
   ExInitializeResourceLite(&AddrFile->Resource);
+
+  if (Protocol == IPPROTO_UDP)
+  {
+      PADDRESS_FILE Bound = BindUdpAddress(AddrFile, Shared);
+      if (Bound != AddrFile)
+      {
+          ExDeleteResourceLite(&AddrFile->Resource);
+          ExFreePoolWithTag(AddrFile, ADDR_FILE_TAG);
+          if (!Bound)
+              return STATUS_ADDRESS_ALREADY_EXISTS;
+      }
+      else
+          AddEntity(CL_TL_ENTITY, AddrFile, CL_TL_UDP);
+      Request->Handle.AddressHandle = Bound;
+      return STATUS_SUCCESS;
+  }
 
   /* Return address file object */
   Request->Handle.AddressHandle = AddrFile;

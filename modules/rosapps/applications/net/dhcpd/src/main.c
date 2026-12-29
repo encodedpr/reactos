@@ -49,11 +49,10 @@ int main( int argc, char *argv[] )
   }
 
   addr_len = sizeof(struct sockaddr);
-  while((numbytes=recvfrom(sockfd,&dhcpm, sizeof( DHCPMESSAGE ), 0,
+  while((numbytes=recvfrom(sockfd, (char *)&dhcpm, sizeof( DHCPMESSAGE ), 0,
 			 (struct sockaddr *)&their_addr, &addr_len)) != -1) {
     /* Parse DHCP */
-    display_dhcp_packet( &dhcpm, &dhcpo );
-    if( parse_dhcp_options( &dhcpm, &dhcpo ) < 0 )
+    if( parse_dhcp_options( &dhcpm, &dhcpo, numbytes ) < 0 )
       continue;
     if( display_dhcp_packet( &dhcpm, &dhcpo ) < 0 )
       continue;
@@ -61,10 +60,11 @@ int main( int argc, char *argv[] )
       continue;
   }
 
-  close(sockfd);
-
 #ifdef __MINGW32__
+  closesocket(sockfd);
   WSACleanup();
+#else
+  close(sockfd);
 #endif
 
   return 0;

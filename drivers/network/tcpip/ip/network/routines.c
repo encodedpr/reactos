@@ -10,22 +10,6 @@
 
 #include "precomp.h"
 
-static UINT RandomNumber = 0x12345678;
-
-
-UINT Random(
-    VOID)
-/*
- * FUNCTION: Returns a pseudo random number
- * RETURNS:
- *     Pseudo random number
- */
-{
-    RandomNumber ^= 0x78563412;
-
-    return RandomNumber;
-}
-
 #if DBG
 static VOID DisplayIPHeader(
     PCHAR Header,

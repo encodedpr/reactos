@@ -2,6 +2,7 @@
 #include <lwip/tcpip.h>
 
 #include "lwip_glue.h"
+#include <tcpioctl.h>
 
 static const char * const tcp_state_str[] = {
   "CLOSED",
@@ -313,6 +314,60 @@ InternalErrorEventHandler(void *arg, const err_t err)
     TCPFinEventHandler(Connection, err);
 }
 
+/* Keep the IP options on the PCB, including during close after tcp_arg is cleared. */
+static u8_t TcpDFIndex = LWIP_TCP_PCB_NUM_EXT_ARG_ID_INVALID;
+
+u8_t
+LibTCPDontFragment(const struct tcp_pcb *pcb)
+{
+    /* An unsolicited reset can be sent without a PCB. */
+    return pcb != NULL && tcp_ext_arg_get(pcb, TcpDFIndex) != NULL;
+}
+
+static void
+LibTCPSetDontFragment(PTCP_PCB pcb, ULONG Value)
+{
+    /* Only the presence of the marker matters. No per-connection allocation. */
+    tcp_ext_arg_set(pcb, TcpDFIndex, Value ? &TcpDFIndex : NULL);
+}
+
+static err_t
+LibTCPInheritIPv4Options(u8_t Id, struct tcp_pcb_listen *Listener, PTCP_PCB Child)
+{
+    /* The SYN+ACK is sent before the accept callback installs the new endpoint. */
+    Child->ttl = Listener->ttl;
+    tcp_ext_arg_set(Child, Id, Listener->ext_args[Id].data);
+    return ERR_OK;
+}
+
+static const struct tcp_ext_arg_callbacks TcpIPv4Callbacks =
+{
+    NULL,
+    LibTCPInheritIPv4Options
+};
+
+NTSTATUS
+TCPSetIPv4Option(PCONNECTION_ENDPOINT Connection, ULONG Option, ULONG Value)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    PTCP_PCB pcb;
+
+    /* The caller holds an endpoint reference, but no address or endpoint lock. */
+    LOCK_TCPIP_CORE();
+    pcb = Connection->SocketContext;
+    if (pcb == NULL)
+        Status = STATUS_FILE_CLOSED;
+    else if (Option == AO_OPTION_TTL)
+        pcb->ttl = (u8_t)Value;
+    else if (Option == AO_OPTION_IP_DONTFRAGMENT)
+        LibTCPSetDontFragment(pcb, Value);
+    else
+        Status = STATUS_INVALID_PARAMETER;
+    UNLOCK_TCPIP_CORE();
+
+    return Status;
+}
+
 static
 void
 LibTCPSocketCallback(void *arg)
@@ -320,6 +375,9 @@ LibTCPSocketCallback(void *arg)
     struct lwip_callback_msg *msg = arg;
 
     ASSERT(msg);
+
+    if (TcpDFIndex == LWIP_TCP_PCB_NUM_EXT_ARG_ID_INVALID)
+        TcpDFIndex = tcp_ext_arg_alloc_id();
 
     msg->Output.Socket.NewPcb = tcp_new();
 
@@ -402,6 +460,9 @@ LibTCPBindCallback(void *arg)
 
     /* We're guaranteed that the local address is valid to bind at this point */
     pcb->so_options |= SOF_REUSEADDR;
+    pcb->ttl = msg->Input.Bind.Connection->AddressFile->TTL;
+    LibTCPSetDontFragment(pcb, msg->Input.Bind.Connection->AddressFile->DF);
+    tcp_ext_arg_set_callbacks(pcb, TcpDFIndex, &TcpIPv4Callbacks);
 
     msg->Output.Bind.Error = tcp_bind(pcb,
                                       msg->Input.Bind.IpAddress,
@@ -847,7 +908,7 @@ LibTCPGetHostName(PTCP_PCB pcb, ip_addr_t *const ipaddr, u16_t *const port)
         return ERR_CLSD;
 
     *ipaddr = pcb->local_ip;
-    *port = pcb->local_port;
+    *port = lwip_htons(pcb->local_port);
 
     return ERR_OK;
 }
@@ -859,7 +920,7 @@ LibTCPGetPeerName(PTCP_PCB pcb, ip_addr_t * const ipaddr, u16_t * const port)
         return ERR_CLSD;
 
     *ipaddr = pcb->remote_ip;
-    *port = pcb->remote_port;
+    *port = lwip_htons(pcb->remote_port);
 
     return ERR_OK;
 }

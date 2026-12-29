@@ -1,0 +1,6 @@
+add_executable(dhcpd main.c lease.c ../lan/service.c ../lan/store.c)
+set_module_type(dhcpd win32cui UNICODE)
+add_importlibs(dhcpd ws2_32 advapi32 iphlpapi msvcrt kernel32 ntdll)
+if(ENABLE_ROUTER_SERVICES)
+    add_cd_file(TARGET dhcpd DESTINATION reactos/system32 FOR all)
+endif()

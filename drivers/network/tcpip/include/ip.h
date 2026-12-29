@@ -204,6 +204,7 @@ typedef VOID (*IP_PROTOCOL_HANDLER)(
 #define IP_DEFAULT_LINK_SPEED  10000
 
 extern BOOLEAN IPForwardingEnabled;
+extern ULONG RouterLanAddress;
 extern LONG IPForwardedDatagrams;
 extern LIST_ENTRY InterfaceListHead;
 extern KSPIN_LOCK InterfaceListLock;

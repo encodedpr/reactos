@@ -7,8 +7,6 @@
 
 #pragma once
 
-UINT Random(VOID);
-
 UINT CopyBufferToBufferChain(
     PNDIS_BUFFER DstBuffer,
     UINT DstOffset,

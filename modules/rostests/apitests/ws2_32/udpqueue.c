@@ -28,7 +28,8 @@ TestQueue(int Window, int Size, int Count, BOOL Peek, BOOL Pending)
     SOCKADDR_IN Address = {0}, Source;
     SOCKET Sender, Receiver;
     int Length = sizeof(Address), FromLength = sizeof(Source);
-    int Ret, Error, i;
+    int Ret, Error, i, Index;
+    BOOL Seen[32] = {FALSE};
     ULONG NonBlocking = 1, Available = 0;
     DWORD Bytes, Flags = 0, Start;
     WSABUF Buf = {sizeof(Buffer), Buffer};
@@ -76,7 +77,7 @@ TestQueue(int Window, int Size, int Count, BOOL Peek, BOOL Pending)
             goto done;
     }
 
-    if (Count > 1)
+    if (Count == 2)
     {
         /* Wait for both datagrams to be queued before consuming either. */
         Start = GetTickCount();
@@ -121,7 +122,19 @@ TestQueue(int Window, int Size, int Count, BOOL Peek, BOOL Pending)
                 Ret = recvfrom(Receiver, Buffer, sizeof(Buffer), 0,
                                (SOCKADDR *)&Source, &FromLength);
         }
-        memset(Data, 'A' + i, Size);
+        Index = i;
+        if (Count > 2 && Ret == Size)
+        {
+            /* Concurrent receive workers may deliver a burst out of order. */
+            Index = Buffer[0] - 'A';
+            if (Index < 0 || Index >= Count || Index >= ARRAYSIZE(Seen) || Seen[Index])
+            {
+                ok(0, "Invalid or duplicate datagram %d at position %d\n", Index, i);
+                goto done;
+            }
+            Seen[Index] = TRUE;
+        }
+        memset(Data, 'A' + Index, Size);
         ok(Ret == Size && !memcmp(Data, Buffer, Size),
            "Datagram %d: got %d bytes, expected %d with matching data\n", i, Ret, Size);
         if (Ret != Size)
@@ -162,5 +175,6 @@ START_TEST(udpqueue)
     TestQueue(8192, 4096, 2, FALSE, FALSE);
     TestQueue(4096, 4096, 1, TRUE, FALSE);
     TestQueue(8192, 8192, 1, FALSE, TRUE);
+    TestQueue(65536, 64, 32, FALSE, FALSE);
     WSACleanup();
 }

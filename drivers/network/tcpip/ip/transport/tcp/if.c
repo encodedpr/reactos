@@ -18,6 +18,7 @@ TCPSendDataCallback(struct netif *netif, struct pbuf *p, const ip4_addr_t *dest)
     PIPv4_HEADER Header;
     ULONG Length;
     ULONG TotalLength;
+    BOOLEAN DontFragment = p->tcp_dont_fragment;
 
     /* The caller frees the pbuf struct */
 
@@ -70,6 +71,10 @@ TCPSendDataCallback(struct netif *netif, struct pbuf *p, const ip4_addr_t *dest)
     Packet.TotalSize = TotalLength;
     Packet.SrcAddr = LocalAddress;
     Packet.DstAddr = RemoteAddress;
+
+    /* IPSendDatagram recomputes the IPv4 checksum after setting the fragment fields. */
+    if (DontFragment)
+        ((PIPv4_HEADER)Packet.Header)->FlagsFragOfs |= WH2N(IPv4_DF_MASK);
 
     NdisStatus = IPSendDatagram(&Packet, NCE);
     if (!NT_SUCCESS(NdisStatus))

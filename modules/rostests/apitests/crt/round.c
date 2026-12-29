@@ -9,6 +9,10 @@
 #define _CRTBLD // we don't want inline roundf!
 #endif
 #include "math_helpers.h"
+#ifdef TEST_UCRTBASE
+#include <errno.h>
+#include <limits.h>
+#endif
 
 static TESTENTRY_DBL s_round_tests[] =
 {
@@ -125,8 +129,34 @@ void Test_roundf(void)
     }
 }
 
+#ifdef TEST_UCRTBASE
+static void Test_lround(void)
+{
+    /* Call the DLL exports even when the compiler can fold the arguments. */
+    long (__cdecl *volatile p_lround)(double) = lround;
+    long (__cdecl *volatile p_lroundf)(float) = lroundf;
+    long result;
+
+    ok_long(p_lround(2.5), 3);
+    ok_long(p_lround(-2.5), -3);
+    ok_long(p_lround(0.49999999999999994), 0);
+    ok_long(p_lround(LONG_MAX + 0.25), LONG_MAX);
+    ok_long(p_lround(LONG_MIN - 0.25), LONG_MIN);
+    ok_long(p_lroundf(306.4f), 306);
+    ok_long(p_lroundf(-2.5f), -3);
+
+    errno = 0;
+    result = p_lround(LONG_MAX + 0.5);
+    ok_int(errno, EDOM);
+    ok_long(result, 0);
+}
+#endif
+
 START_TEST(round)
 {
     Test_round();
     Test_roundf();
+#ifdef TEST_UCRTBASE
+    Test_lround();
+#endif
 }

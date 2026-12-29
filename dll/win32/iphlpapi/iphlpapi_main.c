@@ -1581,6 +1581,8 @@ DWORD WINAPI GetIfTable(PMIB_IFTABLE pIfTable, PULONG pdwSize, BOOL bOrder)
 }
 
 
+static const WCHAR TcpipDevicePrefix[] = L"\\DEVICE\\TCPIP_";
+
 /******************************************************************
  *    GetInterfaceInfo (IPHLPAPI.@)
  *
@@ -1630,10 +1632,10 @@ DWORD WINAPI GetInterfaceInfo(PIP_INTERFACE_INFO pIfTable, PULONG dwOutBufLen)
 
             pIfTable->Adapter[ndx].Index = table->indexes[ndx];
             name = getInterfaceNameByIndex(table->indexes[ndx]);
-            wcscpy(pIfTable->Adapter[ndx].Name, L"\\DEVICE\\TCPIP_");
-            for (walker = name, assigner = &pIfTable->Adapter[ndx].Name[14];
+            wcscpy(pIfTable->Adapter[ndx].Name, TcpipDevicePrefix);
+            for (walker = name, assigner = &pIfTable->Adapter[ndx].Name[ARRAYSIZE(TcpipDevicePrefix) - 1];
              walker && *walker &&
-             assigner - pIfTable->Adapter[ndx].Name < MAX_ADAPTER_NAME - 1 - 14;
+             assigner - pIfTable->Adapter[ndx].Name < MAX_ADAPTER_NAME - 1;
              walker++, assigner++)
               *assigner = *walker;
             *assigner = 0;
@@ -2647,6 +2649,14 @@ DWORD WINAPI GetUniDirectionalAdapterInfo(PIP_UNIDIRECTIONAL_ADAPTER_ADDRESS pIP
 }
 
 
+/* GetInterfaceInfo returns a device name. The DHCP service expects the GUID. */
+static PWSTR DhcpAdapterName(PWSTR Name)
+{
+  if (!_wcsnicmp(Name, TcpipDevicePrefix, ARRAYSIZE(TcpipDevicePrefix) - 1))
+    return Name + ARRAYSIZE(TcpipDevicePrefix) - 1;
+  return Name;
+}
+
 /******************************************************************
  *    IpReleaseAddress (IPHLPAPI.@)
  *
@@ -2670,7 +2680,7 @@ DWORD WINAPI IpReleaseAddress(PIP_ADAPTER_INDEX_MAP AdapterInfo)
   if (DhcpCApiInitialize(&Version) != ERROR_SUCCESS)
       return ERROR_PROC_NOT_FOUND;
 
-  Status = DhcpReleaseParameters(AdapterInfo->Name);
+  Status = DhcpReleaseParameters(DhcpAdapterName(AdapterInfo->Name));
 
   DhcpCApiCleanup();
 
@@ -2701,7 +2711,7 @@ DWORD WINAPI IpRenewAddress(PIP_ADAPTER_INDEX_MAP AdapterInfo)
   if (DhcpCApiInitialize(&Version) != ERROR_SUCCESS)
       return ERROR_PROC_NOT_FOUND;
 
-  Status = DhcpAcquireParameters(AdapterInfo->Name);
+  Status = DhcpAcquireParameters(DhcpAdapterName(AdapterInfo->Name));
 
   DhcpCApiCleanup();
 

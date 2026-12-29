@@ -422,6 +422,105 @@ BOOLEAN LanSubmitReceiveWork(
     return FALSE;
 }
 
+typedef struct _LAN_UDP_FRAME
+{
+    LIST_ENTRY Entry;
+    UINT Length;
+    BOOLEAN Directed;
+    DECLSPEC_ALIGN(4) UCHAR Data[ANYSIZE_ARRAY];
+} LAN_UDP_FRAME, *PLAN_UDP_FRAME;
+
+static VOID
+LanDrainUdp(PVOID Context)
+{
+    PLAN_ADAPTER Adapter = Context;
+    PIP_INTERFACE Interface = Adapter->Context;
+    PLAN_UDP_FRAME Frame;
+    PLIST_ENTRY Entry;
+    KIRQL Irql;
+    IP_PACKET Packet;
+    UINT Budget = LAN_RX_BATCH;
+
+    for (;;)
+    {
+        KeAcquireSpinLock(&Adapter->UdpQueueLock, &Irql);
+        if (IsListEmpty(&Adapter->UdpQueue))
+        {
+            Adapter->UdpWorkerActive = FALSE;
+            KeReleaseSpinLock(&Adapter->UdpQueueLock, Irql);
+            ExReleaseRundownProtection(&Adapter->Rundown);
+            return;
+        }
+        if (!Budget)
+        {
+            LARGE_INTEGER Yield = {0};
+
+            /* Let a ready socket reader run before another high-priority batch. */
+            KeReleaseSpinLock(&Adapter->UdpQueueLock, Irql);
+            KeDelayExecutionThread(KernelMode, FALSE, &Yield);
+
+            /* Hand off the rundown reference. Drain here if scheduling fails. */
+            if (ChewCreate(LanDrainUdp, Adapter))
+                return;
+            Budget = LAN_RX_BATCH;
+            continue;
+        }
+        Entry = RemoveHeadList(&Adapter->UdpQueue);
+        Frame = CONTAINING_RECORD(Entry, LAN_UDP_FRAME, Entry);
+        Adapter->UdpQueueBytes -= FIELD_OFFSET(LAN_UDP_FRAME, Data) + Frame->Length;
+        KeReleaseSpinLock(&Adapter->UdpQueueLock, Irql);
+
+        IPInitializePacket(&Packet, IP_ADDRESS_V4);
+        Packet.Directed = Frame->Directed;
+        Packet.Header = Frame->Data;
+        Packet.MappedHeader = TRUE;
+        Packet.TotalSize = Frame->Length;
+        Interface->Stats.InBytes += Frame->Length + Adapter->HeaderSize;
+        IPReceive(Interface, &Packet);
+        ExFreePoolWithTag(Frame, WQ_CONTEXT_TAG);
+        --Budget;
+    }
+}
+
+static NDIS_STATUS
+LanQueueUdp(PLAN_ADAPTER Adapter, PVOID Data, UINT Length, BOOLEAN Directed)
+{
+    ULONG Size = FIELD_OFFSET(LAN_UDP_FRAME, Data) + Length;
+    PLAN_UDP_FRAME Frame;
+    KIRQL Irql;
+
+    if (!ExAcquireRundownProtection(&Adapter->Rundown))
+        return NDIS_STATUS_NOT_ACCEPTED;
+
+    Frame = ExAllocatePoolWithTag(NonPagedPool, Size, WQ_CONTEXT_TAG);
+    if (Frame)
+    {
+        Frame->Length = Length;
+        Frame->Directed = Directed;
+        NdisCopyLookaheadData(Frame->Data, Data, Length, Adapter->MacOptions);
+        KeAcquireSpinLock(&Adapter->UdpQueueLock, &Irql);
+        if (Size <= LAN_RX_QUEUE_BYTES - Adapter->UdpQueueBytes)
+        {
+            BOOLEAN Active = Adapter->UdpWorkerActive;
+            if (Active || ChewCreate(LanDrainUdp, Adapter))
+            {
+                Adapter->UdpWorkerActive = TRUE;
+                InsertTailList(&Adapter->UdpQueue, &Frame->Entry);
+                Adapter->UdpQueueBytes += Size;
+                KeReleaseSpinLock(&Adapter->UdpQueueLock, Irql);
+                if (Active)
+                    ExReleaseRundownProtection(&Adapter->Rundown);
+                return NDIS_STATUS_SUCCESS;
+            }
+        }
+        KeReleaseSpinLock(&Adapter->UdpQueueLock, Irql);
+        ExFreePoolWithTag(Frame, WQ_CONTEXT_TAG);
+    }
+    ((PIP_INTERFACE)Adapter->Context)->Stats.InDiscarded++;
+    ExReleaseRundownProtection(&Adapter->Rundown);
+    return NDIS_STATUS_NOT_ACCEPTED;
+}
+
 VOID NTAPI ProtocolTransferDataComplete(
     NDIS_HANDLE BindingContext,
     PNDIS_PACKET Packet,
@@ -518,6 +617,16 @@ NDIS_STATUS NTAPI ProtocolReceive(
 
     TI_DbgPrint(DEBUG_DATALINK, ("Adapter: %x (MTU %d)\n",
 				 Adapter, Adapter->MTU));
+
+    /* Full lookahead is valid only during this call. Copy it once, without
+     * reserving a shared NDIS descriptor for every queued UDP frame. */
+    if (PacketType == ETYPE_IPv4 && LookaheadBufferSize == PacketSize &&
+        PacketSize >= sizeof(IPv4_HEADER) && PacketSize <= MAXUSHORT &&
+        (*(PUCHAR)LookaheadBuffer >> 4) == 4 &&
+        ((PIPv4_HEADER)LookaheadBuffer)->Protocol == IPPROTO_UDP)
+    {
+        return LanQueueUdp(Adapter, LookaheadBuffer, PacketSize, Directed);
+    }
 
     /* Get a transfer data packet */
     NdisStatus = AllocatePacketWithBuffer( &NdisPacket, NULL,
@@ -1494,6 +1603,8 @@ NDIS_STATUS LANRegisterAdapter(
 
     RtlZeroMemory(IF, sizeof(LAN_ADAPTER));
     ExInitializeRundownProtection(&IF->Rundown);
+    KeInitializeSpinLock(&IF->UdpQueueLock);
+    InitializeListHead(&IF->UdpQueue);
 
     /* Put adapter in stopped state */
     IF->State = LAN_STATE_STOPPED;

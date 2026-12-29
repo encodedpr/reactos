@@ -61,7 +61,8 @@ NTSTATUS AddUDPHeaderIPv4(
 			    IPPacket->Header, IPPacket->Data,
 			    (PCHAR)IPPacket->Data - (PCHAR)IPPacket->Header));
 
-    RtlCopyMemory(IPPacket->Data, Data, DataLength);
+    if (DataLength)
+        RtlCopyMemory(IPPacket->Data, Data, DataLength);
 
     UDPHeader->Checksum = UDPv4ChecksumCalculate((PIPv4_HEADER)IPPacket->Header,
                                                  (PUCHAR)UDPHeader,
@@ -160,7 +161,6 @@ NTSTATUS BuildUDPPacket(
  * @return
  * TRUE if the address is a broadcast address, FALSE otherwise.
  */
-static
 BOOLEAN
 UDPIsBroadcastAddress(
     _In_ PIP_ADDRESS Address)
@@ -188,6 +188,17 @@ UDPIsBroadcastAddress(
     TcpipReleaseSpinLock(&InterfaceListLock, OldIrql);
 
     return IsBroadcast;
+}
+
+static BOOLEAN
+IsDhcpRequest(USHORT Source, USHORT Destination, UINT Size, const struct dhcp_msg *Request)
+{
+    return Source == WH2N(LWIP_IANA_PORT_DHCP_CLIENT) &&
+           Destination == WH2N(LWIP_IANA_PORT_DHCP_SERVER) &&
+           Size >= DHCP_OPTIONS_OFS && Request->op == DHCP_BOOTREQUEST &&
+           Request->cookie == DH2N(DHCP_MAGIC_COOKIE) &&
+           Request->htype == LWIP_IANA_HWTYPE_ETHERNET &&
+           Request->hlen == IEEE_802_ADDR_LENGTH;
 }
 
 /* Select by bound IP, or by client MAC before DHCP has assigned an IP. */
@@ -269,11 +280,8 @@ NTSTATUS UDPSendDatagram(
     LocalAddress = AddrFile->Address;
     if (AddrIsUnspecified(&LocalAddress))
     {
-        if (AddrFile->Port == WH2N(LWIP_IANA_PORT_DHCP_CLIENT) &&
-            RemotePort == WH2N(LWIP_IANA_PORT_DHCP_SERVER) &&
-            RemoteAddress.Address.IPv4Address == MAXULONG && DataSize >= DHCP_OPTIONS_OFS &&
-            Request->op == DHCP_BOOTREQUEST && Request->cookie == DH2N(DHCP_MAGIC_COOKIE) &&
-            Request->htype == LWIP_IANA_HWTYPE_ETHERNET && Request->hlen == IEEE_802_ADDR_LENGTH)
+        if (RemoteAddress.Address.IPv4Address == MAXULONG &&
+            IsDhcpRequest(AddrFile->Port, RemotePort, DataSize, Request))
         {
             BroadcastIF = ReferenceBroadcastInterface(&LocalAddress, Request->chaddr);
             if (!BroadcastIF)
@@ -312,9 +320,23 @@ NTSTATUS UDPSendDatagram(
     }
     else
     {
-        if(!(NCE = NBLocateNeighbor( &LocalAddress, NULL ))) {
+        NCE = NBLocateNeighbor(&LocalAddress, NULL);
+        if (!NCE)
+        {
             UnlockObject(AddrFile);
             return STATUS_INVALID_PARAMETER;
+        }
+
+        /* A bound address supplies the source IP, not the destination MAC.
+         * Preserve local delivery and route remote replies via their next hop. */
+        if (NCE->Interface != Loopback && !AddrIsEqual(&LocalAddress, &RemoteAddress))
+        {
+            NCE = RouteGetRouteToDestination(&RemoteAddress);
+            if (!NCE)
+            {
+                UnlockObject(AddrFile);
+                return STATUS_NETWORK_UNREACHABLE;
+            }
         }
     }
 
@@ -358,7 +380,12 @@ NTSTATUS UDPSendDatagram(
     Status = IPSendDatagram(&Packet, NCE);
 
     if (LoopNCE != NULL)
-        IPSendDatagram(&LoopPacket, LoopNCE);
+    {
+        if (NT_SUCCESS(Status))
+            IPSendDatagram(&LoopPacket, LoopNCE);
+        else
+            LoopPacket.Free(&LoopPacket);
+    }
 
 Done:
     if (BroadcastIF)
@@ -388,6 +415,8 @@ VOID UDPReceive(PIP_INTERFACE Interface, PIP_PACKET IPPacket)
   PADDRESS_FILE AddrFile;
   PUDP_HEADER UDPHeader;
   PIP_ADDRESS DstAddress, SrcAddress;
+  PIP_ADDRESS IngressAddress = NULL;
+  IP_ADDRESS LocalAddress;
   UINT DataSize, i;
 
   TI_DbgPrint(MAX_TRACE, ("Called.\n"));
@@ -411,30 +440,52 @@ VOID UDPReceive(PIP_INTERFACE Interface, PIP_PACKET IPPacket)
     return;
   }
 
+  if (IPPacket->TotalSize - IPPacket->HeaderSize < sizeof(UDP_HEADER))
+      return;
   UDPHeader = (PUDP_HEADER)IPPacket->Data;
+  i = WN2H(UDPHeader->Length);
+  if (i < sizeof(UDP_HEADER) || i > IPPacket->TotalSize - IPPacket->HeaderSize)
+      return;
+  DataSize = i - sizeof(UDP_HEADER);
 
   /* Calculate and validate UDP checksum */
   i = UDPv4ChecksumCalculate(IPv4Header,
                              (PUCHAR)UDPHeader,
-                             WH2N(UDPHeader->Length));
+                             i);
   if (i != DH2N(0x0000FFFF) && UDPHeader->Checksum != 0)
   {
       TI_DbgPrint(MIN_TRACE, ("Bad checksum on packet received.\n"));
       return;
   }
 
-  /* Sanity checks */
-  i = WH2N(UDPHeader->Length);
-  if ((i < sizeof(UDP_HEADER)) || (i > IPPacket->TotalSize - IPPacket->Position)) {
-    /* Incorrect or damaged packet received, discard it */
-    TI_DbgPrint(MIN_TRACE, ("Incorrect or damaged UDP packet received.\n"));
-    return;
-  }
-
-  DataSize = i - sizeof(UDP_HEADER);
-
   /* Go to UDP data area */
   IPPacket->Data = (PVOID)((ULONG_PTR)IPPacket->Data + sizeof(UDP_HEADER));
+
+  /* Direct DHCP clients belong to the receiving link, even when the IP
+   * destination is the server's unicast address on another adapter. */
+  if (Interface != Loopback &&
+      (DstAddress->Address.IPv4Address == MAXULONG ||
+       IsDhcpRequest(UDPHeader->SourcePort, UDPHeader->DestPort, DataSize, IPPacket->Data)))
+  {
+      IngressAddress = &Interface->Unicast;
+  }
+  else if (Interface == Loopback && DstAddress->Address.IPv4Address == MAXULONG &&
+           IsDhcpRequest(UDPHeader->SourcePort, UDPHeader->DestPort, DataSize, IPPacket->Data))
+  {
+      /* Recover the sending adapter for a locally looped DHCP request. */
+      IngressAddress = SrcAddress;
+      if (AddrIsUnspecified(SrcAddress))
+      {
+          const struct dhcp_msg *Request = IPPacket->Data;
+          PIP_INTERFACE Out = ReferenceBroadcastInterface(SrcAddress, Request->chaddr);
+          if (Out)
+          {
+              LocalAddress = Out->Unicast;
+              ExReleaseRundownProtection(&((PLAN_ADAPTER)Out->Context)->Rundown);
+              IngressAddress = &LocalAddress;
+          }
+      }
+  }
 
   /* Locate a receive request on destination address file object
      and deliver the packet if one is found. If there is no receive
@@ -447,11 +498,11 @@ VOID UDPReceive(PIP_INTERFACE Interface, PIP_PACKET IPPacket)
                              &SearchContext);
   if (AddrFile) {
     do {
-      /* Address lookup treats limited broadcasts as a wildcard across links. */
-      if (DstAddress->Address.IPv4Address != MAXULONG || Interface == Loopback ||
-          AddrIsUnspecified(&AddrFile->Address) ||
-          AddrIsEqual(&AddrFile->Address, &Interface->Unicast))
+      if (!IngressAddress || AddrIsUnspecified(&AddrFile->Address) ||
+          AddrIsEqual(&AddrFile->Address, IngressAddress))
       {
+          /* AFD posts its next receive during completion, with the address lock dropped. */
+          KeWaitForSingleObject(&AddrFile->UdpDeliveryMutex, Executive, KernelMode, FALSE, NULL);
           DGDeliverData(AddrFile,
                         SrcAddress,
                         DstAddress,
@@ -459,6 +510,7 @@ VOID UDPReceive(PIP_INTERFACE Interface, PIP_PACKET IPPacket)
                         UDPHeader->DestPort,
                         IPPacket,
                         DataSize);
+          KeReleaseMutex(&AddrFile->UdpDeliveryMutex, FALSE);
       }
       DereferenceObject(AddrFile);
     } while ((AddrFile = AddrSearchNext(&SearchContext)) != NULL);
@@ -526,7 +578,7 @@ UINT UDPAllocatePort( UINT HintPort ) {
         else return (UINT)-1;
     } else return AllocatePortFromRange
                ( &UDPPorts, UDP_STARTING_PORT,
-                 UDP_STARTING_PORT + UDP_DYNAMIC_PORTS );
+                 UDP_STARTING_PORT + UDP_DYNAMIC_PORTS, NULL );
 }
 
 VOID UDPFreePort( UINT Port ) {

@@ -457,6 +457,18 @@ AfdCleanupSocket(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     return UnlockAndMaybeComplete(FCB, STATUS_SUCCESS, Irp, 0);
 }
 
+static VOID
+DiscardDatagrams(PAFD_FCB FCB)
+{
+    while (!IsListEmpty(&FCB->DatagramList))
+    {
+        PLIST_ENTRY Entry = RemoveHeadList(&FCB->DatagramList);
+        PAFD_STORED_DATAGRAM Datagram = CONTAINING_RECORD(Entry, AFD_STORED_DATAGRAM, ListEntry);
+
+        ExFreePoolWithTag(Datagram, TAG_AFD_STORED_DATAGRAM);
+    }
+}
+
 static NTSTATUS NTAPI
 AfdCloseSocket(PDEVICE_OBJECT DeviceObject, PIRP Irp,
                PIO_STACK_LOCATION IrpSp)
@@ -500,6 +512,8 @@ AfdCloseSocket(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     ASSERT(IsListEmpty(&FCB->PendingIrpList[FUNCTION_PREACCEPT]));
     ASSERT(IsListEmpty(&FCB->PendingIrpList[FUNCTION_DISCONNECT]));
 
+    DiscardDatagrams(FCB);
+
     while (!IsListEmpty(&FCB->PendingConnections))
     {
         QeltEntry = RemoveHeadList(&FCB->PendingConnections);
@@ -514,6 +528,9 @@ AfdCloseSocket(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     }
 
     SocketStateUnlock( FCB );
+
+    if (FCB->DatagramDetachIrp)
+        DetachDatagramHandler(FCB);
 
     if( FCB->EventSelect )
         ObDereferenceObject( FCB->EventSelect );
@@ -735,6 +752,14 @@ AfdDisconnect(PDEVICE_OBJECT DeviceObject, PIRP Irp,
         return UnlockAndMaybeComplete( FCB, STATUS_NO_MEMORY,
                                        Irp, 0 );
 
+    /* UDP keeps queuing datagrams and satisfying previously posted receives. */
+    if (DisReq->DisconnectType == AFD_DISCONNECT_RECV &&
+        (FCB->Flags & AFD_ENDPOINT_CONNECTIONLESS) && !(FCB->Flags & AFD_ENDPOINT_RAW))
+    {
+        FCB->SharedData.ReceiveShutdown = TRUE;
+        return UnlockAndMaybeComplete(FCB, STATUS_SUCCESS, Irp, 0);
+    }
+
     /* Send direction only */
     if ((DisReq->DisconnectType & AFD_DISCONNECT_SEND) &&
         !(DisReq->DisconnectType & AFD_DISCONNECT_RECV))
@@ -753,6 +778,7 @@ AfdDisconnect(PDEVICE_OBJECT DeviceObject, PIRP Irp,
             IoCancelIrp(FCB->ReceiveIrp.InFlightRequest);
 
         /* Discard any pending data */
+        DiscardDatagrams(FCB);
         FCB->Recv.Content = 0;
         FCB->Recv.BytesUsed = 0;
 

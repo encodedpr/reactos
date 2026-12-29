@@ -84,10 +84,9 @@ BOOLEAN PrepareNextFragment(
         TI_DbgPrint(MAX_TRACE, ("Preparing 1 fragment.\n"));
 
         MaxData  = IFC->PathMTU - IFC->HeaderSize;
-        /* Make fragment a multiplum of 64bit */
-        MaxData -= MaxData % 8;
         if (IFC->BytesLeft > MaxData) {
-            DataSize      = MaxData;
+            /* Only non-final fragments must end on an eight-byte boundary. */
+            DataSize      = MaxData & ~7U;
             MoreFragments = TRUE;
         } else {
             DataSize      = IFC->BytesLeft;
@@ -104,10 +103,9 @@ BOOLEAN PrepareNextFragment(
 
         if (MoreFragments)
             FragOfs |= IPv4_MF_MASK;
-        else
-            FragOfs &= ~IPv4_MF_MASK;
 
         Header = IFC->Header;
+        FragOfs |= WN2H(Header->FlagsFragOfs) & IPv4_DF_MASK;
         Header->FlagsFragOfs = WH2N(FragOfs);
         Header->TotalLength = WH2N((USHORT)(DataSize + IFC->HeaderSize));
 
@@ -142,8 +140,6 @@ NTSTATUS SendFragments(
  *     PathMTU   = Size of Maximum Transmission Unit of path
  * RETURNS:
  *     Status of operation
- * NOTES:
- *     IP datagram is larger than PathMTU when this is called
  */
 {
     PIPFRAGMENT_CONTEXT IFC;
@@ -154,6 +150,14 @@ NTSTATUS SendFragments(
 
     TI_DbgPrint(MAX_TRACE, ("Called. IPPacket (0x%X)  NCE (0x%X)  PathMTU (%d).\n",
         IPPacket, NCE, PathMTU));
+
+    if (IPPacket->TotalSize > PathMTU &&
+        (PathMTU < IPPacket->HeaderSize + 8 ||
+         (((PIPv4_HEADER)IPPacket->Header)->FlagsFragOfs & WH2N(IPv4_DF_MASK))))
+    {
+        IPPacket->Free(IPPacket);
+        return STATUS_BUFFER_TOO_SMALL;
+    }
 
     /* Make a smaller buffer if we will only send one fragment */
     GetDataPtr( IPPacket->NdisPacket, IPPacket->Position, &InData, &InSize );
@@ -189,7 +193,7 @@ NTSTATUS SendFragments(
     IFC->Position     = 0;
     IFC->BytesLeft    = IPPacket->TotalSize - IPPacket->HeaderSize;
     IFC->Data         = (PVOID)((ULONG_PTR)IFC->Header + IPPacket->HeaderSize);
-    KeInitializeEvent(&IFC->Event, NotificationEvent, FALSE);
+    KeInitializeEvent(&IFC->Event, SynchronizationEvent, FALSE);
 
     TI_DbgPrint(MID_TRACE,("Copying header from %x to %x (%d)\n",
 			   IPPacket->Header, IFC->Header,

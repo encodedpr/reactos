@@ -341,41 +341,60 @@ NTSTATUS NTAPI ReceiveComplete
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI
-SatisfyPacketRecvRequest( PAFD_FCB FCB, PIRP Irp,
-                         PAFD_STORED_DATAGRAM DatagramRecv,
-                         PUINT TotalBytesCopied ) {
+static VOID
+UpdateDatagramReadiness(PAFD_FCB FCB)
+{
+    if (IsListEmpty(&FCB->DatagramList))
+    {
+        FCB->PollState &= ~AFD_EVENT_RECEIVE;
+        return;
+    }
+
+    /* New polls check PollState on registration. Event selection can be rearmed. */
+    if (!(FCB->PollState & AFD_EVENT_RECEIVE) || FCB->EventSelect)
+    {
+        FCB->PollState |= AFD_EVENT_RECEIVE;
+        FCB->PollStatus[FD_READ_BIT] = STATUS_SUCCESS;
+        PollReeval(FCB->DeviceExt, FCB->FileObject);
+    }
+}
+
+static NTSTATUS
+CopyDatagramToIrp(PAFD_FCB FCB, PIRP Irp, PTRANSPORT_ADDRESS Source,
+                  PVOID Payload, ULONG PayloadLength)
+{
     NTSTATUS Status = STATUS_SUCCESS;
-    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation( Irp );
-    PAFD_RECV_INFO RecvReq =
-    GetLockedData(Irp, IrpSp);
-    UINT i, Count = RecvReq->BufferCount;
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PAFD_RECV_INFO RecvReq = GetLockedData(Irp, IrpSp);
+    UINT i, Copied = 0, Count = RecvReq->BufferCount;
     BOOLEAN ExtraBuffers = CheckUnlockExtraBuffers(FCB, IrpSp);
     PAFD_MAPBUF Map = (PAFD_MAPBUF)(RecvReq->BufferArray + Count +
                                     (ExtraBuffers ? EXTRA_LOCK_BUFFERS : 0));
 
-    *TotalBytesCopied = 0;
     /* recvfrom stores its address and length after all payload buffers. */
     if (ExtraBuffers && Map[Count].Mdl && Map[Count + 1].Mdl)
     {
         PVOID Address = MmGetSystemAddressForMdlSafe(Map[Count].Mdl, NormalPagePriority);
         PINT Length = MmGetSystemAddressForMdlSafe(Map[Count + 1].Mdl, NormalPagePriority);
+        UINT AddressBytes;
+
         if (!Address || !Length)
         {
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto Done;
         }
 
-        UINT AddressBytes = MIN(DatagramRecv->Address->Address->AddressLength + sizeof(USHORT),
-                                RecvReq->BufferArray[Count].len);
-        RtlCopyMemory(Address, &DatagramRecv->Address->Address->AddressType, AddressBytes);
+        AddressBytes = MIN(Source->Address->AddressLength + sizeof(USHORT),
+                           RecvReq->BufferArray[Count].len);
+        RtlCopyMemory(Address, &Source->Address->AddressType, AddressBytes);
         *Length = AddressBytes;
     }
 
-    for (i = 0; i < Count && *TotalBytesCopied < DatagramRecv->Len; ++i)
+    for (i = 0; i < Count && Copied < PayloadLength; ++i)
     {
-        UINT Length = MIN(RecvReq->BufferArray[i].len, DatagramRecv->Len - *TotalBytesCopied);
+        UINT Length = MIN(RecvReq->BufferArray[i].len, PayloadLength - Copied);
         PVOID Data;
+
         if (!Length)
             continue;
 
@@ -385,21 +404,72 @@ SatisfyPacketRecvRequest( PAFD_FCB FCB, PIRP Irp,
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto Done;
         }
-        RtlCopyMemory(Data, (PUCHAR)DatagramRecv->Buffer + *TotalBytesCopied, Length);
-        *TotalBytesCopied += Length;
+        RtlCopyMemory(Data, (PUCHAR)Payload + Copied, Length);
+        Copied += Length;
     }
 
-    if (*TotalBytesCopied != DatagramRecv->Len)
+    if (Copied != PayloadLength)
         Status = STATUS_BUFFER_OVERFLOW;
 
 Done:
-    Irp->IoStatus.Status = Status;
-    Irp->IoStatus.Information = *TotalBytesCopied;
+    Irp->IoStatus.Information = Status == STATUS_INSUFFICIENT_RESOURCES ? 0 : Copied;
+    return Status;
+}
 
-    if (!(RecvReq->TdiFlags & TDI_RECEIVE_PEEK))
+/* The socket lock protects the list while cancellation claims its own IRPs. */
+static PIRP
+TakeDatagramRead(PAFD_FCB FCB, BOOLEAN Direct)
+{
+    PLIST_ENTRY Pending = &FCB->PendingIrpList[FUNCTION_RECV];
+    PLIST_ENTRY Entry;
+
+    for (Entry = Pending->Flink; Entry != Pending; Entry = Entry->Flink)
     {
-        FCB->Recv.Content -= DatagramRecv->Len;
-        ExFreePoolWithTag(DatagramRecv->Address, TAG_AFD_TRANSPORT_ADDRESS);
+        PIRP Irp = CONTAINING_RECORD(Entry, IRP, Tail.Overlay.ListEntry);
+        if (Direct)
+        {
+            PAFD_RECV_INFO RecvReq = GetLockedData(Irp, IoGetCurrentIrpStackLocation(Irp));
+            if (RecvReq->TdiFlags & TDI_RECEIVE_PEEK)
+                break;
+        }
+
+        if (IoSetCancelRoutine(Irp, NULL))
+        {
+            RemoveEntryList(Entry);
+            return Irp;
+        }
+    }
+    return NULL;
+}
+
+static VOID
+CompleteDatagramRead(PAFD_FCB FCB, PIRP Irp, NTSTATUS Status)
+{
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PAFD_RECV_INFO RecvReq = GetLockedData(Irp, IrpSp);
+
+    UnlockBuffers(RecvReq->BufferArray, RecvReq->BufferCount,
+                  CheckUnlockExtraBuffers(FCB, IrpSp));
+    if (Irp->MdlAddress)
+        UnlockRequest(Irp, IrpSp);
+
+    Irp->IoStatus.Status = Status;
+    IoCompleteRequest(Irp, IO_NETWORK_INCREMENT);
+}
+
+static NTSTATUS NTAPI
+SatisfyPacketRecvRequest(PAFD_FCB FCB, PIRP Irp, PAFD_STORED_DATAGRAM DatagramRecv)
+{
+    PAFD_RECV_INFO RecvReq = GetLockedData(Irp, IoGetCurrentIrpStackLocation(Irp));
+    NTSTATUS Status = CopyDatagramToIrp(FCB, Irp, DatagramRecv->Address,
+                                        DatagramRecv->Buffer, DatagramRecv->Len);
+    if ((RecvReq->TdiFlags & TDI_RECEIVE_PEEK) || Status == STATUS_INSUFFICIENT_RESOURCES)
+    {
+        InsertHeadList(&FCB->DatagramList, &DatagramRecv->ListEntry);
+    }
+    else
+    {
+        FCB->Recv.Content -= DatagramRecv->Len ? DatagramRecv->Len : 1;
         ExFreePoolWithTag(DatagramRecv, TAG_AFD_STORED_DATAGRAM);
     }
 
@@ -408,24 +478,28 @@ Done:
     return Status;
 }
 
-/* Called with the socket locked after a receive completes or a queued datagram is read. */
-static VOID
+/* Called with the socket locked. The queue limit can change during a receive. */
+NTSTATUS
 RefillDatagramBuffer(PAFD_FCB FCB)
 {
-    if (FCB->ReceiveIrp.InFlightRequest || FCB->TdiReceiveClosed ||
+    NTSTATUS Status;
+
+    if (!FCB->Recv.Window || !FCB->AddressFile.Object ||
+        FCB->ReceiveIrp.InFlightRequest || FCB->TdiReceiveClosed ||
         FCB->SharedData.State == SOCKET_STATE_CLOSED || FCB->Recv.Content >= FCB->Recv.Size)
     {
-        return;
+        return STATUS_SUCCESS;
     }
 
-    TdiReceiveDatagram(&FCB->ReceiveIrp.InFlightRequest,
-                       FCB->AddressFile.Object,
-                       0,
-                       FCB->Recv.Window,
-                       FCB->Recv.Size,
-                       FCB->AddressFrom,
-                       PacketSocketRecvComplete,
-                       FCB);
+    Status = TdiReceiveDatagram(&FCB->ReceiveIrp.InFlightRequest,
+                                FCB->AddressFile.Object,
+                                0,
+                                FCB->Recv.Window,
+                                FCB->Recv.Size,
+                                FCB->AddressFrom,
+                                PacketSocketRecvComplete,
+                                FCB);
+    return Status == STATUS_PENDING ? STATUS_SUCCESS : Status;
 }
 
 NTSTATUS NTAPI
@@ -448,6 +522,10 @@ AfdConnectedSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     if( !SocketAcquireStateLock( FCB ) ) return LostSocket( Irp );
 
     FCB->EventSelectDisabled &= ~AFD_EVENT_RECEIVE;
+
+    if ((FCB->Flags & AFD_ENDPOINT_CONNECTIONLESS) &&
+        (FCB->SharedData.ReceiveShutdown || FCB->TdiReceiveClosed))
+        return UnlockAndMaybeComplete(FCB, STATUS_END_OF_FILE, Irp, 0);
 
     if( !(FCB->Flags & AFD_ENDPOINT_CONNECTIONLESS) &&
         FCB->SharedData.State != SOCKET_STATE_CONNECTED &&
@@ -480,23 +558,9 @@ AfdConnectedSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
         {
             ListEntry = RemoveHeadList(&FCB->DatagramList);
             DatagramRecv = CONTAINING_RECORD(ListEntry, AFD_STORED_DATAGRAM, ListEntry);
-            Status = SatisfyPacketRecvRequest(FCB, Irp, DatagramRecv,
-                                              (PUINT)&Irp->IoStatus.Information);
+            Status = SatisfyPacketRecvRequest(FCB, Irp, DatagramRecv);
 
-            if (RecvReq->TdiFlags & TDI_RECEIVE_PEEK)
-            {
-                InsertHeadList(&FCB->DatagramList,
-                               &DatagramRecv->ListEntry);
-            }
-
-            if (!IsListEmpty(&FCB->DatagramList))
-            {
-                FCB->PollState |= AFD_EVENT_RECEIVE;
-                FCB->PollStatus[FD_READ_BIT] = STATUS_SUCCESS;
-                PollReeval( FCB->DeviceExt, FCB->FileObject );
-            }
-            else
-                FCB->PollState &= ~AFD_EVENT_RECEIVE;
+            UpdateDatagramReadiness(FCB);
 
             RefillDatagramBuffer(FCB);
             UnlockBuffers(RecvReq->BufferArray, RecvReq->BufferCount, FALSE);
@@ -551,6 +615,109 @@ AfdConnectedSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     return Status;
 }
 
+static NTSTATUS
+QueueDatagram(PAFD_FCB FCB, PTRANSPORT_ADDRESS Address, PVOID Data, ULONG Length)
+{
+    PLIST_ENTRY ListEntry;
+    PAFD_STORED_DATAGRAM DatagramRecv;
+    PIRP NextIrp = NULL;
+    NTSTATUS Status;
+    UINT AddressSize = TaLengthOfTransportAddress(Address);
+    SIZE_T Offset;
+
+    if (!AddressSize || Length > MAXUSHORT)
+        return STATUS_INVALID_PARAMETER;
+
+    /* Peeks and failed mappings need a persistent copy. Never bypass older data. */
+    if (IsListEmpty(&FCB->DatagramList) && (NextIrp = TakeDatagramRead(FCB, TRUE)))
+    {
+        Status = CopyDatagramToIrp(FCB, NextIrp, Address, Data, Length);
+        if (Status != STATUS_INSUFFICIENT_RESOURCES)
+        {
+            UpdateDatagramReadiness(FCB);
+            CompleteDatagramRead(FCB, NextIrp, Status);
+            return STATUS_SUCCESS;
+        }
+    }
+
+    /* The source address shares the queued payload's lifetime, including peeks. */
+    Offset = FIELD_OFFSET(AFD_STORED_DATAGRAM, Buffer) + ALIGN_UP_BY(Length, sizeof(ULONG));
+    DatagramRecv = ExAllocatePoolWithTag(NonPagedPool, Offset + AddressSize,
+                                         TAG_AFD_STORED_DATAGRAM);
+    if (!DatagramRecv)
+    {
+        if (NextIrp)
+            CompleteDatagramRead(FCB, NextIrp, STATUS_INSUFFICIENT_RESOURCES);
+        return STATUS_NO_MEMORY;
+    }
+
+    DatagramRecv->Address = (PTRANSPORT_ADDRESS)((PUCHAR)DatagramRecv + Offset);
+    RtlCopyMemory(DatagramRecv->Address, Address, AddressSize);
+    DatagramRecv->Len = Length;
+    if (Length)
+        RtlCopyMemory(DatagramRecv->Buffer, Data, Length);
+
+    /* FIONREAD counts an empty message as one byte until it is consumed. */
+    FCB->Recv.Content += Length ? Length : 1;
+    InsertTailList(&FCB->DatagramList, &DatagramRecv->ListEntry);
+
+    /* Publish the borrowed packet before a failed read can reenter AFD. */
+    if (NextIrp)
+        CompleteDatagramRead(FCB, NextIrp, STATUS_INSUFFICIENT_RESOURCES);
+
+    while (!IsListEmpty(&FCB->DatagramList) && (NextIrp = TakeDatagramRead(FCB, FALSE)))
+    {
+        ListEntry = RemoveHeadList(&FCB->DatagramList);
+        DatagramRecv = CONTAINING_RECORD(ListEntry, AFD_STORED_DATAGRAM, ListEntry);
+        Status = SatisfyPacketRecvRequest(FCB, NextIrp, DatagramRecv);
+        CompleteDatagramRead(FCB, NextIrp, Status);
+    }
+
+    UpdateDatagramReadiness(FCB);
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI
+AfdReceiveDatagram(PVOID Context, LONG AddressLength, PVOID Address, LONG OptionsLength,
+                   PVOID Options, ULONG Flags, ULONG Indicated, ULONG Available,
+                   PULONG Taken, PVOID Data, PIRP *Request)
+{
+    PAFD_FCB FCB = Context;
+    PTA_IP_ADDRESS Source = Address;
+    NTSTATUS Status = STATUS_DATA_NOT_ACCEPTED;
+
+    UNREFERENCED_PARAMETER(OptionsLength);
+    UNREFERENCED_PARAMETER(Options);
+    *Taken = 0;
+    if (Request)
+        *Request = NULL;
+
+    if (KeGetCurrentIrql() > APC_LEVEL || !(Flags & TDI_RECEIVE_ENTIRE_MESSAGE) ||
+        Indicated != Available || Available > MAXUSHORT || (!Data && Available) ||
+        !Source || AddressLength != sizeof(*Source) || Source->TAAddressCount != 1 ||
+        Source->Address->AddressType != TDI_ADDRESS_TYPE_IP ||
+        Source->Address->AddressLength != TDI_ADDRESS_LENGTH_IP)
+    {
+        return STATUS_DATA_NOT_ACCEPTED;
+    }
+
+    if (!SocketAcquireStateLock(FCB))
+        return STATUS_DATA_NOT_ACCEPTED;
+
+    if (!FCB->TdiReceiveClosed && FCB->SharedData.State != SOCKET_STATE_CLOSED &&
+        FCB->SharedData.State != SOCKET_STATE_CREATED &&
+        FCB->Recv.Content < FCB->Recv.Size)
+    {
+        Status = QueueDatagram(FCB, Address, Data, Available);
+        if (NT_SUCCESS(Status))
+            *Taken = Available;
+    }
+
+    SocketStateUnlock(FCB);
+    return Status;
+}
+
 NTSTATUS NTAPI
 PacketSocketRecvComplete(
         PDEVICE_OBJECT DeviceObject,
@@ -560,11 +727,8 @@ PacketSocketRecvComplete(
     PAFD_FCB FCB = Context;
     PIRP NextIrp;
     PIO_STACK_LOCATION NextIrpSp;
-    PLIST_ENTRY ListEntry;
     PAFD_RECV_INFO RecvReq;
-    PAFD_STORED_DATAGRAM DatagramRecv;
-    UINT DGSize = Irp->IoStatus.Information + sizeof( AFD_STORED_DATAGRAM );
-    PLIST_ENTRY NextIrpEntry, DatagramRecvEntry;
+    PLIST_ENTRY NextIrpEntry;
 
     UNREFERENCED_PARAMETER(DeviceObject);
 
@@ -591,14 +755,6 @@ PacketSocketRecvComplete(
             IoCompleteRequest( NextIrp, IO_NETWORK_INCREMENT );
         }
 
-        /* Free all items on the datagram list */
-        while( !IsListEmpty( &FCB->DatagramList ) ) {
-               DatagramRecvEntry = RemoveHeadList(&FCB->DatagramList);
-               DatagramRecv = CONTAINING_RECORD(DatagramRecvEntry, AFD_STORED_DATAGRAM, ListEntry);
-               ExFreePoolWithTag(DatagramRecv->Address, TAG_AFD_TRANSPORT_ADDRESS);
-               ExFreePoolWithTag(DatagramRecv, TAG_AFD_STORED_DATAGRAM);
-        }
-
         SocketStateUnlock( FCB );
         return STATUS_FILE_CLOSED;
     }
@@ -615,87 +771,11 @@ PacketSocketRecvComplete(
         return STATUS_FILE_CLOSED;
     }
 
-    DatagramRecv = ExAllocatePoolWithTag(NonPagedPool,
-                                         DGSize,
-                                         TAG_AFD_STORED_DATAGRAM);
-
-    if( DatagramRecv ) {
-        DatagramRecv->Len = Irp->IoStatus.Information;
-        RtlCopyMemory( DatagramRecv->Buffer, FCB->Recv.Window,
-                       DatagramRecv->Len );
-        AFD_DbgPrint(MID_TRACE,("Received (A %p)\n",
-                                FCB->AddressFrom->RemoteAddress));
-        DatagramRecv->Address =
-            TaCopyTransportAddress( FCB->AddressFrom->RemoteAddress );
-
-        if( !DatagramRecv->Address ) Status = STATUS_NO_MEMORY;
-
-    } else Status = STATUS_NO_MEMORY;
-
-    if( !NT_SUCCESS( Status ) ) {
-
-        if (DatagramRecv)
-        {
-            ExFreePoolWithTag(DatagramRecv, TAG_AFD_STORED_DATAGRAM);
-        }
-
-        SocketStateUnlock( FCB );
-        return Status;
-    } else {
-        FCB->Recv.Content += DatagramRecv->Len;
-        InsertTailList( &FCB->DatagramList, &DatagramRecv->ListEntry );
-    }
-
-    /* Satisfy as many requests as we can */
-
-    while( !IsListEmpty( &FCB->DatagramList ) &&
-           !IsListEmpty( &FCB->PendingIrpList[FUNCTION_RECV] ) ) {
-        AFD_DbgPrint(MID_TRACE,("Looping trying to satisfy request\n"));
-        ListEntry = RemoveHeadList( &FCB->DatagramList );
-        DatagramRecv = CONTAINING_RECORD( ListEntry, AFD_STORED_DATAGRAM,
-                                          ListEntry );
-        ListEntry = RemoveHeadList( &FCB->PendingIrpList[FUNCTION_RECV] );
-        NextIrp = CONTAINING_RECORD( ListEntry, IRP, Tail.Overlay.ListEntry );
-        NextIrpSp = IoGetCurrentIrpStackLocation( NextIrp );
-        RecvReq = GetLockedData(NextIrp, NextIrpSp);
-
-        AFD_DbgPrint(MID_TRACE,("RecvReq: %p, DatagramRecv: %p\n",
-                                RecvReq, DatagramRecv));
-
-        AFD_DbgPrint(MID_TRACE,("Satisfying\n"));
-        Status = SatisfyPacketRecvRequest
-        ( FCB, NextIrp, DatagramRecv,
-         (PUINT)&NextIrp->IoStatus.Information );
-
-        if (RecvReq->TdiFlags & TDI_RECEIVE_PEEK)
-        {
-            InsertHeadList(&FCB->DatagramList,
-                           &DatagramRecv->ListEntry);
-        }
-
-        AFD_DbgPrint(MID_TRACE,("Unlocking\n"));
-        UnlockBuffers( RecvReq->BufferArray, RecvReq->BufferCount, CheckUnlockExtraBuffers(FCB, NextIrpSp) );
-        if ( NextIrp->MdlAddress ) UnlockRequest( NextIrp, IoGetCurrentIrpStackLocation( NextIrp ) );
-
-        AFD_DbgPrint(MID_TRACE,("Completing\n"));
-        (void)IoSetCancelRoutine(NextIrp, NULL);
-        NextIrp->IoStatus.Status = Status;
-
-        IoCompleteRequest( NextIrp, IO_NETWORK_INCREMENT );
-    }
-
-    if( !IsListEmpty( &FCB->DatagramList ) && IsListEmpty(&FCB->PendingIrpList[FUNCTION_RECV]) ) {
-        AFD_DbgPrint(MID_TRACE,("Signalling\n"));
-        FCB->PollState |= AFD_EVENT_RECEIVE;
-        FCB->PollStatus[FD_READ_BIT] = STATUS_SUCCESS;
-        PollReeval( FCB->DeviceExt, FCB->FileObject );
-    } else
-        FCB->PollState &= ~AFD_EVENT_RECEIVE;
-
+    Status = QueueDatagram(FCB, FCB->AddressFrom->RemoteAddress,
+                           FCB->Recv.Window, Irp->IoStatus.Information);
     RefillDatagramBuffer(FCB);
-    SocketStateUnlock( FCB );
-
-    return STATUS_SUCCESS;
+    SocketStateUnlock(FCB);
+    return Status;
 }
 
 NTSTATUS NTAPI
@@ -724,6 +804,9 @@ AfdPacketSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
         return UnlockAndMaybeComplete(FCB, STATUS_INVALID_PARAMETER, Irp, 0);
     }
 
+    if (FCB->SharedData.ReceiveShutdown)
+        return UnlockAndMaybeComplete(FCB, STATUS_END_OF_FILE, Irp, 0);
+
     if (FCB->TdiReceiveClosed)
     {
         AFD_DbgPrint(MIN_TRACE,("Receive closed\n"));
@@ -749,23 +832,9 @@ AfdPacketSocketReadData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     {
         ListEntry = RemoveHeadList(&FCB->DatagramList);
         DatagramRecv = CONTAINING_RECORD(ListEntry, AFD_STORED_DATAGRAM, ListEntry);
-        Status = SatisfyPacketRecvRequest(FCB, Irp, DatagramRecv,
-                                          (PUINT)&Irp->IoStatus.Information);
+        Status = SatisfyPacketRecvRequest(FCB, Irp, DatagramRecv);
 
-        if (RecvReq->TdiFlags & TDI_RECEIVE_PEEK)
-        {
-            InsertHeadList(&FCB->DatagramList,
-                           &DatagramRecv->ListEntry);
-        }
-
-        if (!IsListEmpty(&FCB->DatagramList))
-        {
-            FCB->PollState |= AFD_EVENT_RECEIVE;
-            FCB->PollStatus[FD_READ_BIT] = STATUS_SUCCESS;
-            PollReeval( FCB->DeviceExt, FCB->FileObject );
-        }
-        else
-            FCB->PollState &= ~AFD_EVENT_RECEIVE;
+        UpdateDatagramReadiness(FCB);
 
         RefillDatagramBuffer(FCB);
         UnlockBuffers(RecvReq->BufferArray, RecvReq->BufferCount, TRUE);

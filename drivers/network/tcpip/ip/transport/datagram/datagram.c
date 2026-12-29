@@ -48,6 +48,59 @@ BOOLEAN DGRemoveIRP(
     return Found;
 }
 
+static VOID
+DGSetSourceAddress(PTA_IP_ADDRESS Address, PIP_ADDRESS SrcAddress, USHORT SrcPort)
+{
+    Address->TAAddressCount = 1;
+    Address->Address->AddressType = TDI_ADDRESS_TYPE_IP;
+    Address->Address->AddressLength = TDI_ADDRESS_LENGTH_IP;
+    Address->Address->Address->sin_port = SrcPort;
+    Address->Address->Address->in_addr = SrcAddress->Address.IPv4Address;
+    RtlZeroMemory(Address->Address->Address->sin_zero, 8);
+}
+
+/* Called with the address locked. Each shared open has its own receive queue. */
+static VOID
+DGIndicateUdp(PADDRESS_FILE AddrFile, PIP_ADDRESS SrcAddress, USHORT SrcPort,
+              PIP_PACKET Packet, UINT DataSize)
+{
+    PLIST_ENTRY Entry = AddrFile->DatagramHandlers.Flink;
+    TA_IP_ADDRESS Address;
+    /* UDPIsBroadcastAddress excludes loopback for transmit-side replication. */
+    BOOLEAN FanOut = AddrFile->Sharers > 1 &&
+                     (AddrIsEqualIPv4(&Packet->DstAddr, LOOPBACK_BCASTADDR_IPv4) ||
+                      IP_MULTICAST(DN2H(Packet->DstAddr.Address.IPv4Address)) ||
+                      UDPIsBroadcastAddress(&Packet->DstAddr));
+    ULONG OptionsSize = Packet->HeaderSize > sizeof(IPv4_HEADER) ?
+                        Packet->HeaderSize - sizeof(IPv4_HEADER) : 0;
+    PVOID Options = OptionsSize ? (PUCHAR)Packet->Header + sizeof(IPv4_HEADER) : NULL;
+
+    DGSetSourceAddress(&Address, SrcAddress, SrcPort);
+    while (Entry != &AddrFile->DatagramHandlers)
+    {
+        PTRANSPORT_CONTEXT Open = CONTAINING_RECORD(Entry, TRANSPORT_CONTEXT, DatagramEntry);
+        PTDI_IND_RECEIVE_DATAGRAM Handler = Open->DatagramHandler;
+        ULONG Taken = 0;
+
+        if (!Handler || !ExAcquireRundownProtection(&Open->DatagramRundown))
+        {
+            Entry = Entry->Flink;
+            continue;
+        }
+
+        UnlockObject(AddrFile);
+        Handler(Open->DatagramContext, sizeof(Address), &Address, OptionsSize, Options,
+                TDI_RECEIVE_ENTIRE_MESSAGE, DataSize, DataSize, &Taken, Packet->Data, NULL);
+        LockObject(AddrFile);
+
+        /* Unregister keeps this entry linked until the last callback returns. */
+        Entry = Entry->Flink;
+        ExReleaseRundownProtection(&Open->DatagramRundown);
+        if (!FanOut)
+            break;
+    }
+}
+
 VOID
 DGDeliverData(
     PADDRESS_FILE AddrFile,
@@ -131,12 +184,7 @@ DGDeliverData(
                      MIN(Current->BufferSize, DataSize));
 
                 RTAIPAddress = (PTA_IP_ADDRESS)Current->ReturnInfo->RemoteAddress;
-                RTAIPAddress->TAAddressCount = 1;
-                RTAIPAddress->Address->AddressType = TDI_ADDRESS_TYPE_IP;
-                RTAIPAddress->Address->AddressLength = TDI_ADDRESS_LENGTH_IP;
-                RTAIPAddress->Address->Address->sin_port = SrcPort;
-                RTAIPAddress->Address->Address->in_addr = SrcAddress->Address.IPv4Address;
-                RtlZeroMemory(RTAIPAddress->Address->Address->sin_zero, 8);
+                DGSetSourceAddress(RTAIPAddress, SrcAddress, SrcPort);
 
                 TI_DbgPrint(MAX_TRACE, ("(A: %08x) Addr %08x Port %04x\n",
                             RTAIPAddress,
@@ -153,9 +201,21 @@ DGDeliverData(
 
                 LockObject(AddrFile);
                 DereferenceObject(AddrFile);
+                /* Completion can enqueue another receive for the same socket. */
+                if (AddrFile->Protocol == IPPROTO_UDP)
+                    break;
             }
         }
 
+        UnlockObject(AddrFile);
+    }
+    else if (AddrFile->Protocol == IPPROTO_UDP)
+    {
+        if (AddrIsEqual(DstAddress, &AddrFile->Address) ||
+            AddrIsUnspecified(&AddrFile->Address) || AddrIsUnspecified(DstAddress))
+        {
+            DGIndicateUdp(AddrFile, SrcAddress, SrcPort, IPPacket, DataSize);
+        }
         UnlockObject(AddrFile);
     }
     else if (AddrFile->RegisteredReceiveDatagramHandler)

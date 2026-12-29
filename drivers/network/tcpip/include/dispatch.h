@@ -47,6 +47,8 @@ NTSTATUS DispTdiSend(
 NTSTATUS DispTdiSendDatagram(
     PIRP Irp);
 
+VOID DispRemoveDatagramHandler(PTRANSPORT_CONTEXT Context);
+
 NTSTATUS DispTdiSetEventHandler(
     PIRP Irp);
 

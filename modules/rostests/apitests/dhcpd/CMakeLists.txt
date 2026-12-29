@@ -1,0 +1,7 @@
+set(DHCPD_DIR ${REACTOS_SOURCE_DIR}/base/services/dhcpd)
+add_executable(dhcpd_apitest Lease.c testlist.c ${DHCPD_DIR}/lease.c)
+target_include_directories(dhcpd_apitest PRIVATE ${DHCPD_DIR})
+target_link_libraries(dhcpd_apitest wine)
+set_module_type(dhcpd_apitest win32cui)
+add_importlibs(dhcpd_apitest ws2_32 msvcrt kernel32 ntdll)
+add_rostests_file(TARGET dhcpd_apitest)

@@ -10,6 +10,9 @@
 
 #include <debug.h>
 
+/* The hardware frame limit includes space for a VLAN tag and FCS. */
+#define E1000_MTU 1500
+
 static const NDIS_OID SupportedOidList[] =
 {
     OID_GEN_SUPPORTED_LIST,
@@ -125,7 +128,7 @@ MiniportQueryInformation(
     case OID_GEN_CURRENT_LOOKAHEAD:
     case OID_GEN_MAXIMUM_LOOKAHEAD:
     case OID_GEN_MAXIMUM_FRAME_SIZE:
-        GenericInfo.Ulong = MAXIMUM_FRAME_SIZE - sizeof(ETH_HEADER);
+        GenericInfo.Ulong = E1000_MTU;
         break;
 
     case OID_802_3_MULTICAST_LIST:
@@ -177,7 +180,7 @@ MiniportQueryInformation(
     }
 
     case OID_GEN_MAXIMUM_TOTAL_SIZE:
-        GenericInfo.Ulong = MAXIMUM_FRAME_SIZE;
+        GenericInfo.Ulong = E1000_MTU + sizeof(ETH_HEADER);
         break;
 
     case OID_GEN_MAXIMUM_SEND_PACKETS:
@@ -348,7 +351,7 @@ MiniportSetInformation(
 
         NdisMoveMemory(&genericUlong, InformationBuffer, sizeof(ULONG));
 
-        if (genericUlong > MAXIMUM_FRAME_SIZE - sizeof(ETH_HEADER))
+        if (genericUlong > E1000_MTU)
         {
             status = NDIS_STATUS_INVALID_DATA;
         }

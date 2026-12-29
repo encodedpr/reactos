@@ -260,7 +260,6 @@ static NTSTATUS NTAPI SendComplete
 typedef struct _AFD_DATAGRAM_SEND
 {
     PAFD_FCB Fcb;
-    BOOLEAN Gathered;
     TDI_CONNECTION_INFORMATION Target;
     /* The transport address and optional gathered payload follow Target. */
 } AFD_DATAGRAM_SEND, *PAFD_DATAGRAM_SEND;
@@ -310,8 +309,8 @@ PacketSocketSendComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 
     UNREFERENCED_PARAMETER(DeviceObject);
 
-    /* TDI locked the gathered bytes inside Send. Release its MDL before the pool. */
-    if (Send->Gathered && Irp->MdlAddress)
+    /* Release the transport MDL before freeing any gathered data it describes. */
+    if (Irp->MdlAddress)
     {
         MmUnlockPages(Irp->MdlAddress);
         IoFreeMdl(Irp->MdlAddress);
@@ -332,10 +331,11 @@ PacketSocketSend(PAFD_FCB FCB, PIRP Irp, PAFD_SEND_INFO Request, KPROCESSOR_MODE
     PAFD_DATAGRAM_SEND Send = NULL;
     UINT Count = Request->BufferCount, i, Length = 0, Limit = MAXUSHORT;
     UINT AddressSize = TaLengthOfTransportAddressByType(AddressType);
+    USHORT AddressLength;
     PAFD_WSABUF Buffers;
     PAFD_MAPBUF Map;
     PCHAR Data;
-    PIRP TransportIrp;
+    PIRP TransportIrp = NULL;
     NTSTATUS Status;
 
     if (!AddressSize)
@@ -368,7 +368,6 @@ PacketSocketSend(PAFD_FCB FCB, PIRP Irp, PAFD_SEND_INFO Request, KPROCESSOR_MODE
         goto Failed;
     }
     Send->Fcb = FCB;
-    Send->Gathered = Count > 1;
     Status = TdiBuildNullConnectionInfoInPlace(&Send->Target, AddressType);
     if (!NT_SUCCESS(Status))
         goto Failed;
@@ -376,17 +375,19 @@ PacketSocketSend(PAFD_FCB FCB, PIRP Irp, PAFD_SEND_INFO Request, KPROCESSOR_MODE
     if (!NT_SUCCESS(Status))
         goto Failed;
     Address = Send->Target.RemoteAddress;
+    AddressLength = (USHORT)TdiAddressSizeFromType(AddressType);
     if (Address->TAAddressCount != 1 ||
         Address->Address[0].AddressType != AddressType ||
-        Address->Address[0].AddressLength !=
-            AddressSize - FIELD_OFFSET(TRANSPORT_ADDRESS, Address[0].Address))
+        Address->Address[0].AddressLength < AddressLength)
     {
         Status = STATUS_INVALID_PARAMETER;
         goto Failed;
     }
+    /* A padded sockaddr may be larger than the transport address copied above. */
+    Address->Address[0].AddressLength = AddressLength;
 
     Data = Buffers[0].buf;
-    if (Send->Gathered)
+    if (Count > 1)
     {
         UINT Offset = 0;
 
@@ -423,12 +424,12 @@ PacketSocketSend(PAFD_FCB FCB, PIRP Irp, PAFD_SEND_INFO Request, KPROCESSOR_MODE
     FCB->PollState &= ~AFD_EVENT_SEND;
     Status = TdiSendDatagram(&TransportIrp, FCB->AddressFile.Object, Data, Length,
                              &Send->Target, PacketSocketSendComplete, Send);
-    if (Status != STATUS_PENDING)
-    {
+    /* A submitted IRP owns completion, even when the transport completes inline. */
+    if (!TransportIrp)
         FinishPacketSend(Send, Status, Length);
-        ObDereferenceObject(FCB->FileObject);
-    }
     SocketStateUnlock(FCB);
+    if (!TransportIrp)
+        ObDereferenceObject(FCB->FileObject);
     return STATUS_PENDING;
 
 Failed:
@@ -459,15 +460,21 @@ AfdConnectedSocketWriteData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
     if (FCB->Flags & AFD_ENDPOINT_CONNECTIONLESS)
     {
-        if (FCB->SharedData.State != SOCKET_STATE_BOUND || !FCB->RemoteAddress)
+        PTRANSPORT_ADDRESS Peer = FCB->RemoteAddress;
+
+        if (FCB->SharedData.State != SOCKET_STATE_BOUND || !Peer ||
+            TaLengthOfTransportAddress(Peer) <
+                TaLengthOfTransportAddressByType(Peer->Address[0].AddressType))
+        {
             return UnlockAndMaybeComplete(FCB, STATUS_INVALID_PARAMETER, Irp, 0);
+        }
 
         SendReq = LockRequest(Irp, IrpSp, FALSE, &LockMode);
         if (!SendReq)
             return UnlockAndMaybeComplete(FCB, STATUS_NO_MEMORY, Irp, 0);
 
-        return PacketSocketSend(FCB, Irp, SendReq, LockMode, FCB->RemoteAddress,
-                                FCB->RemoteAddress->Address[0].AddressType);
+        return PacketSocketSend(FCB, Irp, SendReq, LockMode, Peer,
+                                Peer->Address[0].AddressType);
     }
 
     if (FCB->PollState & AFD_EVENT_CLOSE)
@@ -625,6 +632,7 @@ AfdPacketSocketWriteData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     NTSTATUS Status = STATUS_SUCCESS;
     PTRANSPORT_ADDRESS Address;
     USHORT AddressType;
+    ULONG AddressSize;
     PFILE_OBJECT FileObject = IrpSp->FileObject;
     PAFD_FCB FCB = FileObject->FsContext;
     PAFD_SEND_INFO_UDP SendReq;
@@ -665,11 +673,11 @@ AfdPacketSocketWriteData(PDEVICE_OBJECT DeviceObject, PIRP Irp,
         if (LockMode == UserMode)
             ProbeForRead(Address, FIELD_OFFSET(TRANSPORT_ADDRESS, Address[0].Address), 1);
         AddressType = Address->Address[0].AddressType;
-        if (TaLengthOfTransportAddressByType(AddressType) >
-            (ULONG)SendReq->TdiConnection.RemoteAddressLength)
+        AddressSize = TaLengthOfTransportAddressByType(AddressType);
+        if (!AddressSize || AddressSize > (ULONG)SendReq->TdiConnection.RemoteAddressLength)
             _SEH2_YIELD(return UnlockAndMaybeComplete(FCB, STATUS_INVALID_PARAMETER, Irp, 0));
         if (LockMode == UserMode)
-            ProbeForRead(Address, TaLengthOfTransportAddressByType(AddressType), 1);
+            ProbeForRead(Address, AddressSize, 1);
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {
