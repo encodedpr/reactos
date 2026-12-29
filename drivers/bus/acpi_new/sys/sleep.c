@@ -7,6 +7,7 @@
 
 #include <uacpint.h>
 #include <uacpi/registers.h>
+#include <uacpi/internal/event.h>
 #include <uacpi/acpi.h>
 #include <uacpi/kernel_api.h>
 #define NDEBUG
@@ -117,7 +118,7 @@ UacpiNtPrepareForSleep(
          */
         uacpi_write_register_field(UACPI_REGISTER_FIELD_WAK_STS, ACPI_PM1_STS_CLEAR);
         uacpi_disable_all_gpes();
-        UacpiNtClearAllEvents();
+        uacpi_clear_all_events();
 
         /* Devices that cannot wake from this depth stay masked until resume */
         UacpiNtWakeSuspendShallow(SystemState);
