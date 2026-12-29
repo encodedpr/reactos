@@ -209,3 +209,8 @@ if (STACK_PROTECTOR)
     target_link_libraries(libmsvcrt INTERFACE gcc_ssp_msvcrt)
     target_link_libraries(libmsvcrt INTERFACE libkernel32) # For OutputDebugStringA
 endif()
+
+if(ARCH STREQUAL "i386")
+    target_sources(msvcrt PRIVATE ${REACTOS_SOURCE_DIR}/sdk/lib/crt/math/i386/matherr.c)
+    target_include_directories(msvcrt PRIVATE ${REACTOS_SOURCE_DIR}/sdk/lib/crt/include)
+endif()

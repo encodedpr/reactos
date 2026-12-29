@@ -41,8 +41,9 @@ __asm__(
     "\t.seh_pushreg %r14\n"
     "\tpush %r15\n"
     "\t.seh_pushreg %r15\n"
-    "\tsub $40, %rsp\n"
-    "\t.seh_stackalloc 40\n"
+    /* 32 argument slots for calls from the funclet, plus alignment. */
+    "\tsub $264, %rsp\n"
+    "\t.seh_stackalloc 264\n"
     "\t.seh_endprologue\n"
     /* rdx is the original stack pointer, fix it up to be the frame pointer */
     "\tsub %rax, %rdx\n"
@@ -52,7 +53,7 @@ __asm__(
     "\tjmp *%r8\n"
     "__seh2_global_filter_func_exit:\n"
     "\t.p2align 4\n"
-    "\tadd $40, %rsp\n"
+    "\tadd $264, %rsp\n"
     "\tpop %r15\n"
     "\tpop %r14\n"
     "\tpop %r13\n"
@@ -83,12 +84,27 @@ __asm__(
             : __seh2$$begin_try__,                                                  \
               __seh2$$end_try__,                                                    \
               __seh2$$filter__,                                                     \
-              __seh2$$begin_except__);                                              \
+              __seh2$$begin_except__,                                               \
+              __seh2$$cleanup__);                                                   \
     /* Call our home-made pragma */                                                 \
     EMIT_PRAGMA(Type,Line)
 
 #define _SEH3$_EMIT_DEFS_AND_PRAGMA_(Line, Type) _SEH3$_EMIT_DEFS_AND_PRAGMA__(Line, Type)
 #define _SEH3$_EMIT_DEFS_AND_PRAGMA(Type) _SEH3$_EMIT_DEFS_AND_PRAGMA_(__LINE__, Type)
+
+/* GCC runs this cleanup on a return or goto out of a try body. Normal
+ * fallthrough and __leave disarm it before the inline finally runs. */
+struct _SEH2_SCOPE
+{
+    void *Handler;
+    void *Frame;
+};
+
+static __inline__ void __seh2_cleanup(struct _SEH2_SCOPE *scope)
+{
+    if (scope->Handler)
+        ((void (*)(int, void *))scope->Handler)(1, scope->Frame);
+}
 
 #define _SEH2_TRY                                                                   \
 {                                                                                   \
@@ -96,19 +112,20 @@ __asm__(
     __label__ __seh2$$begin_except__;                                               \
     __label__ __seh2$$begin_try__;                                                  \
     __label__ __seh2$$end_try__;                                                    \
-    /*                                                                              \
-     * We close the current SEH block for this function and install our own.        \
-     * At this point GCC emitted its prologue, and if it saves more                 \
-     * registers, the relevant instruction will be valid for our scope as well.     \
-     * We also count the number of try blocks at assembly level                     \
-     * to properly set the handler data when we're done.                            \
-     */                                                                             \
+    __label__ __seh2$$cleanup__;                                                    \
+    /* An exception in a funclet can resume here on the trampoline stack. */        \
+    void *volatile __seh2$$rsp__;                                                   \
+    __asm__ __volatile__("mov %%rsp, %0" : "=m"(__seh2$$rsp__));                    \
 __seh2$$begin_try__:                                                                \
     {                                                                               \
-        __label__ __seh2$$leave_scope__;
+        __label__ __seh2$$leave_scope__;                                            \
+        struct _SEH2_SCOPE __seh2$$scope__ __attribute__((cleanup(__seh2_cleanup))) =\
+            { &&__seh2$$cleanup__, __builtin_frame_address(0) };                    \
+        __asm__ __volatile__ goto("" : : : : __seh2$$leave_scope__);
 
 #define _SEH2_EXCEPT(...)                                                                       \
 __seh2$$leave_scope__: __MINGW_ATTRIB_UNUSED;                                                   \
+        __seh2$$scope__.Handler = 0;                                                            \
     }                                                                                           \
 __seh2$$end_try__:(void)0;                                                                      \
     /* Call our home-made pragma */                                                             \
@@ -116,12 +133,15 @@ __seh2$$end_try__:(void)0;                                                      
     if (0)                                                                                      \
     {                                                                                           \
         __label__ __seh2$$leave_scope__;                                                        \
-        long __MINGW_ATTRIB_UNUSED __seh2$$exception_code__;                                    \
+        /* The unwind restores registers between the filter and the handler. */                 \
+        volatile long __MINGW_ATTRIB_UNUSED __seh2$$exception_code__;                           \
         /* Add our handlers to the list */                                                      \
         if (0)                                                                                  \
         {                                                                                       \
             /* Jump to the global filter. Tell it where the filter funclet lies */              \
             __label__ __seh2$$filter_funclet__;                                                 \
+            __seh2$$cleanup__:                                                                  \
+            __asm__ __volatile__("ret"); /* No finally on an except scope. */                   \
             __seh2$$filter__:                                                                   \
             __asm__ __volatile__ goto(                                                          \
                 "\tleaq %l1(%%rip), %%r8\n"                                                     \
@@ -154,10 +174,12 @@ __seh2$$end_try__:(void)0;                                                      
         {                                                                                       \
             __seh2$$abnormal_termination__ = 0                                                  \
         };                                                                                      \
-        __seh2$$begin_except__:
+        __seh2$$begin_except__:                                                                 \
+        __asm__ __volatile__("mov %0, %%rsp" : : "m"(__seh2$$rsp__) : "memory");
 
 #define _SEH2_FINALLY                                                                       \
 __seh2$$leave_scope__: __MINGW_ATTRIB_UNUSED;                                               \
+        __seh2$$scope__.Handler = 0;                                                        \
     }                                                                                       \
 __seh2$$end_try__:                                                                          \
 __seh2$$begin_except__: __MINGW_ATTRIB_UNUSED;                                              \
@@ -174,6 +196,7 @@ __seh2$$begin_except__: __MINGW_ATTRIB_UNUSED;                                  
         {                                                                                   \
             /* Jump to the global trampoline. Tell it where the unwind code really lies */  \
             __seh2$$filter__: __MINGW_ATTRIB_UNUSED;                                        \
+            __seh2$$cleanup__:                                                              \
             __seh2$$finally__: __MINGW_ATTRIB_UNUSED;                                       \
             __asm__ __volatile__ goto(                                                      \
                 "\t\n"                                                                      \

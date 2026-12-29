@@ -122,6 +122,13 @@ int CDECL _matherr(struct _exception *e)
 }
 
 
+#ifdef _M_IX86
+int CDECL __acrt_invoke_user_matherr(struct _exception *exception)
+{
+    return MSVCRT_default_matherr_func && MSVCRT_default_matherr_func(exception);
+}
+#endif
+
 double math_error(int type, const char *name, double arg1, double arg2, double retval)
 {
     struct _exception exception = {type, (char *)name, arg1, arg2, retval};
@@ -379,9 +386,24 @@ double CDECL MSVCRT_asin( double x )
 #if _MSVCR_VER == 0  /* other versions call atan() directly */
 double CDECL MSVCRT_atan( double x )
 {
-    if (isnan(x)) return math_error(_DOMAIN, "atan", x, 0, x);
+    if (isnan(x)) return math_error(_DOMAIN, "atan", x, 0, x + x);
+#ifdef _M_AMD64
+    if (!isfinite(x)) return x < 0 ? -1.5707963267948966 : 1.5707963267948966;
+#endif
     return atan( x );
 }
+
+#ifdef _M_AMD64
+double CDECL MSVCRT_atan2(double y, double x)
+{
+    if (!isfinite(x) && !isfinite(y) && !isnan(x) && !isnan(y))
+    {
+        double angle = x < 0 ? 2.356194490192345 : 0.7853981633974483;
+        return y < 0 ? -angle : angle;
+    }
+    return atan2(y, x);
+}
+#endif
 #endif
 
 /*********************************************************************
@@ -843,8 +865,8 @@ static void _setfp( unsigned int *cw, unsigned int cw_mask,
         unsigned int *sw, unsigned int sw_mask )
 {
 #if (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)) && defined(__i386__)
-    unsigned long oldcw = 0, newcw = 0;
-    unsigned long oldsw = 0, newsw = 0;
+    unsigned short oldcw = 0, newcw = 0;
+    unsigned short oldsw = 0, newsw = 0;
     unsigned int flags;
 
     cw_mask &= _MCW_EM | _MCW_IC | _MCW_RC | _MCW_PC;
@@ -852,10 +874,12 @@ static void _setfp( unsigned int *cw, unsigned int cw_mask,
 
     if (sw)
     {
+        /* _clearfp may run inside an x87 exception handler. A waiting
+         * instruction would raise the pending exception again before FNCLEX. */
 #ifdef _MSC_VER
-        __asm { fstsw newsw }
+        __asm { fnstsw newsw }
 #else
-        __asm__ __volatile__( "fstsw %0" : "=m" (newsw) );
+        __asm__ __volatile__( "fnstsw %0" : "=m" (newsw) );
 #endif
         oldsw = newsw;
 
@@ -882,9 +906,9 @@ static void _setfp( unsigned int *cw, unsigned int cw_mask,
     if (cw)
     {
 #ifdef _MSC_VER
-        __asm { fstcw newcw }
+        __asm { fnstcw newcw }
 #else
-       __asm__ __volatile__( "fstcw %0" : "=m" (newcw) );
+        __asm__ __volatile__( "fnstcw %0" : "=m" (newcw) );
 #endif
         oldcw = newcw;
 
@@ -928,7 +952,8 @@ static void _setfp( unsigned int *cw, unsigned int cw_mask,
         {
         case _PC_64: newcw |= 0x300; break;
         case _PC_53: newcw |= 0x200; break;
-        case _PC_24: newcw |= 0x0; break;
+        /* Both precision bits set also select 24-bit precision. */
+        default: *cw = (*cw & ~_MCW_PC) | _PC_24; break;
         }
         if (*cw & _IC_AFFINE) newcw |= 0x1000;
     }
@@ -1609,9 +1634,14 @@ int CDECL _finite(double num)
  */
 void CDECL _fpreset(void)
 {
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__i386__)
-    const unsigned int x86_cw = 0x27f;
+#if (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)) && defined(__i386__)
+    const unsigned short x86_cw = 0x27f;
+#ifdef _MSC_VER
+    __asm { fninit }
+    __asm { fldcw x86_cw }
+#else
     __asm__ __volatile__( "fninit; fldcw %0" : : "m" (x86_cw) );
+#endif
     if (sse2_supported)
     {
         unsigned int cw = _MCW_EM, sw = 0;

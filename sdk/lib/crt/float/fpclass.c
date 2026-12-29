@@ -31,7 +31,14 @@ int _fpclass(double __d)
         {
             return (d.d->sign == 0) ? _FPCLASS_PINF : _FPCLASS_NINF;
         }
-        /* Windows will never return Signaling NaN */
+        /* The x87 ABI quiets signaling NaNs on load. AMD64 passes
+         * the original significand in an XMM register. */
+#ifdef _M_AMD64
+        else if (!(d.d->mantissah & 0x80000))
+        {
+            return _FPCLASS_SNAN;
+        }
+#endif
         else
         {
             return _FPCLASS_QNAN;

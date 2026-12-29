@@ -29,7 +29,7 @@
 
 #include "libm.h"
 
-#if FLT_EVAL_METHOD==0 || FLT_EVAL_METHOD==1
+#if defined(_M_IX86) || FLT_EVAL_METHOD==0 || FLT_EVAL_METHOD==1
 #define EPS DBL_EPSILON
 #elif FLT_EVAL_METHOD==2
 #define EPS LDBL_EPSILON
@@ -56,10 +56,20 @@ pio2_3  = 2.02226624871116645580e-21, /* 0x3BA3198A, 0x2E000000 */
 pio2_3t = 8.47842766036889956997e-32; /* 0x397B839A, 0x252049C1 */
 
 /* caller must handle the case when reduction is not needed: |x| ~<= pi/4 */
-int __rem_pio2(double x, double *y)
+int __rem_pio2(double x, double *out)
 {
+#ifdef _M_IX86
+	/* Compute the residual y[1] from the stored double, even if x87
+	   keeps the unrounded difference in an extended register. */
+	volatile double *y = out;
+#else
+	double *y = out;
+#endif
 	union {double f; uint64_t i;} u = {x};
 	double_t z,w,t,r,fn;
+#ifdef _M_IX86
+	volatile double rounded;
+#endif
 	double tx[3],ty[2];
 	uint32_t ix;
 	int sign, n, ex, ey, i;
@@ -129,7 +139,14 @@ int __rem_pio2(double x, double *y)
 	if (ix < 0x413921fb) {  /* |x| ~< 2^20*(pi/2), medium size */
 medium:
 		/* rint(x/(pi/2)) */
+#ifdef _M_IX86
+		/* The caller can select extended precision on x87. Round the sum
+		   to binary64 before subtracting the bias. */
+		rounded = (double_t)x*invpio2 + toint;
+		fn = rounded - toint;
+#else
 		fn = (double_t)x*invpio2 + toint - toint;
+#endif
 		n = (int32_t)fn;
 		r = x - fn*pio2_1;
 		w = fn*pio2_1t;  /* 1st round, good to 85 bits */

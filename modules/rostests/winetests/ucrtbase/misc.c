@@ -787,6 +787,15 @@ static void test_math_errors(void)
         p_func2d(tests2d[i].a, tests2d[i].b);
         ok(errno == tests2d[i].error,
            "%s(%f, %f) got errno %d\n", tests2d[i].func, tests2d[i].a, tests2d[i].b, errno);
+#ifdef _M_AMD64
+        /* On x64 the current UCRT reports pow errors without a callback. */
+        if (!strcmp(tests2d[i].func, "pow"))
+        {
+            ok(exception.type == -1, "pow(%f, %f) got exception type %d\n",
+               tests2d[i].a, tests2d[i].b, exception.type);
+            continue;
+        }
+#endif
         ok(exception.type == tests2d[i].exception,
            "%s(%f, %f) got exception type %d\n", tests2d[i].func, tests2d[i].a, tests2d[i].b, exception.type);
         if(exception.type == -1) continue;
@@ -828,8 +837,10 @@ static void test_math_errors(void)
            "%s(%f, %ld) got exception arg2 %f\n", testsdl[i].func, testsdl[i].a, testsdl[i].b, exception.arg2);
     }
 
-    d = acos(2.0);
-    ok(d == -1.0, "failed to change log10 return value: %e\n", d);
+    /* A compiler intrinsic cannot see the handler's replacement result. */
+    p_funcd = (void*)GetProcAddress(module, "acos");
+    d = p_funcd(2.0);
+    ok(d == -1.0, "failed to change acos return value: %e\n", d);
 }
 
 static void test_asctime(void)

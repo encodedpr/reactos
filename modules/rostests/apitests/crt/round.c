@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS API tests
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
- * PURPOSE:     Tests for round / roundf
+ * PURPOSE:     Tests for round, roundf, lround and lroundf
  * COPYRIGHT:   Copyright 2021 Timo Kreuzer <timo.kreuzer@reactos.org>
  */
 
@@ -10,6 +10,7 @@
 #endif
 #include "math_helpers.h"
 #ifdef TEST_UCRTBASE
+#include <corecrt_startup.h>
 #include <errno.h>
 #include <limits.h>
 #endif
@@ -130,6 +131,12 @@ void Test_roundf(void)
 }
 
 #ifdef TEST_UCRTBASE
+static int __cdecl unexpected_matherr(struct _exception *error)
+{
+    ok(0, "Unexpected math error in %s\n", error->name);
+    return 1;
+}
+
 static void Test_lround(void)
 {
     /* Call the DLL exports even when the compiler can fold the arguments. */
@@ -145,10 +152,29 @@ static void Test_lround(void)
     ok_long(p_lroundf(306.4f), 306);
     ok_long(p_lroundf(-2.5f), -3);
 
+    __setusermatherr(unexpected_matherr);
     errno = 0;
     result = p_lround(LONG_MAX + 0.5);
     ok_int(errno, EDOM);
     ok_long(result, 0);
+
+    errno = 0;
+    result = p_lround(LONG_MIN - 0.5);
+    ok_int(errno, EDOM);
+    ok_long(result, 0);
+
+#if defined(_M_IX86) || defined(_M_AMD64)
+    errno = 0;
+    result = p_lroundf(2147483648.0f);
+    ok_int(errno, 0);
+    ok_long(result, LONG_MIN);
+#endif
+
+    errno = 0;
+    result = p_lroundf(2147483904.0f);
+    ok_int(errno, EDOM);
+    ok_long(result, 0);
+    __setusermatherr(NULL);
 }
 #endif
 

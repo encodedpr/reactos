@@ -37,6 +37,7 @@ list(APPEND SOURCE_CRT_TESTS
     ../crt/cos.c
     ../crt/crtdata.c
     ../crt/exp.c
+    ../crt/fmod.c
     ../crt/fabs.c
     ../crt/floor.c
     ../crt/log.c

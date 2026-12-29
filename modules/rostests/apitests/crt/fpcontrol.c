@@ -176,10 +176,68 @@ struct
 #endif
 };
 
+/* Keep the switch out of the SEH scope. GCC on amd64 can move individual
+ * cases outside the range delimited by the PSEH try labels. */
+__declspec(noinline)
+static void PerformFpOperation(FP_OP operation)
+{
+    volatile double a, b = 0.0;
+    unsigned long long ull;
+
+    switch (operation)
+    {
+        case OP_Inexact:
+            a = 1e-40;
+            b = (float)(a + 1e-40);
+            break;
+        case OP_Underflow:
+            a = DBL_MIN;
+            b = a / 3.0e16;
+            break;
+        case OP_Overflow:
+            a = DBL_MAX;
+            b = a * 3.0;
+            break;
+        case OP_ZeroDivide:
+#ifdef _M_IX86
+            /* The unmasked exception leaves both operands on the x87 stack.
+             * A memory divide would leave only one and change the TOP field. */
+#ifdef _MSC_VER
+            __asm
+            {
+                fld1
+                fldz
+                fdivp st(1), st(0)
+                fstp b
+            }
+#else
+            __asm__ __volatile__("fld1\n\t"
+                                 "fldz\n\t"
+                                 "fdivrp %%st, %%st(1)\n\t"
+                                 "fstpl %0"
+                                 : "=m" (b) : : "st", "st(1)");
+#endif
+#else
+            a = 0.0;
+            b = 1.0 / a;
+#endif
+            break;
+        case OP_Invalid:
+            ull = 0x7FF0000000000001ull;
+            a = *(double*)&ull;
+            b = a * 2;
+            break;
+        case OP_Denormal:
+            a = DBL_MIN;
+            b = a - 4.9406564584124654e-324;
+            break;
+        default:
+            (void)b;
+    }
+}
+
 void Test_exceptions(void)
 {
-    volatile double a, b;
-    unsigned long long ull;
     volatile long status = 0;
 
     unsigned int i, exp_fpstatus, native_fpcw, statusfp;
@@ -200,40 +258,12 @@ void Test_exceptions(void)
 
         _SEH2_TRY
         {
-            switch (g_exception_Testcases[i].Operation)
-            {
-                case OP_Inexact:
-                    a = 1e-40;
-                    b = (float)(a + 1e-40);
-                    break;
-                case OP_Underflow:
-                    a = DBL_MIN;
-                    b = a / 3.0e16;
-                    break;
-                case OP_Overflow:
-                    a = DBL_MAX;
-                    b = a * 3.0;
-                    break;
-                case OP_ZeroDivide:
-                    a = 0.0;
-                    b = 1.0 / a;
-                    break;
-                case OP_Invalid:
-                    ull = 0x7FF0000000000001ull;
-                    a = *(double*)&ull;
-                    b = a * 2;
-                    break;
-                case OP_Denormal:
-                    a = DBL_MIN;
-                    b = a - 4.9406564584124654e-324;
-                    break;
-                default:
-                    (void)b;
-            }
+            PerformFpOperation(g_exception_Testcases[i].Operation);
             native_fpcw = get_native_fpcw();
             statusfp = _clearfp();
         }
-        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+        /* Save the code in the filter before unwinding restores the nonvolatile registers. */
+        _SEH2_EXCEPT((status = _SEH2_GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER))
         {
 #ifdef _M_IX86
             /* On x86 we need to clear before doing any other fp operations, otherwise it will throw again */
@@ -243,7 +273,6 @@ void Test_exceptions(void)
             native_fpcw = get_native_fpcw();
             statusfp = _clearfp();
 #endif
-            status = _SEH2_GetExceptionCode();
         }
         _SEH2_END;
 

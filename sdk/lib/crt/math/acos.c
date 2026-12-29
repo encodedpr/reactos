@@ -20,6 +20,7 @@
 */
 
 #include <math.h>
+#include <internal/matherr.h>
 
 #ifdef _MSC_VER
 #pragma function(acos)
@@ -27,5 +28,11 @@
 
 double acos(double __x)
 {
-    return atan2(sqrt(1.0 - __x * __x), __x);
+    if (__x != __x)
+        return _invoke_matherr(_DOMAIN, "acos", __x, 0.0, __x + __x);
+    if (__x < -1.0 || __x > 1.0)
+        return _invoke_matherr(_DOMAIN, "acos", __x, 0.0, sqrt(-1.0));
+
+    /* Avoid cancellation near either endpoint at 53-bit x87 precision. */
+    return atan2(sqrt((1.0 - __x) * (1.0 + __x)), __x);
 }

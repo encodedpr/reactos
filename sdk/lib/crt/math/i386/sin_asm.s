@@ -37,16 +37,61 @@
 #include <asm.inc>
 
 PUBLIC _sin
+PUBLIC __x87_sincos
+EXTERN ___rem_pio2:PROC
 
 /* FUNCTIONS ***************************************************************/
 .code
 
 _sin:
-        push    ebp                     // Save register bp
-        mov     ebp,esp                 // Point to the stack frame
-        fld     qword ptr [ebp+8]       // Load real from stack
-        fsin                            // Take the sine
-        pop     ebp                     // Restore register bp
+        xor     ecx, ecx
+
+/* ECX is 0 for sin, 1 for cos. The hardware argument reduction loses
+ * precision near multiples of pi/2 and fails completely for |x| >= 2^63. */
+__x87_sincos:
+        mov     eax, [esp+8]
+        and     eax, HEX(7fffffff)
+        cmp     eax, HEX(3fe921fb)      // |x| approximately <= pi/4
+        ja      .reduce
+        fld     qword ptr [esp+4]
+        mov     eax, ecx
+        jmp     .evaluate
+
+.reduce:
+        cmp     eax, HEX(7ff00000)
+        jb      .finite
+        fld     qword ptr [esp+4]
+        fsub    st, st                  // Quiet NaNs and return indefinite for infinity
+        ret
+
+.finite:
+        push    ebp
+        mov     ebp, esp
+        sub     esp, 16                 // double y[2]
+        mov     eax, esp
+        push    ecx
+        push    eax
+        push    dword ptr [ebp+12]
+        push    dword ptr [ebp+8]
+        call    ___rem_pio2
+        add     eax, [ebp-20]          // cos(x) is sin(x) one quadrant ahead
+        fld     qword ptr [ebp-16]
+        fadd    qword ptr [ebp-8]
+        mov     esp, ebp
+        pop     ebp
+
+.evaluate:
+        test    eax, 1
+        jnz     .cosine
+        fsin
+        jmp     .sign
+.cosine:
+        fcos
+.sign:
+        test    eax, 2
+        jz      .done
+        fchs
+.done:
         ret
 
 END

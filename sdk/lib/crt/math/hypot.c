@@ -36,6 +36,16 @@ _hypot(double x, double y)
   double abig = fabs(x), asmall = fabs(y);
   double ratio;
 
+  /* A NaN ratio never satisfies the convergence test below. */
+  if (!_finite(abig) || !_finite(asmall))
+    {
+      if (!_finite(abig) && !_isnan(abig))
+        return abig;
+      if (!_finite(asmall) && !_isnan(asmall))
+        return asmall;
+      return x + y;
+    }
+
   /* Make abig = max(|x|, |y|), asmall = min(|x|, |y|).  */
   if (abig < asmall)
     {

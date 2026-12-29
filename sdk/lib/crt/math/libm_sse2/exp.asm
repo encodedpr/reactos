@@ -125,6 +125,8 @@ fname PROC FRAME
     ; don't seem to like quiet NaN either, so...
     movd         rdx, xmm0
     btr          rdx, 63
+    test         rdx, rdx
+    jz           Lexp_y_is_one
     cmp          rdx, L__positive_infinity
     jge          Lexp_x_is_nan_or_inf
 

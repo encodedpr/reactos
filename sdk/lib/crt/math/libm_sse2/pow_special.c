@@ -128,3 +128,27 @@ double _pow_special(double x, double y, double z, U32 code)
 
     return z;
 }
+
+/* Reuse the double kernel, then report errors with the original precision.
+ * A finite double result can still overflow or round to zero as a float. */
+extern double __cdecl __crt_pow(double x, double y, U32 *code);
+
+float __cdecl __crt_powf(float x, float y)
+{
+    U32 code = 0;
+    double result = __crt_pow(x, y, &code);
+    float rounded = (float)result;
+
+    if (!code && _finite(result))
+    {
+        if (!_finite(rounded))
+            code = POW_Z_INF;
+        else if (rounded == 0.0f && result != 0.0)
+            code = POW_Z_ZERO;
+    }
+    if (code == POW_Z_DENORMAL)
+        code = POW_Z_ZERO;
+    if (code)
+        return _powf_special(x, y, rounded, code);
+    return rounded;
+}

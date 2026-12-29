@@ -749,7 +749,7 @@ y_head          EQU     60h
 p_temp_log      EQU     70h
 save_xmm6       EQU     080h
 save_xmm7       EQU     090h
-dummy_space     EQU     0a0h
+error_code      EQU     0a0h
 
 stack_size      EQU     0c8h
 
@@ -761,11 +761,21 @@ EXTERN fname_special:PROC
 .code
 ALIGN 16
 PUBLIC fname
-fname PROC FRAME
+fname PROC
+    xor          r8d, r8d
+    jmp          __crt_pow
+fname endp
+
+; The single-precision wrapper needs the error code before rounding.
+; The normal double entry point reports errors directly.
+ALIGN 16
+PUBLIC __crt_pow
+__crt_pow PROC FRAME
     StackAllocate stack_size
     SaveXmm xmm6, save_xmm6
     SaveXmm xmm7, save_xmm7
     .ENDPROLOG   
+    mov          QWORD PTR [error_code+rsp], r8
     cmp          DWORD PTR __use_fma3_lib, 0
     jne          Lpow_fma3
 
@@ -1345,8 +1355,7 @@ Lpow_sse2_x_is_neg_y_is_not_int:
     movsd       xmm2, QWORD PTR __neg_qnan
     mov         r9d, DWORD PTR __flag_x_neg_y_notint
 
-    call        fname_special
-    jmp         Lpow_sse2_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_sse2_ay_is_very_large:
@@ -1395,8 +1404,7 @@ Lpow_sse2_x_is_zero_z_is_inf:
     orpd        xmm2, XMMWORD PTR [negate_result+rsp]
     mov         r9d, DWORD PTR __flag_x_zero_z_inf
 
-    call        fname_special
-    jmp         Lpow_sse2_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_sse2_x_is_zero_y_is_inf_or_nan:
@@ -1493,8 +1501,7 @@ Lpow_sse2_z_is_zero_or_inf:
     movsd       xmm1, QWORD PTR [save_y+rsp]
     movd        xmm2, r11
 
-    call        fname_special
-    jmp         Lpow_sse2_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_sse2_y_is_inf:
@@ -1519,8 +1526,7 @@ Lpow_sse2_x_is_nan:
     movd        xmm2, r11
     mov         r9d, DWORD PTR __flag_x_nan
 
-    call        fname_special
-    jmp         Lpow_sse2_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_sse2_y_is_nan:
@@ -1530,8 +1536,7 @@ Lpow_sse2_y_is_nan:
     movd        xmm2, r11
     mov         r9d, DWORD PTR __flag_y_nan
 
-    call        fname_special
-    jmp         Lpow_sse2_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_sse2_x_is_nan_y_is_nan:
@@ -1560,8 +1565,7 @@ Lpow_sse2_continue_xy_nan:
     movd        xmm2, r11
     mov         r9d, DWORD PTR __flag_x_nan_y_nan
 
-    call        fname_special
-    jmp         Lpow_sse2_final_check  
+    jmp          Lpow_special
     
 ALIGN 16
 Lpow_sse2_z_denormal:
@@ -1571,8 +1575,7 @@ Lpow_sse2_z_denormal:
     movsd       xmm1, QWORD PTR [save_y+rsp]
     mov         r9d, DWORD PTR __flag_z_denormal
 
-    call        fname_special
-    jmp         Lpow_sse2_final_check  
+    jmp          Lpow_special
 
 Lpow_fma3:
     vmovsd       QWORD PTR [save_x+rsp], xmm0
@@ -2160,8 +2163,7 @@ Lpow_fma3_x_is_neg_y_is_not_int:
     vmovsd       xmm2, QWORD PTR __neg_qnan
     mov          r9d, DWORD PTR __flag_x_neg_y_notint
 
-    call         fname_special
-    jmp          Lpow_fma3_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_fma3_ay_is_very_large:
@@ -2210,8 +2212,7 @@ Lpow_fma3_x_is_zero_z_is_inf:
     vorpd        xmm2, xmm2, XMMWORD PTR [negate_result+rsp]
     mov          r9d, DWORD PTR __flag_x_zero_z_inf
 
-    call         fname_special
-    jmp          Lpow_fma3_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_fma3_x_is_zero_y_is_inf_or_nan:
@@ -2327,8 +2328,7 @@ Lpow_fma3_z_is_zero_or_inf:
     vmovsd       xmm1, QWORD PTR [save_y+rsp]
     vmovq        xmm2, r11
 
-    call         fname_special
-    jmp          Lpow_fma3_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_fma3_y_is_inf:
@@ -2353,8 +2353,7 @@ Lpow_fma3_x_is_nan:
     vmovq        xmm2, r11
     mov          r9d, DWORD PTR __flag_x_nan
 
-    call         fname_special
-    jmp          Lpow_fma3_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_fma3_y_is_nan:
@@ -2364,8 +2363,7 @@ Lpow_fma3_y_is_nan:
     vmovq        xmm2, r11
     mov          r9d, DWORD PTR __flag_y_nan
 
-    call         fname_special
-    jmp          Lpow_fma3_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_fma3_x_is_nan_y_is_nan:
@@ -2394,8 +2392,7 @@ Lpow_fma3_continue_xy_nan:
     vmovq        xmm2, r11
     mov          r9d, DWORD PTR __flag_x_nan_y_nan
 
-    call         fname_special
-    jmp          Lpow_fma3_final_check
+    jmp          Lpow_special
 
 ALIGN 16
 Lpow_fma3_z_denormal:
@@ -2404,8 +2401,18 @@ Lpow_fma3_z_denormal:
     vmovsd       xmm1, QWORD PTR [save_y+rsp]
     mov          r9d, DWORD PTR __flag_z_denormal
 
-    call         fname_special
-    jmp          Lpow_fma3_final_check
+    jmp          Lpow_special
 
-fname endp
+Lpow_special:
+    mov          r8, QWORD PTR [error_code+rsp]
+    test         r8, r8
+    jz           Lpow_report
+    mov          DWORD PTR [r8], r9d
+    movapd       xmm0, xmm2
+    jmp          Lpow_sse2_final_check
+
+Lpow_report:
+    call         fname_special
+    jmp          Lpow_sse2_final_check
+__crt_pow endp
 END

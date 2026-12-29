@@ -95,6 +95,15 @@ fname PROC FRAME
     StackAllocate stack_size
     .ENDPROLOG   
 
+    ; Both signed zeros give exactly one, with no exception flags.
+    movd         rax, xmm0
+    add          rax, rax
+    jnz          Lcos_nonzero
+    movsd        xmm0, QWORD PTR L_one
+    StackDeallocate stack_size
+    ret
+
+Lcos_nonzero:
     cmp          DWORD PTR __use_fma3_lib, 0
     jne          L_cos_fma3
 
@@ -110,10 +119,9 @@ Lcos_sse2:
 Lcos_absx_nlt_piby4:                      ; common case
 
 ;  Here rdx has x, r10 has |x|
-    movd    xmm0, r10                     ; xmm0 <-- |x|
-
     cmp     r10, QWORD PTR L_small_arg_cw
     jae     Lcos_reduce_precise           ; Note NaN/Inf will branch
+    movd    xmm0, r10                     ; xmm0 <-- |x|
 
 ; At this point we have |x| < L_small_arg_cw, which is currently 500000.
 ; Note that if |x| were too large, conversion of npi2 to integer would fail.
@@ -383,6 +391,7 @@ Lcos_reduce_precise:
 ;   Reduce x into range [-pi/4, pi/4]
     cmp     r10, L__inf_mask_64
     jae     Lcos_x_naninf
+    movd    xmm0, r10                     ; keep signed x until NaN/Inf are excluded
     call    __remainder_piby2_forAsm
 
     ; At this point xmm0 has r, xmm1 has rr, rax has region

@@ -681,25 +681,22 @@ RtlpExecuteHandlerForUnwindHandler(
     /* Get the DispatcherContext, which was saved in the home space */
     PDISPATCHER_CONTEXT PreviousDispatcherContext = (PDISPATCHER_CONTEXT)HomeSpace[3];
 
-    /* Check if the original call to RtlpExecuteHandlerForUnwind was an unwind */
     if (IS_UNWINDING(ExceptionFlags))
     {
-        /* Check if the current call to this function is due to unwinding */
-        if (IS_UNWINDING(ExceptionRecord->ExceptionFlags))
-        {
-            /* We are unwinding over the call to a termination handler. This
-               could be due to an exception or longjmp. We need to make sure
-               to not run this termination handler again. To achieve that,
-               we copy the contents of the original dispatcher context back
-               over the current dispatcher context and return
-               ExceptionCollidedUnwind. RtlUnwindInternal will take the
-               original context, and continue unwing there. */
-            *DispatcherContext = *PreviousDispatcherContext;
-            return ExceptionCollidedUnwind;
-        }
+        /* Resume the interrupted handler at its next scope. The new walk
+         * supplies its own target IP, including for a second unwind. */
+        ULONG64 TargetIp = DispatcherContext->TargetIp;
+        *DispatcherContext = *PreviousDispatcherContext;
+        DispatcherContext->TargetIp = TargetIp;
+        return ExceptionCollidedUnwind;
     }
 
-    // TODO: properly handle nested exceptions
+    if (!IS_UNWINDING(ExceptionRecord->ExceptionFlags))
+    {
+        /* The filter raised an exception. Mark its frame during the new search. */
+        DispatcherContext->EstablisherFrame = PreviousDispatcherContext->EstablisherFrame;
+        return ExceptionNestedException;
+    }
 
     return ExceptionContinueSearch;
 }
@@ -733,6 +730,7 @@ RtlpUnwindInternal(
     PRUNTIME_FUNCTION FunctionEntry;
     ULONG_PTR StackLow, StackHigh;
     ULONG64 ImageBase, EstablisherFrame;
+    ULONG64 NestedFrame = 0;
     CONTEXT UnwindContext;
 
     /* Get the current stack limits */
@@ -812,13 +810,6 @@ RtlpUnwindInternal(
         /* Check if we have an exception routine */
         if (ExceptionRoutine != NULL)
         {
-            /* Check if this is the target frame */
-            if (EstablisherFrame == (ULONG64)TargetFrame)
-            {
-                /* Set flag to inform the language handler */
-                ExceptionRecord->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
-            }
-
             /* Log the exception if it's enabled */
             RtlpCheckLogException(ExceptionRecord,
                                   &UnwindContext,
@@ -835,9 +826,14 @@ RtlpUnwindInternal(
             /* Store the return value in the unwind context */
             UnwindContext.Rax = (ULONG64)ReturnValue;
 
-             /* Loop all nested handlers */
+            /* A collision can change the current frame and the active handler. */
             do
             {
+                if (EstablisherFrame == (ULONG64)TargetFrame)
+                {
+                    ExceptionRecord->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
+                }
+
                 /* Call the language specific handler */
                 Disposition = RtlpExecuteHandlerForUnwind(ExceptionRecord,
                                                           (PVOID)EstablisherFrame,
@@ -851,6 +847,12 @@ RtlpUnwindInternal(
                 /* Check if we do exception handling */
                 if (HandlerType == UNW_FLAG_EHANDLER)
                 {
+                    if (EstablisherFrame == NestedFrame)
+                    {
+                        ExceptionRecord->ExceptionFlags &= ~EXCEPTION_NESTED_CALL;
+                        NestedFrame = 0;
+                    }
+
                     if (Disposition == ExceptionContinueExecution)
                     {
                         /* Check if it was non-continuable */
@@ -865,51 +867,48 @@ RtlpUnwindInternal(
                     }
                     else if (Disposition == ExceptionNestedException)
                     {
-                        /// TODO
-                        __debugbreak();
+                        ExceptionRecord->ExceptionFlags |= EXCEPTION_NESTED_CALL;
+                        if (DispatcherContext.EstablisherFrame > NestedFrame)
+                        {
+                            NestedFrame = DispatcherContext.EstablisherFrame;
+                        }
+                        break;
                     }
                 }
 
                 if (Disposition == ExceptionCollidedUnwind)
                 {
-                    /* We collided with another unwind, so we need to continue
-                       "after" the handler, skipping the termination handler
-                       that resulted in this unwind. The installed handler has
-                       already copied the original dispatcher context, we now
-                       need to copy back the original context. */
-                    UnwindContext = *ContextRecord = *DispatcherContext.ContextRecord;
+                    /* Advance the walker without replacing the saved handler data or
+                     * scope index. During dispatch the fault context must stay intact. */
+                    UnwindContext = *DispatcherContext.ContextRecord;
+                    if (HandlerType == UNW_FLAG_UHANDLER)
+                    {
+                        *ContextRecord = UnwindContext;
+                        DispatcherContext.ContextRecord = ContextRecord;
+                        ExceptionRecord->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
+                    }
+                    else
+                    {
+                        DispatcherContext.ContextRecord = &UnwindContext;
+                    }
 
-                    /* The original context was from "before" the unwind, so we
-                       need to do an additional virtual unwind to restore the
-                       unwind contxt. */
-                    RtlVirtualUnwind(HandlerType,
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER,
                                      DispatcherContext.ImageBase,
-                                     UnwindContext.Rip,
+                                     DispatcherContext.ControlPc,
                                      DispatcherContext.FunctionEntry,
                                      &UnwindContext,
-                                     &DispatcherContext.HandlerData,
+                                     NULL,
                                      &EstablisherFrame,
                                      NULL);
-
-                    /* Restore the context pointer and establisher frame. */
-                    DispatcherContext.ContextRecord = &UnwindContext;
                     EstablisherFrame = DispatcherContext.EstablisherFrame;
-
-                    /* Set the exception flags to indicate that we collided
-                       with an unwind and continue the handler loop, which
-                       will run any additional handlers from the previous
-                       unwind. */
-                    ExceptionRecord->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
-                    continue;
                 }
-
                 /* This must be ExceptionContinueSearch now */
                 else if (Disposition != ExceptionContinueSearch)
                 {
                     __debugbreak();
                     RtlRaiseStatus(STATUS_INVALID_DISPOSITION);
                 }
-            } while (ExceptionRecord->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND);
+            } while (Disposition == ExceptionCollidedUnwind);
         }
 
         /* Check, if we have left our stack (8.) */

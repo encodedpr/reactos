@@ -34,16 +34,19 @@ static TESTENTRY_DBL s_exp_exact_tests[] =
     { 0xfff7ffffffffffff /* -1.#SNAN0 */, 0xffffffffffffffff /* -1.#QNAN0 */ },
     { 0xfff8000000000000 /* -1.#IND00 */, 0xfff8000000000000 /* -1.#IND00 */ },
     { 0xffffffffffffffff /* -1.#QNAN0 */, 0xffffffffffffffff /* -1.#QNAN0 */ },
-#ifdef _M_IX86
+#if defined(_M_IX86) && defined(TEST_MSVCRT)
+    /* Only the legacy x86 MSVCRT loses the low payload bits. */
     { 0x7ff0000000000001 /*  1.#SNAN0 */, 0x7ff8000000000000 /*  1.#QNAN0 */ },
     { 0x7ff8000000000001 /*  1.#QNAN0 */, 0x7ff8000000000000 /*  1.#QNAN0 */ },
     { 0xfff0000000000001 /* -1.#SNAN0 */, 0xfff8000000000000 /* -1.#QNAN0 */ },
     { 0xfff8000000000001 /* -1.#QNAN0 */, 0xfff8000000000000 /* -1.#QNAN0 */ },
+    { 0x7ff0000012345678 /*  1.#SNAN0 */, 0x7ff800001222468a /*  1.#QNAN0 */ },
 #else
     { 0x7ff0000000000001 /*  1.#SNAN0 */, 0x7ff8000000000001 /*  1.#QNAN0 */ },
     { 0x7ff8000000000001 /*  1.#QNAN0 */, 0x7ff8000000000001 /*  1.#QNAN0 */ },
     { 0xfff0000000000001 /* -1.#SNAN0 */, 0xfff8000000000001 /* -1.#QNAN0 */ },
     { 0xfff8000000000001 /* -1.#QNAN0 */, 0xfff8000000000001 /* -1.#QNAN0 */ },
+    { 0x7ff0000012345678 /*  1.#SNAN0 */, 0x7ff8000012345678 /*  1.#QNAN0 */ },
 #endif
 };
 

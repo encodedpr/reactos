@@ -1,35 +1,32 @@
-#include <math.h>
-#include <float.h>
-#include "ieee754/ieee754.h"
-
-int *_errno(void);
-
 /*
- * @unimplemented
+ * PROJECT:     ReactOS CRT library
+ * LICENSE:     GPL-2.0-or-later
+ * PURPOSE:     Windows error handling for Bessel functions
+ * COPYRIGHT:   Copyright 2026 Samuel Serapion <samcharly@hotmail.com>
  */
-double _j0(double num)
+
+#include "bessel.h"
+
+double __cdecl _j0(double x)
 {
-  if (!_finite(num)) *_errno() = EDOM;
-  return __ieee754_j0(num);
+    if (bessel_special(x))
+        return bessel_large(x < 0.0 ? -x : x, 0);
+    return __ieee754_j0(x);
 }
 
-/*
- * @implemented
- */
-double _y0(double num)
+double __cdecl _y0(double x)
 {
-  double retval;
-  int fpclass = _fpclass(num);
-
-  if (!_finite(num) || fpclass == _FPCLASS_NN ||
-      fpclass == _FPCLASS_ND || fpclass == _FPCLASS_NZ)
-    *_errno() = EDOM;
-
-  retval  = __ieee754_y0(num);
-  if (_fpclass(retval) == _FPCLASS_NINF)
-  {
-    *_errno() = EDOM;
-    retval = sqrt(-1);
-  }
-  return retval;
+    if (x < 0.0)
+        return bessel_domain("_y0", x);
+    if (x < DBL_MIN)
+    {
+        /* Y0(x) tends to 2/pi * (log(x) + EulerGamma - log(2)).
+         * Round the logarithm to binary64 before scaling on x87. */
+        volatile double logarithm = x == 0.0 ? bessel_log_zero(x) : log(x);
+        volatile double term = BESSEL_TWO_OVER_PI * logarithm;
+        return term - 0.0738042951086872317523;
+    }
+    if (bessel_special(x))
+        return bessel_large(x, 1);
+    return __ieee754_y0(x);
 }

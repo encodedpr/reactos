@@ -9,6 +9,12 @@
 #define _CRTBLD // we don't want inline acos!
 #endif
 #include "math_helpers.h"
+#include <errno.h>
+#ifdef TEST_UCRTBASE
+#include <corecrt_startup.h>
+#elif defined(TEST_MSVCRT)
+void __cdecl __setusermatherr(int (__cdecl *handler)(struct _exception *));
+#endif
 
 #ifdef _MSC_VER
 #pragma function(acos)
@@ -376,8 +382,73 @@ void Test_libm_sse2_acosf(void)
 
 #endif // defined(HAS_LIBM_SSE2)
 
+#if defined(TEST_UCRTBASE) || defined(TEST_MSVCRT)
+static int matherr_calls, matherr_handled;
+
+static int __cdecl test_matherr(struct _exception *error)
+{
+    ++matherr_calls;
+    ok_int(error->type, _DOMAIN);
+    ok(error->arg1 == 2.0 || _isnan(error->arg1), "Unexpected argument\n");
+    ok(_isnan(error->retval), "Expected a NaN default result\n");
+    error->retval = -1.0;
+    return matherr_handled;
+}
+
+static void Test_acos_matherr(void)
+{
+    double (__cdecl *volatile p_acos)(double) = acos;
+#ifdef HAS_ACOSF
+    float (__cdecl *volatile p_acosf)(float) = acosf;
+#endif
+    double result;
+
+    errno = 0;
+    result = p_acos(-2.0);
+    ok_int(errno, EDOM);
+    ok(_isnan(result), "Expected NaN for acos(-2)\n");
+
+    __setusermatherr(test_matherr);
+    for (matherr_handled = 0; matherr_handled <= 1; ++matherr_handled)
+    {
+        matherr_calls = 0;
+        errno = 0;
+        result = p_acos(2.0);
+        ok_int(errno, matherr_handled ? 0 : EDOM);
+        ok_int(matherr_calls, 1);
+        ok(result == -1.0, "acos ignored the replacement value\n");
+#ifdef HAS_ACOSF
+        matherr_calls = 0;
+        errno = 0;
+        result = p_acosf(2.0f);
+        ok_int(errno, matherr_handled ? 0 : EDOM);
+        ok_int(matherr_calls, 1);
+        ok(result == -1.0, "acosf ignored the replacement value\n");
+#endif
+    }
+
+    matherr_calls = 0;
+    errno = 0;
+    matherr_handled = 0;
+    result = p_acos(NAN);
+#ifdef TEST_UCRTBASE
+    ok_int(errno, 0);
+    ok_int(matherr_calls, 0);
+    ok(_isnan(result), "Expected NaN for acos(NaN)\n");
+#else
+    ok_int(errno, EDOM);
+    ok_int(matherr_calls, 1);
+    ok(result == -1.0, "Expected MSVCRT to dispatch acos(NaN)\n");
+#endif
+    __setusermatherr(NULL);
+}
+#endif
+
 START_TEST(acos)
 {
+#if defined(TEST_UCRTBASE) || defined(TEST_MSVCRT)
+    Test_acos_matherr();
+#endif
     Test_acos_exact();
     Test_acos_approx();
 #if defined(HAS_ACOSF)

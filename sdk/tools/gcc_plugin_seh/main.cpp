@@ -189,6 +189,15 @@ finish_seh_function(void* event_data, void* UNUSED user_data)
         return;
     }
 
+    /* Scope entries describe contiguous PC ranges. Moving cold blocks (e.g.
+     * a longjmp in a finally) outside those ranges loses the enclosing handler. */
+    gcc_options opts = global_options;
+    gcc_options opts_set = global_options_set;
+    cl_optimization_restore(&opts, &opts_set, opts_for_fn(fndef));
+    opts.x_flag_reorder_blocks = 0;
+    opts.x_flag_reorder_blocks_and_partition = 0;
+    DECL_FUNCTION_SPECIFIC_OPTIMIZATION(fndef) = build_optimization_node(&opts, &opts_set);
+
     /* Update asm statement */
     std::stringstream asm_str;
     asm_str << ".seh_handler __C_specific_handler";

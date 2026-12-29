@@ -31,6 +31,7 @@ extern void func_ceil(void);
 extern void func_cos(void);
 extern void func_crtdata(void);
 extern void func_exp(void);
+extern void func_fmod(void);
 extern void func_fabs(void);
 extern void func_floor(void);
 extern void func_fpcontrol(void);
@@ -98,6 +99,7 @@ const struct test winetest_testlist[] =
     { "cos", func_cos },
     { "crtdata", func_crtdata },
     { "exp", func_exp },
+    { "fmod", func_fmod },
     { "fabs", func_fabs },
     { "floor", func_floor },
     { "log", func_log },

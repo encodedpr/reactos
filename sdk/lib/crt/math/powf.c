@@ -13,5 +13,10 @@ double __cdecl pow(double x, double y);
 
 float powf(float x, float y)
 {
+#ifdef _M_AMD64
+    extern float __cdecl __crt_powf(float, float);
+    return __crt_powf(x, y);
+#else
     return (float)pow((double)x, (double)y);
+#endif
 }

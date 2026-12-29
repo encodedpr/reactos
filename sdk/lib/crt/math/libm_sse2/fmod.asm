@@ -29,8 +29,6 @@
 ;
 ; This is an optimized version of fmod.
 ;
-; Define _CRTBLD_C9X to make it compliant with C90 and on.
-;
 ; If building the OS CRTL (_NTSUBSET_ defined), abort.
 
 ;		.ERRDEF _NTSUBSET_, "x87 code cannot be used in kernel mode"
@@ -41,22 +39,8 @@ FPCODEFMOD	EQU	22			; _FpCodeFmod
 INVALID		EQU	8			; AMD_F_INVALID
 
 FPIND		EQU	0fff8000000000000h	; indefinite
-FPSNAN		EQU	07ff7ffffffffffffh	; SNAN
-FPQNAN		EQU	07fffffffffffffffh	; QNAN
-
-X87SW		RECORD	X87SW_B: 1,
-			X87SW_C3: 1,
-			X87SW_TOP: 3,
-			X87SW_C: 3,
-			X87SW_ES: 1,
-			X87SW_SF: 1,
-			X87SW_PE: 1,
-			X87SW_E: 5
-
-X87XAM		EQU	MASK X87SW_C3 OR MASK X87SW_C AND NOT (1 SHL (X87SW_C + 1))
-X87XAM_INF	EQU	5 SHL X87SW_C
-X87XAM_NAN	EQU	1 SHL X87SW_C
-X87XAM_BAD	EQU	MASK X87SW_E AND NOT 2
+FPINF		EQU	07ff0000000000000h	; positive infinity
+X87SW_C2	EQU	00400h			; partial remainder
 
 		EXTRN	_handle_error: PROC	; float _handle_error (char *fname, int opcode, unsigned long long value, int type, int flags, int error, double arg1, double arg2, int nargs)
 
@@ -79,51 +63,39 @@ fmod		PROC	FRAME
 		movsd	QWORD PTR 24 [rsp + 32], xmm1	; Y
 		movsd	QWORD PTR 16 [rsp + 32], xmm0	; X
 
+		; Classify the original bits before loading the x87 stack. FPREM
+		; can select the wrong NaN payload when both arguments are NaNs.
+		mov	rdx, FPINF
+		movd	r8, xmm0
+		mov	rax, r8
+		btr	rax, 63			; |x|
+		cmp	rax, rdx
+		ja	@error			; NaN dividend
+		je	@raise			; infinite dividend
+
+		movd	r8, xmm1
+		mov	rax, r8
+		btr	rax, 63			; |y|
+		test	rax, rax
+		jz	@raise			; zero divisor
+		cmp	rax, rdx
+		ja	@error			; NaN divisor
+		je	@exit			; finite x modulo infinity is x
+
 		DB	0ddh, 44h, 24h, 38h	; fld	QWORD PTR 24 [rsp + 32]
 		DB	0ddh, 44h, 24h, 30h	; fld	QWORD PTR 16 [rsp + 32]
-
-		DB	0d9h, 0e5h		; fxam (X)
-		DB	09bh, 0ddh, 07ch, 024h, 010h ; fstsw 16 [rsp]
-
-		movzx	ecx, WORD PTR 16 [rsp]
-		and	ecx, X87XAM
-
-		fnclex			; clear exception flags
-						; in preparation for fprem
 
 @again:
 		DB	0d9h, 0f8h		; fprem
 
 		DB	09bh, 0dfh, 0e0h 	; fstsw	ax
-		test	ax, 4 SHL X87SW_C
+		test	ax, X87SW_C2
 		jnz	@again	; do it again in case of partial result
 
 		DB	0ddh, 01ch, 024h	; fstp	QWORD PTR [rsp]
 		movlpd	xmm0, QWORD PTR [rsp]		; result
 
-		DB	0d9h, 0e5h		; fxam (Y)
-		DB	09bh, 0ddh, 07ch, 024h, 008h ; fstsw 8 [rsp]
-
-		movzx	edx, WORD PTR 8 [rsp]
-		and	edx, X87XAM
-
 		DB	0ddh, 0d8h		; fstp	st(0)
-
-		cmp	edx, X87XAM_NAN		; fmod (x, NAN) = QNAN
-		je	@error
-
-		cmp	ecx, X87XAM_NAN		; fmod (NAN, y) = QNAN
-		je	@error
-
-		and	eax, X87XAM_BAD
-		jnz	@raise			; handle error
-
-		IFNDEF	_CRTBLD_C9X		; Not C90
-		cmp	edx, X87XAM_INF		; fmod (x, infinity) = ???
-		je	@raise
-		ELSE				; C90
-						; fmod (x, infinity) = x (as x87 already does)
-		ENDIF
 
 @exit:
 		add	rsp, 40 + 32
@@ -138,8 +110,7 @@ fmod		PROC	FRAME
 
 @error:
 		xor	eax, eax		; no exception
-		movd	r8, xmm0
-		jmp	@fail
+		bts	r8, 51			; quiet the selected NaN
 
 @fail:
 		lea	rcx, @fmodz		; fname
@@ -151,7 +122,6 @@ fmod		PROC	FRAME
 		mov	DWORD PTR 32 [rsp + 32], 2 ; nargs
 		call	_handle_error		; (char *fname, int opcode, unsigned long long value, int type, int flags, int error, double arg1, double arg2, int nargs)
 
-		DB	09bh, 0dbh, 0e2h	; fclex
 		jmp	@exit
 
 fmod		ENDP

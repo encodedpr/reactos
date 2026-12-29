@@ -8,7 +8,10 @@
 // SPDX-License-Identifier: MIT
 //
 
+#include <errno.h>
+#include <float.h>
 #include <math.h>
+#include <string.h>
 #include <corecrt_startup.h>
 #include <corecrt_internal.h>
 
@@ -68,23 +71,54 @@ __setusermatherr(
 }
 
 //
-// Used by libm
+// Match Wine's math_error semantics (Alex Henrie and Piotr Caban).
+// A handler's return code controls errno independently of the replacement result.
 //
 extern "C"
-int
+double
 __cdecl
 _invoke_matherr(
     int type,
-    char* name,
+    const char* name,
     double arg1,
     double arg2,
     double retval)
 {
-    struct _exception excpt;
-    excpt.type = type;
-    excpt.name = name;
-    excpt.arg1 = arg1;
-    excpt.arg2 = arg2;
-    excpt.retval = retval;
-    return __acrt_invoke_user_matherr(&excpt);
+    // Quiet NaNs propagate without reporting a domain error. The legacy
+    // _logbf entry point still reports NaNs to the handler.
+    if (type == _DOMAIN && (_isnan(arg1) || _isnan(arg2)) && strcmp(name, "_logbf"))
+    {
+        if (!strcmp(name, "fmod"))
+            return _isnan(arg2) ? arg2 : arg1;
+        return retval;
+    }
+
+    _exception excpt = { type, const_cast<char*>(name), arg1, arg2, retval };
+    if (!__acrt_invoke_user_matherr(&excpt))
+    {
+        switch (type)
+        {
+        case _DOMAIN:
+            errno = EDOM;
+            break;
+        case _SING:
+        case _OVERFLOW:
+            errno = ERANGE;
+            break;
+        }
+    }
+
+#ifdef _M_AMD64
+    // These x64 entry points report errors but keep the computed result.
+    if (!strcmp(name, "exp") || !strcmp(name, "expf") ||
+        !strcmp(name, "log") || !strcmp(name, "logf") ||
+        !strcmp(name, "log10") || !strcmp(name, "log10f") ||
+        !strcmp(name, "sin") || !strcmp(name, "sinf") ||
+        !strcmp(name, "cos") || !strcmp(name, "cosf") ||
+        !strcmp(name, "tan") || !strcmp(name, "tanf") ||
+        !strcmp(name, "pow") || !strcmp(name, "powf"))
+        return retval;
+#endif
+
+    return excpt.retval;
 }

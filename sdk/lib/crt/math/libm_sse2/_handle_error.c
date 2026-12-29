@@ -5,16 +5,10 @@
  * COPYRIGHT:   Copyright 2022 Timo Kreuzer <timo.kreuzer@reactos.org>
  */
 
-#include <math.h>
-
-int
-__cdecl
-_invoke_matherr(
-    int type,
-    char* name,
-    double arg1,
-    double arg2,
-    double retval);
+#include "libm.h"
+#define USE_RAISE_FPSW_FLAGS
+#include "libm_inlines.h"
+#include <internal/matherr.h>
 
 /*!
  * @brief Handles an error condition.
@@ -42,11 +36,12 @@ _handle_error(
     double arg2,
     int nargs)
 {
-    double retval = *(double*)&value;
+    double retval;
+    PUT_BITS_DP64(value, retval);
 
-    _invoke_matherr(type, fname, arg1, arg2, retval);
-
-    return retval;
+    if (flags)
+        raise_fpsw_flags(flags);
+    return _invoke_matherr(type, fname, arg1, arg2, retval);
 }
 
 
@@ -64,9 +59,10 @@ _handle_errorf(
     float arg2,
     int nargs)
 {
-    float retval = *(float*)&value;
+    float retval;
+    PUT_BITS_SP32((unsigned int)value, retval);
 
-    _invoke_matherr(type, fname, arg1, arg2, retval);
-
-    return retval;
+    if (flags)
+        raise_fpsw_flags(flags);
+    return (float)_invoke_matherr(type, fname, arg1, arg2, retval);
 }

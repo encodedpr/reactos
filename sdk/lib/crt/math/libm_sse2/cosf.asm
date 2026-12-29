@@ -101,6 +101,16 @@ PUBLIC fname
 fname PROC FRAME
     StackAllocate stack_size
     .ENDPROLOG
+    ; Both signed zeros give exactly one, with no exception flags.
+    movd         eax, xmm0
+    add          eax, eax
+    jnz          Lcosf_nonzero
+    mov          eax, 03f800000h
+    movd         xmm0, eax
+    StackDeallocate stack_size
+    ret
+
+Lcosf_nonzero:
     cmp          DWORD PTR __use_fma3_lib, 0
     jne          Lcosf_fma3
 

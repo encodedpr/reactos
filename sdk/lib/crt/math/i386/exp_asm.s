@@ -23,6 +23,14 @@ _exp:
     fldz
     jmp .done
 .not_inf:
+    /* Preserve the fractional bits of x*log2(e) during range reduction
+       even when the caller uses the default 53-bit precision. */
+    sub esp, 4
+    fnstcw [ebp-2]
+    mov ax, word ptr [ebp-2]
+    or ax, HEX(0300)
+    mov word ptr [ebp-4], ax
+    fldcw [ebp-4]
     fldl2e
     fmul st, st(1)
     fst st(1)
@@ -34,6 +42,8 @@ _exp:
     faddp st(1), st
     fscale
     fstp st(1)
+    fldcw [ebp-2]
+    mov esp, ebp
 .done:
     pop ebp
     ret

@@ -9,12 +9,11 @@
 
 float roundf(float arg)
 {
-    /* Preserve the sign of zero. */
-    if (arg == 0.0f)
-        return arg;
-
     if (arg < 0.0)
         return ceilf(arg - 0.5);
-    else
+    if (arg > 0.0)
         return floorf(arg + 0.5);
+
+    /* Preserve signed zero and avoid arithmetic on NaNs. */
+    return arg;
 }

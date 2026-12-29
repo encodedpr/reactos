@@ -49,14 +49,14 @@ static float _logf_special_common(float x, float y, U32 code, unsigned int op, c
     case LOG_X_ZERO:
         {
             UT64 ym; ym.u64 = 0; ym.f32[0] = y;
-            _handle_errorf(name, op, ym.u64, _SING, AMD_F_DIVBYZERO, ERANGE, x, 0.0, 1);
+            y = _handle_errorf(name, op, ym.u64, _SING, AMD_F_DIVBYZERO, ERANGE, x, 0.0, 1);
         }
         break;
 
     case LOG_X_NEG:
         {
             UT64 ym; ym.u64 = 0; ym.f32[0] = y;
-            _handle_errorf(name, op, ym.u64, _DOMAIN, AMD_F_INVALID, EDOM, x, 0.0, 1);
+            y = _handle_errorf(name, op, ym.u64, _DOMAIN, AMD_F_INVALID, EDOM, x, 0.0, 1);
         }
         break;
 
@@ -70,11 +70,11 @@ static float _logf_special_common(float x, float y, U32 code, unsigned int op, c
 
             if(is_snan)
             {
-                _handle_errorf(name, op, ym.u64, _DOMAIN, AMD_F_INVALID, EDOM, x, 0.0, 1);
+                y = _handle_errorf(name, op, ym.u64, _DOMAIN, AMD_F_INVALID, EDOM, x, 0.0, 1);
             }
             else
             {
-                _handle_errorf(name, op, ym.u64, _DOMAIN, 0, EDOM, x, 0.0, 1);
+                y = _handle_errorf(name, op, ym.u64, _DOMAIN, 0, EDOM, x, 0.0, 1);
             }
         }
         break;
@@ -100,21 +100,21 @@ static double _log_special_common(double x, double y, U32 code, unsigned int op,
     case LOG_X_ZERO:
         {
             UT64 ym; ym.f64 = y;
-            _handle_error(name, op, ym.u64, _SING, AMD_F_DIVBYZERO, ERANGE, x, 0.0, 1);
+            y = _handle_error(name, op, ym.u64, _SING, AMD_F_DIVBYZERO, ERANGE, x, 0.0, 1);
         }
         break;
 
     case LOG_X_NEG:
         {
             UT64 ym; ym.f64 = y;
-            _handle_error(name, op, ym.u64, _DOMAIN, AMD_F_INVALID, EDOM, x, 0.0, 1);
+            y = _handle_error(name, op, ym.u64, _DOMAIN, AMD_F_INVALID, EDOM, x, 0.0, 1);
         }
         break;
 
     case LOG_X_NAN:
         {
             UT64 ym; ym.f64 = y;
-            _handle_error(name, op, ym.u64, _DOMAIN, 0, EDOM, x, 0.0, 1);
+            y = _handle_error(name, op, ym.u64, _DOMAIN, 0, EDOM, x, 0.0, 1);
         }
         break;
     }

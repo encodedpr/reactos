@@ -14,6 +14,8 @@ add_compile_definitions(
 )
 
 add_library(ucrtbase SHARED
+    fpcontrol.c
+    math.c
     printf.c
     stubs.c
     ucrtbase_stubs.c
@@ -54,3 +56,8 @@ endif()
 add_importlibs(ucrtbase kernel32 ntdll)
 
 add_cd_file(TARGET ucrtbase DESTINATION reactos/system32 FOR all)
+
+if(ARCH STREQUAL "i386")
+    target_sources(ucrtbase PRIVATE ${REACTOS_SOURCE_DIR}/sdk/lib/crt/math/i386/matherr.c)
+    target_include_directories(ucrtbase PRIVATE ${REACTOS_SOURCE_DIR}/sdk/lib/crt/include)
+endif()

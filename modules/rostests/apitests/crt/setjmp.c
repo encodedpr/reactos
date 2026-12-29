@@ -23,6 +23,10 @@ static jmp_buf g_jmp_buf;
 
 static void TEST_setjmp_normal(void)
 {
+#ifndef __clang__
+    /* Keep GCC from discarding PSEH's end-of-try labels after a noreturn call. */
+    void (__cdecl *volatile jump)(jmp_buf, int) = longjmp;
+#endif
     volatile int stage = 0;
     volatile DWORD exception = 0;
     volatile BOOL abnormal = FALSE, finally_called = FALSE;
@@ -51,7 +55,7 @@ static void TEST_setjmp_normal(void)
 #else /* ndef __clang__ */
             _SEH2_TRY
             {
-                longjmp(g_jmp_buf, 333);
+                jump(g_jmp_buf, 333);
             }
             _SEH2_FINALLY
             {
@@ -77,7 +81,7 @@ static void TEST_setjmp_normal(void)
 #else /* ndef __clang__ */
             _SEH2_TRY
             {
-                longjmp(g_jmp_buf, 444);
+                jump(g_jmp_buf, 444);
             }
             _SEH2_EXCEPT(exception = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)
             {
@@ -213,9 +217,9 @@ void call_setjmp3(_JUMP_BUFFER *Buf);
 static void check_buffer_registers_(ULONG Line, _JUMP_BUFFER* Buf, ULONG_PTR Sp, void* Pc)
 {
 #ifdef _M_AMD64
-    ok_eq_hex64_(__FILE__, Line, Buf->Frame, Sp - 0xF0);
+    ok_eq_hex64_(__FILE__, Line, Buf->Frame, Sp - 0x110);
     ok_eq_hex64_(__FILE__, Line, Buf->Rbx, 0xA1A1A1A1A1A1A1A1ULL);
-    ok_eq_hex64_(__FILE__, Line, Buf->Rsp, Sp - 0xF0);
+    ok_eq_hex64_(__FILE__, Line, Buf->Rsp, Sp - 0x110);
     ok_eq_hex64_(__FILE__, Line, Buf->Rbp, 0xA2A2A2A2A2A2A2A2ULL);
     ok_eq_hex64_(__FILE__, Line, Buf->Rsi, 0xA3A3A3A3A3A3A3A3ULL);
     ok_eq_hex64_(__FILE__, Line, Buf->Rdi, 0xA4A4A4A4A4A4A4A4ULL);

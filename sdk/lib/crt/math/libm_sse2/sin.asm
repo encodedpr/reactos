@@ -110,9 +110,9 @@ Lsin_sse2:
 Lsin_sse2_absx_nlt_piby4:             ; common case
     mov     r11,rdx
     shr     r11,63
-    movd    xmm0,r10                      ; xmm0 <-- |x|
     cmp     r10, QWORD PTR L_small_arg_cw
     jae     Lsin_reduce_precise           ; Note NaN/Inf will branch
+    movd    xmm0,r10                      ; xmm0 <-- |x|
 
 ; At this point we have |x| < L_small_arg_cw, which is currently 500000.
 ; Note that if |x| were too large, conversion of npi2 to integer would fail.
@@ -322,6 +322,9 @@ Lsin_sse2_cleanup:
 
 ALIGN 16
 Lsin_sse2_absx_lt_piby4:
+    cmp     r10, L_two_to_neg_27
+    jb      Lsin_sse2_cleanup             ; sin(x) rounds to x, preserving negative zero
+
 ;          sin = sin_piby4(x, 0.0);
 
 ;  x2 = r * r;
@@ -358,6 +361,7 @@ Lsin_reduce_precise:
 ;   Reduce x into range [-pi/4, pih/4]
     cmp     r10,L__inf_mask_64
     jae     Lsin_x_naninf
+    movd    xmm0,r10                      ; keep signed x until NaN/Inf are excluded
     mov     QWORD PTR p_temp[rsp], r11
     call    __remainder_piby2_forAsm
     mov     r11, QWORD PTR p_temp[rsp]

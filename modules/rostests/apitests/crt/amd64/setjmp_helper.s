@@ -38,7 +38,7 @@ xmm15_data:
     .quad HEX(0F0F0F0F0F0F0F0F), HEX(1F1F1F1F1F1F1F1F)
 
 
-.code64
+.code
 
 PUBLIC get_sp
 get_sp:
@@ -62,30 +62,47 @@ call_setjmpex:
 
 .PROC call_setjmp_common
 
-    // Allocate space for non-volatile (normal+xmm) registers on the stack
-    sub rsp, 8 * 8 + 10 * 16 + 8 // +8 to align the stack to 16 bytes
+    push rbx
+    .pushreg rbx
+    push rbp
+    .pushreg rbp
+    push rsi
+    .pushreg rsi
+    push rdi
+    .pushreg rdi
+    push r12
+    .pushreg r12
+    push r13
+    .pushreg r13
+    push r14
+    .pushreg r14
+    push r15
+    .pushreg r15
 
-    // Save non-volatile registers
-    mov [rsp + 0 * 8], rbx
-    mov [rsp + 1 * 8], rbp
-    mov [rsp + 2 * 8], rsi
-    mov [rsp + 3 * 8], rdi
-    mov [rsp + 4 * 8], r12
-    mov [rsp + 5 * 8], r13
-    mov [rsp + 6 * 8], r14
-    mov [rsp + 7 * 8], r15
+    // Reserve home space, ten XMM slots and alignment padding.
+    sub rsp, 32 + 10 * 16 + 8
+    .allocstack (32 + 10 * 16 + 8)
 
-    // Save non-volatile xmm registers
-    movdqa xmmword ptr [rsp + 8 * 8 + 0 * 16], xmm6
-    movdqa xmmword ptr [rsp + 8 * 8 + 1 * 16], xmm7
-    movdqa xmmword ptr [rsp + 8 * 8 + 2 * 16], xmm8
-    movdqa xmmword ptr [rsp + 8 * 8 + 3 * 16], xmm9
-    movdqa xmmword ptr [rsp + 8 * 8 + 4 * 16], xmm10
-    movdqa xmmword ptr [rsp + 8 * 8 + 5 * 16], xmm11
-    movdqa xmmword ptr [rsp + 8 * 8 + 6 * 16], xmm12
-    movdqa xmmword ptr [rsp + 8 * 8 + 7 * 16], xmm13
-    movdqa xmmword ptr [rsp + 8 * 8 + 8 * 16], xmm14
-    movdqa xmmword ptr [rsp + 8 * 8 + 9 * 16], xmm15
+    movdqa xmmword ptr [rsp + 32 + 0 * 16], xmm6
+    .savexmm128 xmm6, (32 + 0 * 16)
+    movdqa xmmword ptr [rsp + 32 + 1 * 16], xmm7
+    .savexmm128 xmm7, (32 + 1 * 16)
+    movdqa xmmword ptr [rsp + 32 + 2 * 16], xmm8
+    .savexmm128 xmm8, (32 + 2 * 16)
+    movdqa xmmword ptr [rsp + 32 + 3 * 16], xmm9
+    .savexmm128 xmm9, (32 + 3 * 16)
+    movdqa xmmword ptr [rsp + 32 + 4 * 16], xmm10
+    .savexmm128 xmm10, (32 + 4 * 16)
+    movdqa xmmword ptr [rsp + 32 + 5 * 16], xmm11
+    .savexmm128 xmm11, (32 + 5 * 16)
+    movdqa xmmword ptr [rsp + 32 + 6 * 16], xmm12
+    .savexmm128 xmm12, (32 + 6 * 16)
+    movdqa xmmword ptr [rsp + 32 + 7 * 16], xmm13
+    .savexmm128 xmm13, (32 + 7 * 16)
+    movdqa xmmword ptr [rsp + 32 + 8 * 16], xmm14
+    .savexmm128 xmm14, (32 + 8 * 16)
+    movdqa xmmword ptr [rsp + 32 + 9 * 16], xmm15
+    .savexmm128 xmm15, (32 + 9 * 16)
 
     .ENDPROLOG
 
@@ -113,29 +130,27 @@ call_setjmpex:
     call r10 // _setjmp or _setjmpex
 GLOBAL_LABEL setjmp_return_address
 
-    // Restore non-volatile registers
-    mov rbx, [rsp + 0 * 8]
-    mov rbp, [rsp + 1 * 8]
-    mov rsi, [rsp + 2 * 8]
-    mov rdi, [rsp + 3 * 8]
-    mov r12, [rsp + 4 * 8]
-    mov r13, [rsp + 5 * 8]
-    mov r14, [rsp + 6 * 8]
-    mov r15, [rsp + 7 * 8]
-
     // Restore non-volatile xmm registers
-    movdqa xmm6,  xmmword ptr [rsp + 8 * 8 + 0 * 16]
-    movdqa xmm7,  xmmword ptr [rsp + 8 * 8 + 1 * 16]
-    movdqa xmm8,  xmmword ptr [rsp + 8 * 8 + 2 * 16]
-    movdqa xmm9,  xmmword ptr [rsp + 8 * 8 + 3 * 16]
-    movdqa xmm10, xmmword ptr [rsp + 8 * 8 + 4 * 16]
-    movdqa xmm11, xmmword ptr [rsp + 8 * 8 + 5 * 16]
-    movdqa xmm12, xmmword ptr [rsp + 8 * 8 + 6 * 16]
-    movdqa xmm13, xmmword ptr [rsp + 8 * 8 + 7 * 16]
-    movdqa xmm14, xmmword ptr [rsp + 8 * 8 + 8 * 16]
-    movdqa xmm15, xmmword ptr [rsp + 8 * 8 + 9 * 16]
+    movdqa xmm6,  xmmword ptr [rsp + 32 + 0 * 16]
+    movdqa xmm7,  xmmword ptr [rsp + 32 + 1 * 16]
+    movdqa xmm8,  xmmword ptr [rsp + 32 + 2 * 16]
+    movdqa xmm9,  xmmword ptr [rsp + 32 + 3 * 16]
+    movdqa xmm10, xmmword ptr [rsp + 32 + 4 * 16]
+    movdqa xmm11, xmmword ptr [rsp + 32 + 5 * 16]
+    movdqa xmm12, xmmword ptr [rsp + 32 + 6 * 16]
+    movdqa xmm13, xmmword ptr [rsp + 32 + 7 * 16]
+    movdqa xmm14, xmmword ptr [rsp + 32 + 8 * 16]
+    movdqa xmm15, xmmword ptr [rsp + 32 + 9 * 16]
 
-    add rsp, 8 * 8 + 10 * 16 + 8 // Restore stack pointer
+    add rsp, 32 + 10 * 16 + 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
     ret
 
 .ENDP

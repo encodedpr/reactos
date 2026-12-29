@@ -680,13 +680,14 @@ __forceinline uint32_t __cdecl count_sequential_high_zeroes(uint32_t const u) th
 // This function [1] uses only two 32-bit multiplies instead of the three required
 // for general 64-bit x 64-bit multiplication, and [2] is inlineable, allowing the
 // compile to elide the extreme overhead of calling the _allmul function.
-#if defined(_M_IX86) && !defined(_M_HYBRID_X86_ARM64)
+// GCC can use EDX:EAX to address a later operand after the first mul.
+// Let it generate the multiply from the portable expression instead.
+#if defined(_MSC_VER) && defined(_M_IX86) && !defined(_M_HYBRID_X86_ARM64)
     __forceinline uint64_t __cdecl multiply_64_32(
         uint64_t const multiplicand,
         uint32_t const multiplier
         ) throw()
     {
-       #ifdef _MSC_VER
         __asm
         {
             mov eax, dword ptr [multiplicand + 4]
@@ -699,21 +700,6 @@ __forceinline uint32_t __cdecl count_sequential_high_zeroes(uint32_t const u) th
 
             add edx, ecx
         }
-        #else // ^^^ _MSC_VER ^^^ // vvv !_MSC_VER vvv //
-	    uint64_t retval;
-	    __asm__(
-            "mull %[multiplier]\n"
-            "movl %%eax, %%ecx\n"
-            "movl %[multiplicand_lo], %%eax\n"
-            "mull %[multiplier]\n"
-            "addl %%ecx, %%edx\n"
-            : "=A" (retval)
-            : [multiplicand_hi] "a" ((uint32_t)((multiplicand >> 32) & 0xFFFFFFFF)),
-              [multiplicand_lo] "rm" ((uint32_t)((multiplicand >>  0) & 0xFFFFFFFF)),
-              [multiplier] "rm" (multiplier)
-            : "ecx" );
-        return retval;
-        #endif // !_MSC_VER
     }
 #else
     __forceinline uint64_t __cdecl multiply_64_32(

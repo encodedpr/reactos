@@ -190,14 +190,18 @@ typedef struct __JUMP_BUFFER {
 #endif
 
 #ifdef USE_MINGW_SETJMP_TWO_ARGS
-#ifndef _INC_SETJMPEX
-#if defined(__x86_64)
+#if defined(__x86_64) && defined(__GNUC__) && !defined(__clang__)
+/* GCC uses RBP with zero frame offset when a frame address is requested.
+ * PSEH can force this frame even when RSP points below it. */
+# define mingw_getsp() __builtin_frame_address(0)
+#elif defined(__x86_64)
 # define mingw_getsp() \
   ({ void* value; __asm__ __volatile__("movq %%rsp, %[value]" : [value] "=r" (value)); value; })
 #elif defined(_X86_)
 # define mingw_getsp() \
   ({ void* value; __asm__ __volatile__("movl %%esp, %[value]" : [value] "=r" (value)); value; })
 #endif
+#ifndef _INC_SETJMPEX
 #define setjmp(BUF) _setjmp((BUF),mingw_getsp())
   int __MINGW_NOTHROW __cdecl _setjmp(jmp_buf _Buf,void *_Ctx);
 #else /* _INC_SETJMPEX */

@@ -37,16 +37,13 @@
 #include <asm.inc>
 
 PUBLIC _cos
+EXTERN __x87_sincos:PROC
 
 /* FUNCTIONS ***************************************************************/
 .code
 
 _cos:
-        push    ebp
-        mov     ebp,esp                 // Point to the stack frame
-        fld     qword ptr [ebp+8]       // Load real from stack
-        fcos                            // Take the cosine
-        pop     ebp
-        ret
+        mov     ecx, 1                 // Select the next quadrant
+        jmp     __x87_sincos
 
 END

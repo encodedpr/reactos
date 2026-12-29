@@ -98,8 +98,9 @@ KiInitializeContextThread(IN PKTHREAD Thread,
         /* Tell the thread it will run in User Mode */
         Thread->PreviousMode = UserMode;
 
-        /* Set the Thread's NPX State */
-        Thread->NpxState = SharedUserData->XState.EnabledFeatures;
+        /* Without XSAVE, EnabledFeatures is zero but FXSAVE still handles x87 state. */
+        Thread->NpxState = SharedUserData->XState.EnabledFeatures |
+                           XSTATE_MASK_LEGACY_FLOATING_POINT;
         Thread->Header.NpxIrql = PASSIVE_LEVEL;
 
         /* Make sure, we have control registers, disable debug registers */

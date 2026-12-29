@@ -9,12 +9,11 @@
 
 double round(double arg)
 {
-    /* Preserve the sign of zero. */
-    if (arg == 0.0)
-        return arg;
-
     if (arg < 0.0)
         return ceil(arg - 0.5);
-    else
+    if (arg > 0.0)
         return floor(arg + 0.5);
+
+    /* Preserve signed zero and avoid arithmetic on NaNs. */
+    return arg;
 }

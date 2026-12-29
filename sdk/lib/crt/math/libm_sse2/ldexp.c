@@ -48,7 +48,7 @@ double FN_PROTOTYPE_REF(ldexp)(double x, int n)
     val.u32[1] = val.u32[1] & 0x7fffffff; /* remove the sign bit */
 
     if (val.u64 > 0x7ff0000000000000)     /* x is NaN */
-        #ifdef WINDOWS
+        #if defined(WINDOWS) || defined(__REACTOS__)
         return __amd_handle_error("ldexp", __amd_ldexp, val_x.u64|0x0008000000000000, _DOMAIN, 0, EDOM, x, n, 2);
         #else
         {

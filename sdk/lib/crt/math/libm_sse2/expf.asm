@@ -104,6 +104,7 @@ fname PROC FRAME
 
     ; Do this to avoid possible exceptions from a NaN argument.
     movd        edx, xmm0
+    mov         eax, edx
     btr         edx,31
     cmp         edx, DWORD PTR __real_inf
     jge         Lexpf_x_is_inf_or_nan
@@ -173,7 +174,7 @@ ALIGN 16
 Lexpf_y_is_zero:
 
     movss       xmm1, DWORD PTR __real_zero
-    movd        xmm0, edx
+    movd        xmm0, eax
     mov         r8d, DWORD PTR __flag_y_zero
 
     call        fname_special
@@ -183,7 +184,7 @@ ALIGN 16
 Lexpf_y_is_inf:
 
     movss       xmm1, DWORD PTR __real_inf
-    movd        xmm0, edx
+    movd        xmm0, eax
     mov         r8d, DWORD PTR __flag_y_inf
 
     call        fname_special
@@ -191,6 +192,7 @@ Lexpf_y_is_inf:
 
 ALIGN 16
 Lexpf_x_is_inf_or_nan:
+    movd        edx, xmm0       ; restore sign cleared for magnitude comparison
 
     cmp         edx, DWORD PTR __real_inf
     je          Lexpf_finish
@@ -272,7 +274,7 @@ ALIGN 16
 Lexpf_fma3_y_is_zero:
 
     vmovss       xmm1, DWORD PTR __real_zero
-    vmovd        xmm0, edx
+    vmovd        xmm0, eax
     mov          r8d, DWORD PTR __flag_y_zero
 
     call         fname_special
@@ -282,7 +284,7 @@ ALIGN 16
 Lexpf_fma3_y_is_inf:
 
     vmovss       xmm1, DWORD PTR __real_inf
-    vmovd        xmm0, edx
+    vmovd        xmm0, eax
     mov          r8d, DWORD PTR __flag_y_inf
 
     call         fname_special
