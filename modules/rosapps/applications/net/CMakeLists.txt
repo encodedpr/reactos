@@ -3,3 +3,8 @@ add_subdirectory(netreg)
 add_subdirectory(niclist)
 add_subdirectory(roshttpd)
 add_subdirectory(tditest)
+
+set(WEBKIT_SOURCE_DIR "" CACHE PATH "Path to a WebKit r200381 checkout")
+if(WEBKIT_SOURCE_DIR AND ARCH STREQUAL "i386")
+    add_subdirectory(webkit EXCLUDE_FROM_ALL)
+endif()

@@ -665,12 +665,12 @@ UnLslR(FileInfoListPtr filp, LineListPtr llp, int serverType)
 						maxPlugLen = (size_t) plugend;
 				}
 			} else {
-				fi.plug = (char *) malloc(32);
+				static const char defaultPlug[] = "----------   1 ftpuser  ftpusers";
+				fi.plug = StrDup(defaultPlug);
 				if (fi.plug != NULL) {
-					strcpy(fi.plug, "----------   1 ftpuser  ftpusers");
 					fi.plug[0] = (char) ftype;
-					if (30 > maxPlugLen)
-						maxPlugLen = (size_t) 30;
+					if (sizeof(defaultPlug) - 1 > maxPlugLen)
+						maxPlugLen = sizeof(defaultPlug) - 1;
 				}
 			}
 			(void) AddFileInfo(filp, &fi);
