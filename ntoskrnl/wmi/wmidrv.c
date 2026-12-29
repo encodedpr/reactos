@@ -69,21 +69,20 @@ typedef struct _WMI_SET_MARK
     WCHAR Mark[1];
 } WMI_SET_MARK, *PWMI_SET_MARK;
 
-PDEVICE_OBJECT WmipServiceDeviceObject;
-PDEVICE_OBJECT WmipAdminDeviceObject;
-FAST_IO_DISPATCH WmipFastIoDispatch;
+PDEVICE_OBJECT WmipDataDevice;
+PDEVICE_OBJECT WmipAdminDevice;
 
 
 /* FUNCTIONS *****************************************************************/
 
-DRIVER_DISPATCH WmipOpenCloseCleanup;
-DRIVER_DISPATCH WmipIoControl;
-DRIVER_DISPATCH WmipSystemControl;
-DRIVER_DISPATCH WmipShutdown;
+DRIVER_DISPATCH WmipOpenCloseDispatch;
+DRIVER_DISPATCH WmipDeviceControlDispatch;
+DRIVER_DISPATCH WmipSystemControlDispatch;
+DRIVER_DISPATCH WmipShutdownDispatch;
 
 NTSTATUS
 NTAPI
-WmipOpenCloseCleanup(
+WmipOpenCloseDispatch(
     _In_ PDEVICE_OBJECT DeviceObject,
     _Inout_ PIRP Irp)
 {
@@ -93,26 +92,6 @@ WmipOpenCloseCleanup(
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
-WmiTraceEvent(
-    PVOID InputBuffer,
-    KPROCESSOR_MODE PreviousMode)
-{
-    UNIMPLEMENTED_DBGBREAK();
-    return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
-WmiTraceUserMessage(
-    PVOID InputBuffer,
-    ULONG InputBufferLength)
-{
-    UNIMPLEMENTED_DBGBREAK();
     return STATUS_SUCCESS;
 }
 
@@ -135,14 +114,21 @@ WmipCaptureGuidObjectAttributes(
                      sizeof(PVOID));
         *CapuredObjectAttributes = *GuidObjectAttributes;
 
+        if (!CapuredObjectAttributes->ObjectName)
+        {
+            _SEH2_YIELD(return STATUS_INVALID_PARAMETER);
+        }
+
         /* Probe and copy the object name UNICODE_STRING */
         ProbeForRead(CapuredObjectAttributes->ObjectName,
                      sizeof(UNICODE_STRING),
                      sizeof(PVOID));
         *CapturedObjectName = *CapuredObjectAttributes->ObjectName;
 
-        /* Check if the object name has the expected length */
-        if (CapturedObjectName->Length != 45 * sizeof(WCHAR))
+        /* GUID objects take no caller security, and the name must have the expected length */
+        if (CapuredObjectAttributes->SecurityDescriptor ||
+            CapuredObjectAttributes->SecurityQualityOfService ||
+            (CapturedObjectName->Length != WMI_GUID_OBJECT_NAME_LENGTH * sizeof(WCHAR)))
         {
             _SEH2_YIELD(return STATUS_INVALID_PARAMETER);
         }
@@ -154,10 +140,11 @@ WmipCaptureGuidObjectAttributes(
         RtlCopyMemory(ObjectNameBuffer,
                       CapturedObjectName->Buffer,
                       CapturedObjectName->Length);
+        ObjectNameBuffer[WMI_GUID_OBJECT_NAME_LENGTH] = UNICODE_NULL;
 
         /* Fix pointers */
         CapturedObjectName->Buffer = ObjectNameBuffer;
-        GuidObjectAttributes->ObjectName = CapturedObjectName;
+        CapuredObjectAttributes->ObjectName = CapturedObjectName;
     }
     _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
     {
@@ -171,7 +158,7 @@ WmipCaptureGuidObjectAttributes(
 
 static
 NTSTATUS
-WmipRegisterGuids(
+WmipAddProvider(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PVOID Buffer,
     _In_ ULONG InputLength,
@@ -181,7 +168,7 @@ WmipRegisterGuids(
     PWMIP_RESULT Result = (PWMIP_RESULT)Buffer;
     OBJECT_ATTRIBUTES LocalObjectAttributes;
     UNICODE_STRING LocalObjectName;
-    WCHAR LocalObjectNameBuffer[45 + 1];
+    WCHAR LocalObjectNameBuffer[WMI_GUID_OBJECT_NAME_LENGTH + 1];
     KPROCESSOR_MODE PreviousMode;
     HANDLE GuidObjectHandle;
     PVOID GuidObject;
@@ -216,14 +203,14 @@ WmipRegisterGuids(
     }
 
     /* Open a new GUID object */
-    Status = WmipOpenGuidObjectByName(&LocalObjectAttributes,
-                                      SPECIFIC_RIGHTS_ALL,
-                                      PreviousMode,
-                                      &GuidObjectHandle,
-                                      &GuidObject);
+    Status = WmipOpenGuidByName(&LocalObjectAttributes,
+                                SPECIFIC_RIGHTS_ALL,
+                                PreviousMode,
+                                &GuidObjectHandle,
+                                &GuidObject);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("WmipOpenGuidObjectByName failed: 0x%lx\n", Status);
+        DPRINT1("WmipOpenGuidByName failed: 0x%lx\n", Status);
         return Status;
     }
 
@@ -241,7 +228,7 @@ WmipRegisterGuids(
 
 static
 NTSTATUS
-WmipUnregisterGuids(
+WmipRemoveProvider(
     _In_ PVOID Buffer,
     _In_ ULONG InputLength,
     _Inout_ PULONG OutputLength)
@@ -252,7 +239,7 @@ WmipUnregisterGuids(
 
 VOID
 NTAPI
-WmipClearIrpObjectList(
+WmipDetachIrpObjects(
     _In_ PIRP Irp)
 {
     PWMIP_IRP_CONTEXT IrpContext;
@@ -281,12 +268,12 @@ WmipClearIrpObjectList(
 
 VOID
 NTAPI
-WmipNotificationIrpCancel(
+WmipCancelEventIrp(
     _In_ PDEVICE_OBJECT DeviceObject,
     _Inout_ PIRP Irp)
 {
     /* Clear the list */
-    WmipClearIrpObjectList(Irp);
+    WmipDetachIrpObjects(Irp);
 
     /* Release the cancel spin lock */
     IoReleaseCancelSpinLock(Irp->CancelIrql);
@@ -308,7 +295,7 @@ WmipInitializeIrpContext(
 
 static
 NTSTATUS
-WmipReceiveNotifications(
+WmipWaitForEvents(
     _Inout_ PIRP Irp,
     _In_ PVOID Buffer,
     _In_ ULONG InputLength,
@@ -345,7 +332,7 @@ WmipReceiveNotifications(
         // insert the objects into the IRP list
 
     /* Set our cancel routine for cleanup */
-    IoSetCancelRoutine(Irp, WmipNotificationIrpCancel);
+    IoSetCancelRoutine(Irp, WmipCancelEventIrp);
 
     /* Check if the IRP is already being cancelled */
     if (Irp->Cancel && IoSetCancelRoutine(Irp, NULL))
@@ -362,75 +349,131 @@ WmipReceiveNotifications(
     return Status;
 }
 
-typedef struct _WMI_OPEN_GUID_FOR_EVENTS
-{
-    POBJECT_ATTRIBUTES ObjectAttributes;
-    ACCESS_MASK DesiredAccess;
-    ULONG Unknown08;
-    ULONG Unknown0C;
-} WMI_OPEN_GUID_FOR_EVENTS, *PWMI_OPEN_GUID_FOR_EVENTS;
-
-typedef struct _WMIP_RESULT2
-{
-    ULONG Unknown00;
-    ULONG Unknown04;
-    HANDLE Handle;
-    ULONG Unknown0C;
-} WMIP_RESULT2, *PWMIP_RESULT2;
-
+/**
+ * @brief Handles the three IOCTLs that open a data block, for queries or for events.
+ */
 static
 NTSTATUS
-WmipOpenGuidForEvents(
-    PVOID Buffer,
-    ULONG InputLength,
-    PULONG OutputLength)
+WmipOpenDataBlock(
+    _In_ ULONG IoControlCode,
+    _Inout_ PVOID Buffer,
+    _In_ ULONG InputLength,
+    _In_ ULONG OutputLength)
 {
-    PWMI_OPEN_GUID_FOR_EVENTS OpenGuidForEvents = Buffer;
-    PWMIP_RESULT2 Result = (PWMIP_RESULT2)Buffer;
+    PWMI_OPEN_DATA_BLOCK_REQUEST OpenBlock = Buffer;
     OBJECT_ATTRIBUTES LocalObjectAttributes;
     UNICODE_STRING LocalObjectName;
-    WCHAR LocalObjectNameBuffer[45 + 1];
+    WCHAR LocalObjectNameBuffer[WMI_GUID_OBJECT_NAME_LENGTH + 1];
     KPROCESSOR_MODE PreviousMode;
     HANDLE GuidObjectHandle;
     PVOID GuidObject;
     NTSTATUS Status;
+    GUID Guid;
 
-    if ((InputLength != sizeof(WMI_OPEN_GUID_FOR_EVENTS)) ||
-        (*OutputLength != sizeof(WMIP_RESULT2)))
-    {
+    if ((InputLength != sizeof(*OpenBlock)) || (OutputLength != sizeof(*OpenBlock)))
         return STATUS_UNSUCCESSFUL;
-    }
 
     /* Capture object attributes */
     PreviousMode = ExGetPreviousMode();
-    Status = WmipCaptureGuidObjectAttributes(OpenGuidForEvents->ObjectAttributes,
+    Status = WmipCaptureGuidObjectAttributes(OpenBlock->ObjectAttributes,
                                              &LocalObjectAttributes,
                                              &LocalObjectName,
                                              LocalObjectNameBuffer,
                                              PreviousMode);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("ProbeAndCaptureGuidObjectAttributes failed: 0x%lx\n", Status);
+        DPRINT1("WmipCaptureGuidObjectAttributes failed: 0x%lx\n", Status);
         return Status;
     }
 
-    /* Open a new GUID object */
-    Status = WmipOpenGuidObjectByName(&LocalObjectAttributes,
-                                      OpenGuidForEvents->DesiredAccess,
-                                      PreviousMode,
-                                      &GuidObjectHandle,
-                                      &GuidObject);
+    if (LocalObjectAttributes.RootDirectory || LocalObjectAttributes.Attributes)
+        return STATUS_INVALID_PARAMETER;
+
+    Status = WmipGuidFromObjectName(&LocalObjectName, &Guid);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    /* Events can be waited for before a provider shows up, queries need one */
+    if ((IoControlCode == IOCTL_WMI_OPEN_DATA_BLOCK_FOR_QUERY) && !WmipIsDataBlockServed(&Guid))
+        return STATUS_WMI_GUID_NOT_FOUND;
+
+    Status = WmipOpenGuid(&Guid,
+                          OpenBlock->DesiredAccess,
+                          PreviousMode,
+                          &GuidObjectHandle,
+                          &GuidObject);
     if (!NT_SUCCESS(Status))
     {
-        DPRINT1("WmipOpenGuidObjectByName failed: 0x%lx\n", Status);
+        DPRINT1("WmipOpenGuid failed: 0x%lx\n", Status);
         return Status;
     }
-
-    Result->Handle = GuidObjectHandle;
 
     ObDereferenceObject(GuidObject);
 
+    /* Return the handle (user mode will close it) */
+    OpenBlock->Handle64 = 0;
+    OpenBlock->Handle = GuidObjectHandle;
+
     return STATUS_SUCCESS;
+}
+
+/**
+ * @brief Handles IOCTL_WMI_READ_DATA_BLOCK. The input is a WNODE_HEADER with the block handle.
+ *
+ * An output buffer smaller than WMIP_MIN_ALL_DATA_SIZE fails with STATUS_BUFFER_TOO_SMALL.
+ * One that holds at least that much but not all the data gets a WNODE_TOO_SMALL with the needed size.
+ */
+static
+NTSTATUS
+WmipReadDataBlock(
+    _Inout_ PVOID Buffer,
+    _In_ ULONG InputLength,
+    _Inout_ PULONG OutputLength)
+{
+    PWNODE_HEADER Wnode = Buffer;
+    PWNODE_TOO_SMALL TooSmall = Buffer;
+    PVOID GuidObject;
+    ULONG Size;
+    NTSTATUS Status;
+
+    if (*OutputLength < WMIP_MIN_ALL_DATA_SIZE)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    if ((InputLength < sizeof(*Wnode)) ||
+        (Wnode->BufferSize != InputLength) ||
+        !(Wnode->Flags & WNODE_FLAG_ALL_DATA) ||
+        (Wnode->Flags & ~(WNODE_FLAG_ALL_DATA | WNODE_FLAG_STATIC_INSTANCE_NAMES)))
+    {
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    Status = ObReferenceObjectByHandle(Wnode->KernelHandle,
+                                       WMIGUID_QUERY,
+                                       WmipGuidObjectType,
+                                       ExGetPreviousMode(),
+                                       &GuidObject,
+                                       NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Size = *OutputLength;
+    Status = IoWMIQueryAllData(GuidObject, &Size, Buffer);
+    if (Status == STATUS_BUFFER_TOO_SMALL)
+    {
+        RtlZeroMemory(TooSmall, sizeof(*TooSmall));
+        TooSmall->WnodeHeader.BufferSize = sizeof(*TooSmall);
+        TooSmall->WnodeHeader.Flags = WNODE_FLAG_TOO_SMALL;
+        TooSmall->SizeNeeded = Size;
+        Size = sizeof(*TooSmall);
+        Status = STATUS_SUCCESS;
+    }
+
+    ObDereferenceObject(GuidObject);
+
+    if (NT_SUCCESS(Status))
+        *OutputLength = Size;
+
+    return Status;
 }
 
 static
@@ -445,7 +488,7 @@ WmiSetMark(
 
 NTSTATUS
 NTAPI
-WmipIoControl(
+WmipDeviceControlDispatch(
     _In_ PDEVICE_OBJECT DeviceObject,
     _Inout_ PIRP Irp)
 {
@@ -468,29 +511,29 @@ WmipIoControl(
     switch (IoControlCode)
     {
 
-        case IOCTL_WMI_REGISTER_GUIDS:
+        case IOCTL_WMI_ADD_PROVIDER:
         {
-            Status = WmipRegisterGuids(DeviceObject,
+            Status = WmipAddProvider(DeviceObject,
+                                     Buffer,
+                                     InputLength,
+                                     &OutputLength);
+            break;
+        }
+
+        case IOCTL_WMI_REMOVE_PROVIDER:
+        {
+            Status = WmipRemoveProvider(Buffer,
+                                        InputLength,
+                                        &OutputLength);
+            break;
+        }
+
+        case IOCTL_WMI_WAIT_FOR_EVENTS:
+        {
+            Status = WmipWaitForEvents(Irp,
                                        Buffer,
                                        InputLength,
                                        &OutputLength);
-            break;
-        }
-
-        case IOCTL_WMI_UNREGISTER_GUIDS:
-        {
-            Status = WmipUnregisterGuids(Buffer,
-                                         InputLength,
-                                         &OutputLength);
-            break;
-        }
-
-        case IOCTL_WMI_RECEIVE_NOTIFICATIONS:
-        {
-            Status = WmipReceiveNotifications(Irp,
-                                              Buffer,
-                                              InputLength,
-                                              &OutputLength);
             break;
         }
 
@@ -501,13 +544,21 @@ WmipIoControl(
             break;
         }
 
-        case IOCTL_WMI_OPEN_GUID_FOR_EVENTS:
+        case IOCTL_WMI_OPEN_DATA_BLOCK:
+        case IOCTL_WMI_OPEN_DATA_BLOCK_FOR_QUERY:
+        case IOCTL_WMI_OPEN_DATA_BLOCK_FOR_EVENTS:
         {
-            Status = WmipOpenGuidForEvents(Buffer, InputLength, &OutputLength);
+            Status = WmipOpenDataBlock(IoControlCode, Buffer, InputLength, OutputLength);
             break;
         }
 
-        case IOCTL_WMI_SET_MARK:
+        case IOCTL_WMI_READ_DATA_BLOCK:
+        {
+            Status = WmipReadDataBlock(Buffer, InputLength, &OutputLength);
+            break;
+        }
+
+        case IOCTL_WMI_LOG_MARK:
         {
             if (InputLength < FIELD_OFFSET(WMI_SET_MARK, Mark))
             {
@@ -522,7 +573,6 @@ WmipIoControl(
         default:
             DPRINT1("Unsupported yet IOCTL: 0x%lx\n", IoControlCode);
             Status = STATUS_INVALID_DEVICE_REQUEST;
-            __debugbreak();
             break;
     }
 
@@ -538,7 +588,7 @@ WmipIoControl(
 
 NTSTATUS
 NTAPI
-WmipSystemControl(
+WmipSystemControlDispatch(
   _Inout_  PDEVICE_OBJECT DeviceObject,
   _Inout_  PIRP Irp)
 {
@@ -548,57 +598,13 @@ WmipSystemControl(
 
 NTSTATUS
 NTAPI
-WmipShutdown(
+WmipShutdownDispatch(
   _Inout_  PDEVICE_OBJECT DeviceObject,
   _Inout_  PIRP Irp)
 {
     Irp->IoStatus.Status = STATUS_SUCCESS;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return STATUS_SUCCESS;
-}
-
-_Function_class_(FAST_IO_DEVICE_CONTROL)
-_IRQL_requires_same_
-BOOLEAN
-NTAPI
-WmipFastIoDeviceControl(
-    _In_ PFILE_OBJECT FileObject,
-    _In_ BOOLEAN Wait,
-    _In_opt_ PVOID InputBuffer,
-    _In_ ULONG InputBufferLength,
-    _Out_opt_ PVOID OutputBuffer,
-    _In_ ULONG OutputBufferLength,
-    _In_ ULONG IoControlCode,
-    _Out_ PIO_STATUS_BLOCK IoStatus,
-    _In_ PDEVICE_OBJECT DeviceObject)
-{
-    PAGED_CODE();
-
-    if (IoControlCode == IOCTL_WMI_TRACE_EVENT)
-    {
-        if (InputBufferLength < 0x30)
-        {
-            DPRINT1("Buffer too small\n");
-            return FALSE;
-        }
-
-        IoStatus->Status = WmiTraceEvent(InputBuffer, ExGetPreviousMode());
-        return TRUE;
-    }
-    else if (IoControlCode == IOCTL_WMI_TRACE_USER_MESSAGE)
-    {
-        if (InputBufferLength < 0x30)
-        {
-            DPRINT1("Buffer too small\n");
-            return FALSE;
-        }
-
-        IoStatus->Status = WmiTraceUserMessage(InputBuffer, InputBufferLength);
-        return TRUE;
-    }
-
-    DPRINT1("Invalid io control code for fast dispatch: 0x%lx\n", IoControlCode);
-    return FALSE;
 }
 
 NTSTATUS
@@ -633,7 +639,7 @@ WmipDriverEntry(
                             FILE_DEVICE_UNKNOWN,
                             FILE_DEVICE_SECURE_OPEN,
                             0,
-                            &WmipServiceDeviceObject);
+                            &WmipDataDevice);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Failed to create service device: 0x%lx\n", Status);
@@ -645,7 +651,7 @@ WmipDriverEntry(
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("IoCreateSymbolicLink() failed: 0x%lx\n", Status);
-        IoDeleteDevice(WmipServiceDeviceObject);
+        IoDeleteDevice(WmipDataDevice);
         return Status;
     }
 
@@ -656,11 +662,11 @@ WmipDriverEntry(
                             FILE_DEVICE_UNKNOWN,
                             FILE_DEVICE_SECURE_OPEN,
                             0,
-                            &WmipAdminDeviceObject);
+                            &WmipAdminDevice);
     if (!NT_SUCCESS(Status))
     {
         DPRINT1("Failed to create admin device: 0x%lx\n", Status);
-        IoDeleteDevice(WmipServiceDeviceObject);
+        IoDeleteDevice(WmipDataDevice);
         IoDeleteSymbolicLink(&ServiceDosDeviceName);
         return Status;
     }
@@ -671,34 +677,28 @@ WmipDriverEntry(
     {
         DPRINT1("IoCreateSymbolicLink() failed: 0x%lx\n", Status);
         IoDeleteSymbolicLink(&ServiceDosDeviceName);
-        IoDeleteDevice(WmipServiceDeviceObject);
-        IoDeleteDevice(WmipAdminDeviceObject);
+        IoDeleteDevice(WmipDataDevice);
+        IoDeleteDevice(WmipAdminDevice);
         return Status;
     }
 
     /* Initialize dispatch routines */
-    DriverObject->MajorFunction[IRP_MJ_CREATE] = WmipOpenCloseCleanup;
-    DriverObject->MajorFunction[IRP_MJ_CLOSE] = WmipOpenCloseCleanup;
-    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = WmipIoControl;
-    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = WmipOpenCloseCleanup;
-    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = WmipSystemControl;
-    DriverObject->MajorFunction[IRP_MJ_SHUTDOWN] = WmipShutdown;
-
-    /* Initialize fast dispatch */
-    RtlZeroMemory(&WmipFastIoDispatch, sizeof(WmipFastIoDispatch));
-    WmipFastIoDispatch.SizeOfFastIoDispatch = sizeof(WmipFastIoDispatch);
-    WmipFastIoDispatch.FastIoDeviceControl = WmipFastIoDeviceControl;
-    DriverObject->FastIoDispatch = &WmipFastIoDispatch;
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = WmipOpenCloseDispatch;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = WmipOpenCloseDispatch;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = WmipDeviceControlDispatch;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = WmipOpenCloseDispatch;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = WmipSystemControlDispatch;
+    DriverObject->MajorFunction[IRP_MJ_SHUTDOWN] = WmipShutdownDispatch;
 
     /* Register the WMI service device */
-    IoWMIRegistrationControl(WmipServiceDeviceObject, WMIREG_ACTION_REGISTER);
+    IoWMIRegistrationControl(WmipDataDevice, WMIREG_ACTION_REGISTER);
 
     /* Register a shutdown notification */
-    IoRegisterShutdownNotification(WmipServiceDeviceObject);
+    IoRegisterShutdownNotification(WmipDataDevice);
 
     /* Initialization is done */
-    WmipServiceDeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
-    WmipAdminDeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
+    WmipDataDevice->Flags &= ~DO_DEVICE_INITIALIZING;
+    WmipAdminDevice->Flags &= ~DO_DEVICE_INITIALIZING;
 
     return STATUS_SUCCESS;
 }

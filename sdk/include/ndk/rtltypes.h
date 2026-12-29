@@ -222,6 +222,8 @@ C_ASSERT(HEAP_CREATE_VALID_MASK == 0x0007F0FF);
 #define RTL_REGISTRY_MAXIMUM                                6
 #define RTL_REGISTRY_HANDLE                                 0x40000000
 #define RTL_REGISTRY_OPTIONAL                               0x80000000
+
+/* RTL_QUERY_REGISTRY_TABLE.Flags */
 #define RTL_QUERY_REGISTRY_SUBKEY                           0x00000001
 #define RTL_QUERY_REGISTRY_TOPKEY                           0x00000002
 #define RTL_QUERY_REGISTRY_REQUIRED                         0x00000004
@@ -229,6 +231,11 @@ C_ASSERT(HEAP_CREATE_VALID_MASK == 0x0007F0FF);
 #define RTL_QUERY_REGISTRY_NOEXPAND                         0x00000010
 #define RTL_QUERY_REGISTRY_DIRECT                           0x00000020
 #define RTL_QUERY_REGISTRY_DELETE                           0x00000040
+#define RTL_QUERY_REGISTRY_NOSTRING                         0x00000080 // deprecated
+#define RTL_QUERY_REGISTRY_TYPECHECK                        0x00000100
+
+#define RTL_QUERY_REGISTRY_TYPECHECK_SHIFT  24
+#define RTL_QUERY_REGISTRY_TYPECHECK_MASK   (0xff << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT)
 
 //
 // Versioning
@@ -1233,12 +1240,12 @@ typedef struct _RTL_FLS_DATA
 //
 // Unload Event Trace Structure for RtlGetUnloadEventTrace
 //
-#define RTL_UNLOAD_EVENT_TRACE_NUMBER 16
+#define RTL_UNLOAD_EVENT_TRACE_NUMBER 64
 
 typedef struct _RTL_UNLOAD_EVENT_TRACE
 {
     PVOID BaseAddress;
-    ULONG SizeOfImage;
+    SIZE_T SizeOfImage;
     ULONG Sequence;
     ULONG TimeDateStamp;
     ULONG CheckSum;
@@ -1763,6 +1770,19 @@ typedef struct _RTL_TIME_ZONE_INFORMATION
     LONG DaylightBias;
 } RTL_TIME_ZONE_INFORMATION, *PRTL_TIME_ZONE_INFORMATION;
 
+typedef struct _RTL_DYNAMIC_TIME_ZONE_INFORMATION
+{
+    LONG Bias;
+    WCHAR StandardName[32];
+    TIME_FIELDS StandardDate;
+    LONG StandardBias;
+    WCHAR DaylightName[32];
+    TIME_FIELDS DaylightDate;
+    LONG DaylightBias;
+    WCHAR TimeZoneKeyName[128];
+    BOOLEAN DynamicDaylightTimeDisabled;
+} RTL_DYNAMIC_TIME_ZONE_INFORMATION, *PRTL_DYNAMIC_TIME_ZONE_INFORMATION;
+
 //
 // Hotpatch Header
 //
@@ -2051,6 +2071,75 @@ typedef struct _UNWIND_HISTORY_TABLE
     UCHAR  GlobalHint;
     UCHAR  Search;
     UCHAR  Once;
+    ULONG64 LowAddress;
+    ULONG64 HighAddress;
+    UNWIND_HISTORY_TABLE_ENTRY Entry[UNWIND_HISTORY_TABLE_SIZE];
+} UNWIND_HISTORY_TABLE, *PUNWIND_HISTORY_TABLE;
+
+#elif defined(_M_ARM64)
+
+typedef struct _KNONVOLATILE_CONTEXT_POINTERS
+{
+    PULONG64 X19;
+    PULONG64 X20;
+    PULONG64 X21;
+    PULONG64 X22;
+    PULONG64 X23;
+    PULONG64 X24;
+    PULONG64 X25;
+    PULONG64 X26;
+    PULONG64 X27;
+    PULONG64 X28;
+    PULONG64 Fp;
+    PULONG64 Lr;
+    PULONG64 D8;
+    PULONG64 D9;
+    PULONG64 D10;
+    PULONG64 D11;
+    PULONG64 D12;
+    PULONG64 D13;
+    PULONG64 D14;
+    PULONG64 D15;
+} KNONVOLATILE_CONTEXT_POINTERS, *PKNONVOLATILE_CONTEXT_POINTERS;
+
+#define UNW_FLAG_NHANDLER 0x0
+#define UNW_FLAG_EHANDLER 0x1
+#define UNW_FLAG_UHANDLER 0x2
+
+typedef struct _RUNTIME_FUNCTION
+{
+    ULONG BeginAddress;
+    union
+    {
+        ULONG UnwindData;
+        struct
+        {
+            ULONG Flag : 2;
+            ULONG FunctionLength : 11;
+            ULONG RegF : 3;
+            ULONG RegI : 4;
+            ULONG H : 1;
+            ULONG CR : 2;
+            ULONG FrameSize : 9;
+        };
+    };
+} RUNTIME_FUNCTION, *PRUNTIME_FUNCTION;
+
+#define UNWIND_HISTORY_TABLE_SIZE 12
+
+typedef struct _UNWIND_HISTORY_TABLE_ENTRY
+{
+    ULONG64 ImageBase;
+    PRUNTIME_FUNCTION FunctionEntry;
+} UNWIND_HISTORY_TABLE_ENTRY, *PUNWIND_HISTORY_TABLE_ENTRY;
+
+typedef struct _UNWIND_HISTORY_TABLE
+{
+    ULONG Count;
+    UCHAR LocalHint;
+    UCHAR GlobalHint;
+    UCHAR Search;
+    UCHAR Once;
     ULONG64 LowAddress;
     ULONG64 HighAddress;
     UNWIND_HISTORY_TABLE_ENTRY Entry[UNWIND_HISTORY_TABLE_SIZE];

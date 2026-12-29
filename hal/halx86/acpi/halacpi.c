@@ -37,12 +37,16 @@ LIST_ENTRY HalpAcpiTableMatchList;
 
 ULONG HalpInvalidAcpiTable;
 
-ULONG HalpPicVectorRedirect[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+ULONG HalpIsaIrqToGsi[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
 
 /* This determines the HAL type */
 BOOLEAN HalDisableFirmwareMapper = TRUE;
 PWCHAR HalHardwareIdString = L"acpipic_up";
 PWCHAR HalName = L"ACPI Compatible Eisa/Isa HAL";
+
+/* PM timer handed over by the ACPI driver */
+static ULONG HalpPmTimerPort;
+static BOOLEAN HalpPmTimerValExt;
 
 /* PRIVATE FUNCTIONS **********************************************************/
 
@@ -768,22 +772,25 @@ HalpAcpiTableCacheInit(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
 
 VOID
 NTAPI
-HaliAcpiTimerInit(IN ULONG TimerPort,
-                  IN ULONG TimerValExt)
+HaliAcpiTimerInit(
+    _In_ ULONG TimerPort,
+    _In_ BOOLEAN TimerValExt)
 {
     PAGED_CODE();
 
-    /* Is this in the init phase? */
-    if (!TimerPort)
+    /* No port means the FADT values */
+    if (TimerPort == 0)
     {
-        /* Get the data from the FADT */
-        TimerPort = HalpFixedAcpiDescTable.pm_tmr_blk_io_port;
-        TimerValExt = HalpFixedAcpiDescTable.flags & ACPI_TMR_VAL_EXT;
-        DPRINT1("ACPI Timer at: %lXh (EXT: %lu)\n", TimerPort, TimerValExt);
+        HalpPmTimerPort = HalpFixedAcpiDescTable.pm_tmr_blk_io_port;
+        HalpPmTimerValExt = (HalpFixedAcpiDescTable.flags & ACPI_TMR_VAL_EXT) ? TRUE : FALSE;
+
+        DPRINT1("ACPI timer at 0x%lX (%u-bit)\n", HalpPmTimerPort, HalpPmTimerValExt ? 32 : 24);
+        return;
     }
 
-    /* FIXME: Now proceed to the timer initialization */
-    //HalaAcpiTimerInit(TimerPort, TimerValExt);
+    /* FIXME: timekeeping does not use the PM timer yet */
+    HalpPmTimerPort = TimerPort;
+    HalpPmTimerValExt = TimerValExt;
 }
 
 CODE_SEG("INIT")
@@ -842,8 +849,8 @@ HalpSetupAcpiPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
         HalpPhysicalMemoryMayAppearAbove4GB = TRUE;
     }
 
-    /* Setup the ACPI timer */
-    HaliAcpiTimerInit(0, 0);
+    /* Set up the ACPI timer from the FADT */
+    HaliAcpiTimerInit(0, FALSE);
 
     /* Do we have a low stub address yet? */
     if (!HalpLowStubPhysicalAddress.QuadPart)
@@ -864,6 +871,15 @@ HalpSetupAcpiPhase0(IN PLOADER_PARAMETER_BLOCK LoaderBlock)
     PhysicalAddress.QuadPart = 0x100000;
     HalpVirtAddrForFlush = HalpMapPhysicalMemory64(PhysicalAddress, 1);
     HalpPteForFlush = HalAddressToPte(HalpVirtAddrForFlush);
+
+    /* Route ISA interrupts through the translator */
+    HalGetInterruptTranslator = HalpGetInterruptTranslator;
+
+    /* The power management entry exists from dispatch table version 3 on */
+    if (HalDispatchTableVersion >= 3)
+    {
+        HalInitPowerManagement = HaliInitPowerManagement;
+    }
 
     /* Don't do this again */
     HalpProcessedACPIPhase0 = TRUE;
@@ -966,6 +982,9 @@ HalpInitializePciBus(VOID)
     /* Setup the PCI stub support */
     HalpInitializePciStubs();
 
+    /* Tell the resource arbiters where the configuration windows are */
+    HalpPublishMmConfigRanges();
+
     /* Set the NMI crash flag */
     HalpGetNMICrashFlag();
 }
@@ -997,6 +1016,66 @@ HalpBuildAddressMap(VOID)
     /* ACPI is magic baby */
 }
 
+/* FADT flag and boot architecture bit the reset path looks at */
+#define HALP_FADT_RESET_REGISTER_SUPPORTED  0x00000400
+#define HALP_FADT_BOOT_ARCH_8042            0x0002
+
+/**
+ * @brief
+ * Resets the machine through the FADT reset register when the firmware
+ * provides one, then through the keyboard controller when the platform has one.
+ */
+VOID
+NTAPI
+HalpWriteResetCommand(VOID)
+{
+    PGEN_ADDR ResetRegister = &HalpFixedAcpiDescTable.reset_reg;
+    PCI_SLOT_NUMBER Slot;
+    PUCHAR Mapping;
+
+    if ((HalpFixedAcpiDescTable.Header.Revision > 1) &&
+        (HalpFixedAcpiDescTable.flags & HALP_FADT_RESET_REGISTER_SUPPORTED) &&
+        (ResetRegister->Address.QuadPart != 0))
+    {
+        switch (ResetRegister->AddressSpaceID)
+        {
+            case 0:
+                Mapping = HalpMapPhysicalMemory64(ResetRegister->Address, 1);
+                if (Mapping)
+                    WRITE_REGISTER_UCHAR(Mapping, HalpFixedAcpiDescTable.reset_val);
+                break;
+
+            case 1:
+                WRITE_PORT_UCHAR((PUCHAR)(ULONG_PTR)ResetRegister->Address.LowPart,
+                                 HalpFixedAcpiDescTable.reset_val);
+                break;
+
+            case 2:
+                /* Device in the high dword, function and offset in the low one */
+                Slot.u.AsULONG = 0;
+                Slot.u.bits.DeviceNumber = ResetRegister->Address.HighPart & 0x1F;
+                Slot.u.bits.FunctionNumber = (ResetRegister->Address.LowPart >> 16) & 0x7;
+                HalSetBusDataByOffset(PCIConfiguration,
+                                      (ULONG)ResetRegister->Address.HighPart >> 16,
+                                      Slot.u.AsULONG,
+                                      &HalpFixedAcpiDescTable.reset_val,
+                                      ResetRegister->Address.LowPart & 0xFFFF,
+                                      sizeof(UCHAR));
+                break;
+        }
+
+        KeStallExecutionProcessor(500);
+    }
+
+    /* Before revision 5 the FADT cannot say that the keyboard controller is missing */
+    if ((HalpFixedAcpiDescTable.Header.Revision < 5) ||
+        (HalpFixedAcpiDescTable.boot_arch & HALP_FADT_BOOT_ARCH_8042))
+    {
+        WRITE_PORT_UCHAR((PUCHAR)0x64, 0xFE);
+        KeStallExecutionProcessor(5000);
+    }
+}
+
 CODE_SEG("INIT")
 BOOLEAN
 NTAPI
@@ -1015,11 +1094,40 @@ HalpIs16BitPortDecodeSupported(VOID)
     return CM_RESOURCE_PORT_16_BIT_DECODE;
 }
 
+/* IDT entries the APIC HALs give to the ACPI driver for device interrupts */
+#define HALP_ACPI_DEVICE_VECTOR_FIRST 0x51
+#define HALP_ACPI_DEVICE_VECTOR_LAST  0xBE
+
+static
+BOOLEAN
+NTAPI
+HalpIsAcpiDeviceVectorFree(
+    _In_ ULONG Vector)
+{
+    return !(HalpIDTUsageFlags[Vector].Flags & IDT_REGISTERED) &&
+           HalpIsVectorGrantable(Vector);
+}
+
 VOID
 NTAPI
 HalpAcpiDetectResourceListSize(OUT PULONG ListSize)
 {
+    ULONG Vector;
+
     PAGED_CODE();
+
+    if (HalpInterruptControllerType == HALP_INTERRUPT_CONTROLLER_APIC)
+    {
+        *ListSize = 0;
+        for (Vector = HALP_ACPI_DEVICE_VECTOR_FIRST;
+             Vector <= HALP_ACPI_DEVICE_VECTOR_LAST;
+             Vector++)
+        {
+            if (HalpIsAcpiDeviceVectorFree(Vector))
+                (*ListSize)++;
+        }
+        return;
+    }
 
     /* One element if there is a SCI */
     *ListSize = HalpFixedAcpiDescTable.sci_int_vector ? 1: 0;
@@ -1029,7 +1137,9 @@ NTSTATUS
 NTAPI
 HalpBuildAcpiResourceList(IN PIO_RESOURCE_REQUIREMENTS_LIST ResourceList)
 {
+    PIO_RESOURCE_DESCRIPTOR Descriptor;
     ULONG Interrupt;
+    ULONG Vector;
     PAGED_CODE();
     ASSERT(ResourceList != NULL);
 
@@ -1041,6 +1151,30 @@ HalpBuildAcpiResourceList(IN PIO_RESOURCE_REQUIREMENTS_LIST ResourceList)
     ResourceList->List[0].Revision = 1;
     ResourceList->List[0].Count = 0;
 
+    /* The APIC HALs hand the ACPI driver a block of IDT entries it assigns to devices */
+    if (HalpInterruptControllerType == HALP_INTERRUPT_CONTROLLER_APIC)
+    {
+        Descriptor = ResourceList->List[0].Descriptors;
+        for (Vector = HALP_ACPI_DEVICE_VECTOR_FIRST;
+             Vector <= HALP_ACPI_DEVICE_VECTOR_LAST;
+             Vector++)
+        {
+            if (!HalpIsAcpiDeviceVectorFree(Vector))
+                continue;
+
+            Descriptor->Type = CmResourceTypeInterrupt;
+            Descriptor->ShareDisposition = CmResourceShareDeviceExclusive;
+            Descriptor->u.Interrupt.MinimumVector = Vector;
+            Descriptor->u.Interrupt.MaximumVector = Vector;
+            Descriptor++;
+            ResourceList->List[0].Count++;
+
+            HalpGrantVector(Vector);
+        }
+
+        return STATUS_SUCCESS;
+    }
+
     /* Is there a SCI? */
     if (HalpFixedAcpiDescTable.sci_int_vector)
     {
@@ -1050,7 +1184,7 @@ HalpBuildAcpiResourceList(IN PIO_RESOURCE_REQUIREMENTS_LIST ResourceList)
         ResourceList->List[0].Descriptors[0].ShareDisposition = CmResourceShareShared;
 
         /* Get the interrupt number */
-        Interrupt = HalpPicVectorRedirect[HalpFixedAcpiDescTable.sci_int_vector];
+        Interrupt = HalpIsaIrqToGsi[HalpFixedAcpiDescTable.sci_int_vector];
         ResourceList->List[0].Descriptors[0].u.Interrupt.MinimumVector = Interrupt;
         ResourceList->List[0].Descriptors[0].u.Interrupt.MaximumVector = Interrupt;
 

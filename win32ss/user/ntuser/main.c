@@ -180,8 +180,6 @@ UserProcessDestroy(PEPROCESS Process)
     if (ppiScrnSaver == ppiCurrent)
         ppiScrnSaver = NULL;
 
-    IntFreeImeHotKeys();
-
     if (gpwlCache)
     {
         ExFreePoolWithTag(gpwlCache, USERTAG_WINDOWLIST);
@@ -552,8 +550,6 @@ InitThreadCallback(PETHREAD Thread)
     UserAssignmentLock((PVOID*)&(ptiCurrent->KeyboardLayout), pDefKL);
 
     ptiCurrent->TIF_flags &= ~TIF_INCLEANUP;
-
-    // FIXME: Flag SYSTEM threads with... TIF_SYSTEMTHREAD !!
 
     /* CSRSS threads have some special features */
     if (Process == gpepCSRSS || !gpepCSRSS)
@@ -958,6 +954,7 @@ DriverUnload(IN PDRIVER_OBJECT DriverObject)
 {
     // TODO: Do more cleanup!
 
+    IntFreeImeHotKeys();
     FreeFontSupport();
     ResetCsrApiPort();
     ResetCsrProcess();

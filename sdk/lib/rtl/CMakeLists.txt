@@ -17,15 +17,17 @@ if (CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
 endif()
 
 list(APPEND RTL_WINE_SOURCE
-    actctx.c
+    wine/actctx.c
+    wine/locale.c
+    wine/threadpool.c
     timerqueue.c
-    threadpool.c
 )
 list(APPEND RTL_WINE_SOURCE_VISTA
     product.c
-    threadpool.c
+    wine/threadpool.c
+    wine/locale.c
 )
-set_source_files_properties(threadpool.c PROPERTIES COMPILE_DEFINITIONS __WINESRC__)
+set_source_files_properties(wine/threadpool.c PROPERTIES COMPILE_DEFINITIONS __WINESRC__)
 
 if(MSVC)
     # Silence warning C4267: 'initializing': conversion from 'size_t' to 'const int', possible loss of data
@@ -126,6 +128,12 @@ elseif(ARCH STREQUAL "amd64")
         amd64/unwind.c
         amd64/stubs.c
         mem.c)
+elseif(ARCH STREQUAL "arm64")
+    list(APPEND ASM_SOURCE
+        arm64/debug_asm.s)
+    list(APPEND SOURCE
+        amd64/dynfntbl.c
+        arm64/unwind.c)
 elseif(ARCH STREQUAL "arm")
     list(APPEND ASM_SOURCE arm/debug_asm.S)
     list(APPEND SOURCE
@@ -153,9 +161,7 @@ list(APPEND SOURCE_VISTA
     runonce.c
     slist.c
     srw.c
-    threadpool.c
-    unicode_vista.c
-    utf8.c
+    timezone.c
     waitaddress.c
     wow64.c)
 

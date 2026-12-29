@@ -419,12 +419,21 @@ KiTimerListExpire(IN PLIST_ENTRY ExpiredListHead,
             else
 #endif
             {
-                /* Setup the DPC Entry */
-                DpcEntry[DpcCalls].Dpc = TimerDpc;
-                DpcEntry[DpcCalls].Routine = TimerDpc->DeferredRoutine;
-                DpcEntry[DpcCalls].Context = TimerDpc->DeferredContext;
-                DpcCalls++;
-                ASSERT(DpcCalls < MAX_TIMER_DPCS);
+                /* Queue it if the batch is full */
+                if (DpcCalls == MAX_TIMER_DPCS)
+                {
+                    KeInsertQueueDpc(TimerDpc,
+                                     UlongToPtr(SystemTime.LowPart),
+                                     UlongToPtr(SystemTime.HighPart));
+                }
+                else
+                {
+                    /* Setup the DPC Entry */
+                    DpcEntry[DpcCalls].Dpc = TimerDpc;
+                    DpcEntry[DpcCalls].Routine = TimerDpc->DeferredRoutine;
+                    DpcEntry[DpcCalls].Context = TimerDpc->DeferredContext;
+                    DpcCalls++;
+                }
             }
         }
     }
@@ -920,11 +929,14 @@ VOID
 NTAPI
 KeFlushQueuedDpcs(VOID)
 {
+    PKTHREAD Thread = KeGetCurrentThread();
+    BOOLEAN WasSystemAffinity = Thread->SystemAffinityActive;
+    KAFFINITY PreviousAffinity = Thread->Affinity;
+    BOOLEAN IsMoved = FALSE;
     ULONG ProcessorIndex;
     PKPRCB TargetPrcb;
 
     PAGED_CODE();
-    ASSERT(KeGetCurrentThread()->SystemAffinityActive == FALSE);
 
     /* Loop all processors */
     for (ProcessorIndex = 0; ProcessorIndex < KeNumberProcessors; ProcessorIndex++)
@@ -947,14 +959,18 @@ KeFlushQueuedDpcs(VOID)
                 /* Attach to the target processor. This will cause a DPC
                    interrupt on the target processor and flush all DPCs. */
                 KeSetSystemAffinityThread(TargetPrcb->SetMember);
+                IsMoved = TRUE;
             }
         }
     }
 
-    /* Revert back to user affinity */
-    if (KeGetCurrentThread()->SystemAffinityActive)
+    /* Give the caller back the affinity it had, which may be a system one */
+    if (IsMoved)
     {
-        KeRevertToUserAffinityThread();
+        if (WasSystemAffinity)
+            KeSetSystemAffinityThread(PreviousAffinity);
+        else
+            KeRevertToUserAffinityThread();
     }
 }
 

@@ -99,6 +99,8 @@ dll/win32/clusapi             # Synced to Wine-10.0
 dll/win32/combase             # Synced to Wine-10.0
 dll/win32/comcat              # Synced to Wine-10.0
 dll/win32/comdlg32            # Synced to Wine-10.0
+dll/win32/comctl32            # Synced to Wine-11.17
+dll/win32/comctl32_v6         # Synced to Wine-11.17
 dll/win32/coml2               # Synced to Wine-10.0
 dll/win32/compstui            # Synced to Wine-10.0
 dll/win32/credui              # Synced to Wine-10.0
@@ -277,11 +279,6 @@ dll/win32/xinput9_1_0         # Synced to WineStaging-2.9
 dll/win32/xmllite             # Synced to Wine-10.0
 dll/win32/xolehlp             # Synced to Wine-10.0
 
-comctl32 -
-  dll/win32/comctl32/button.c              # Forked at Wine-3.3
-  dll/win32/comctl32/datetime.c            # Synced to Wine-6.0
-  dll/win32/comctl32/*                     # Synced to Wine-5.0
-
 dll/cpl/bthprops              # Synced to Wine-10.0
 dll/cpl/inetcpl               # Synced to WineStaging-4.18
 
@@ -313,7 +310,8 @@ check Wine current sources first as it may already be fixed.
 
 sdk/lib/3rdparty/strmbase           # Synced to WineStaging-3.3
 
-sdk/lib/rtl/actctx.c                # Synced to Wine-10.0
+sdk/lib/rtl/wine/actctx.c           # Synced to Wine-10.0
+sdk/lib/rtl/wine/locale.c           # Synced to Wine-11.20
 sdk/lib/rtl/threadpool.c            # Synced to Wine-9.7
 
 advapi32 -
@@ -331,18 +329,16 @@ iphlpapi -
 
 kernel32 -
   dll/win32/kernel32/wine/actctx.c               # Synced to wine-3.3
-  dll/win32/kernel32/wine/comm.c                 # Synced to wine-3.3
+  dll/win32/kernel32/wine/comm.c                 # Synced to Wine-11.20
   dll/win32/kernel32/wine/lzexpand.c             # Synced to WineStaging-3.3
   dll/win32/kernel32/wine/profile.c              # Synced to WineStaging-3.3
   dll/win32/kernel32/wine/res.c                  # Partially synced to WineStaging-3.3
-  dll/win32/kernel32/winnls/string/casemap.c     # Synced to WineStaging-3.3
-  dll/win32/kernel32/winnls/string/collation.c   # Synced to WineStaging-3.3
-  dll/win32/kernel32/winnls/string/digitmap.c    # Synced to WineStaging-3.3
-  dll/win32/kernel32/winnls/string/fold.c        # Synced to WineStaging-3.3
-  dll/win32/kernel32/winnls/string/format_msg.c  # Synced to WineStaging-3.3
-  dll/win32/kernel32/winnls/string/locale.c      # Synced in wine-3.3
-  dll/win32/kernel32/winnls/string/lcformat.c    # Synced to WineStaging-3.21
-  dll/win32/kernel32/winnls/string/sortkey.c     # Synced to WineStaging-3.3
+  dll/win32/kernel32/winnls/string/localeansi.c  # Synced to Wine-11.20
+  dll/win32/kernel32/winnls/string/locale.c      # Synced to Wine-11.20
+
+kernelbase -
+  dll/win32/kernelbase/wine/*.c                  # Synced to Wine-10.0
+  dll/win32/kernelbase/wine/locale.c             # Synced to Wine-11.20
 
 lpk -
   dll/win32/lpk/bidi.c                           # Synced to Wine-4.9 (gdi32/bidi.c)

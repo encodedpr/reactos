@@ -1513,8 +1513,9 @@ AddDiskToList(
         /* Calculate the number of usable sectors */
         DiskEntry->StartSector.QuadPart = AlignDown(DiskEntry->LayoutBuffer->Gpt.StartingUsableOffset.QuadPart / DiskEntry->BytesPerSector,
                                                     DiskEntry->SectorAlignment) + (ULONGLONG)DiskEntry->SectorAlignment;
-        DiskEntry->EndSector.QuadPart = AlignDown(DiskEntry->StartSector.QuadPart + (DiskEntry->LayoutBuffer->Gpt.UsableLength.QuadPart / DiskEntry->BytesPerSector) - 1,
-                                                  DiskEntry->SectorAlignment);
+        DiskEntry->EndSector.QuadPart = AlignDown((DiskEntry->LayoutBuffer->Gpt.StartingUsableOffset.QuadPart +
+                                                   DiskEntry->LayoutBuffer->Gpt.UsableLength.QuadPart) / DiskEntry->BytesPerSector,
+                                                  DiskEntry->SectorAlignment) - 1;
 
         if (DiskEntry->LayoutBuffer->PartitionCount == 0)
         {
@@ -1831,7 +1832,7 @@ GetVolumeSize(
 
 static
 PDISKENTRY
-GetDiskForVolume(
+GetDiskFromVolume(
     _In_ PVOLENTRY VolumeEntry)
 {
     PLIST_ENTRY Entry;
@@ -1865,9 +1866,8 @@ GetDiskForVolume(
 }
 
 
-static
 PPARTENTRY
-GetPartitionForVolume(
+GetPartitionFromVolume(
     _In_ PVOLENTRY VolumeEntry)
 {
     PLIST_ENTRY Entry1, Entry2;
@@ -1974,7 +1974,7 @@ IsVolumeSystem(
     {
         VolumeEntry->IsSystem = TRUE;
 
-        PartEntry = GetPartitionForVolume(VolumeEntry);
+        PartEntry = GetPartitionFromVolume(VolumeEntry);
         if (PartEntry)
             PartEntry->IsSystem = TRUE;
     }
@@ -2007,11 +2007,11 @@ IsVolumeBoot(
     {
         VolumeEntry->IsBoot = TRUE;
 
-        PartEntry = GetPartitionForVolume(VolumeEntry);
+        PartEntry = GetPartitionFromVolume(VolumeEntry);
         if (PartEntry)
             PartEntry->IsBoot = TRUE;
 
-        DiskEntry = GetDiskForVolume(VolumeEntry);
+        DiskEntry = GetDiskFromVolume(VolumeEntry);
         if (DiskEntry)
             DiskEntry->IsBoot = TRUE;
     }
@@ -2162,32 +2162,31 @@ AddVolumeToList(
 
 static
 VOID
-InsertListAfter(
-    _In_ PLIST_ENTRY ListEntry,
-    _In_ PLIST_ENTRY EntryToInsert)
-{
-    EntryToInsert->Blink = ListEntry;
-    EntryToInsert->Flink = ListEntry->Flink;
-    ListEntry->Flink->Blink = EntryToInsert;
-    ListEntry->Flink = EntryToInsert;
-}
-
-
-static
-VOID
 SortVolumeList(VOID)
 {
-    PLIST_ENTRY Entry, TempEntry, LastInsertEntry;
+    PLIST_ENTRY Entry, TempEntry;
     PVOLENTRY VolumeEntry;
     ULONG VolumeNumber;
 
-    /* Desired sort order: CDROM volumes, Partition volumes */
+    LIST_ENTRY CdromVolumeListHead;
+    LIST_ENTRY DiskVolumeListHead;
+    LIST_ENTRY RemovableVolumeListHead;
+
+    /*
+     * Desired sort order:
+     *  - CDROM drives (by drive letter, ascending),
+     *  - Partition volumes (by drive number, by offset, ascending)
+     *  - Removable drives (by drive letter, ascending)
+     */
 
     if (IsListEmpty(&VolumeListHead))
         return;
 
-    /* Move CDROM volumes to the head of the list */
-    LastInsertEntry = NULL;
+    InitializeListHead(&CdromVolumeListHead);
+    InitializeListHead(&DiskVolumeListHead);
+    InitializeListHead(&RemovableVolumeListHead);
+
+    /* Move CDROM volumes to the CDROM list and sort them */
     Entry = VolumeListHead.Flink;
     while (Entry != &VolumeListHead)
     {
@@ -2199,14 +2198,60 @@ SortVolumeList(VOID)
             Entry = Entry->Blink;
 
             RemoveEntryList(TempEntry);
-            if (LastInsertEntry == NULL)
-                InsertHeadList(&VolumeListHead, TempEntry);
-            else
-                InsertListAfter(LastInsertEntry, TempEntry);
-            LastInsertEntry = TempEntry;
+            InsertAscendingList(&CdromVolumeListHead, VolumeEntry, VOLENTRY, ListEntry, DriveLetter);
         }
 
         Entry = Entry->Flink;
+    }
+
+    /* Move Removable volumes to the Removable list and sort them */
+    Entry = VolumeListHead.Flink;
+    while (Entry != &VolumeListHead)
+    {
+        VolumeEntry = CONTAINING_RECORD(Entry, VOLENTRY, ListEntry);
+
+        if (VolumeEntry->VolumeType == VOLUME_TYPE_REMOVABLE)
+        {
+            TempEntry = Entry;
+            Entry = Entry->Blink;
+
+            RemoveEntryList(TempEntry);
+            InsertAscendingList(&RemovableVolumeListHead, VolumeEntry, VOLENTRY, ListEntry, DriveLetter);
+        }
+
+        Entry = Entry->Flink;
+    }
+
+    /* Move remaining volumes to the Disk list and sort them */
+    while (!IsListEmpty(&VolumeListHead))
+    {
+        Entry = VolumeListHead.Flink;
+        RemoveEntryList(Entry);
+        InsertTailList(&DiskVolumeListHead, Entry);
+    }
+
+    /* FIXME: Sort the disk volume list*/
+
+    /* Move sorted enties back into the volume list */
+    while (!IsListEmpty(&CdromVolumeListHead))
+    {
+        Entry = CdromVolumeListHead.Flink;
+        RemoveEntryList(Entry);
+        InsertTailList(&VolumeListHead, Entry);
+    }
+
+    while (!IsListEmpty(&DiskVolumeListHead))
+    {
+        Entry = DiskVolumeListHead.Flink;
+        RemoveEntryList(Entry);
+        InsertTailList(&VolumeListHead, Entry);
+    }
+
+    while (!IsListEmpty(&RemovableVolumeListHead))
+    {
+        Entry = RemovableVolumeListHead.Flink;
+        RemoveEntryList(Entry);
+        InsertTailList(&VolumeListHead, Entry);
     }
 
     /* Update the VolumeNumber */
@@ -3190,16 +3235,18 @@ GetVolumeFromPartition(
     {
         VolumeEntry = CONTAINING_RECORD(Entry, VOLENTRY, ListEntry);
 
-        if (VolumeEntry->pExtents == NULL)
-            return NULL;
-
-        for (i = 0; i < VolumeEntry->pExtents->NumberOfDiskExtents; i++)
+        if (VolumeEntry->pExtents)
         {
-            if (VolumeEntry->pExtents->Extents[i].DiskNumber == PartEntry->DiskEntry->DiskNumber)
+            for (i = 0; i < VolumeEntry->pExtents->NumberOfDiskExtents; i++)
             {
-                if ((VolumeEntry->pExtents->Extents[i].StartingOffset.QuadPart == PartEntry->StartSector.QuadPart * PartEntry->DiskEntry->BytesPerSector) &&
-                    (VolumeEntry->pExtents->Extents[i].ExtentLength.QuadPart == PartEntry->SectorCount.QuadPart * PartEntry->DiskEntry->BytesPerSector))
-                    return VolumeEntry;
+                if (VolumeEntry->pExtents->Extents[i].DiskNumber == PartEntry->DiskEntry->DiskNumber)
+                {
+                    if ((VolumeEntry->pExtents->Extents[i].StartingOffset.QuadPart ==
+                         PartEntry->StartSector.QuadPart * PartEntry->DiskEntry->BytesPerSector) &&
+                        (VolumeEntry->pExtents->Extents[i].ExtentLength.QuadPart ==
+                         PartEntry->SectorCount.QuadPart * PartEntry->DiskEntry->BytesPerSector))
+                        return VolumeEntry;
+                }
             }
         }
 

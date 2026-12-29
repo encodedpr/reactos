@@ -5,6 +5,9 @@ extern POBJECT_TYPE WmipGuidObjectType;
 
 #define GUID_STRING_LENGTH 36
 
+/* \WmiGuid\ followed by the GUID string */
+#define WMI_GUID_OBJECT_NAME_LENGTH (sizeof("\\WmiGuid\\") - 1 + GUID_STRING_LENGTH)
+
 typedef struct _WMIP_IRP_CONTEXT
 {
     LIST_ENTRY GuidObjectListHead;
@@ -34,7 +37,7 @@ WmipInitializeGuidObjectType(
 
 NTSTATUS
 NTAPI
-WmipOpenGuidObject(
+WmipOpenGuid(
     _In_ LPCGUID Guid,
     _In_ ACCESS_MASK DesiredAccess,
     _In_ KPROCESSOR_MODE AccessMode,
@@ -43,12 +46,23 @@ WmipOpenGuidObject(
 
 NTSTATUS
 NTAPI
-WmipOpenGuidObjectByName(
+WmipGuidFromObjectName(
+    _In_ PCUNICODE_STRING ObjectName,
+    _Out_ PGUID Guid);
+
+NTSTATUS
+NTAPI
+WmipOpenGuidByName(
     _In_ POBJECT_ATTRIBUTES ObjectAttributes,
     _In_ ACCESS_MASK DesiredAccess,
     _In_ KPROCESSOR_MODE AccessMode,
     _Out_ PHANDLE OutGuidObjectHandle,
     _Outptr_ PVOID *OutGuidObject);
+
+BOOLEAN
+NTAPI
+WmipIsDataBlockServed(
+    _In_ LPCGUID Guid);
 
 NTSTATUS
 NTAPI

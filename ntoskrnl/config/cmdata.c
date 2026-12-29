@@ -27,6 +27,7 @@ WCHAR CmInstallUILanguageId[12];
 ULONG CmInstallUILanguageIdLength = sizeof(CmInstallUILanguageId);
 ULONG CmInstallUILanguageIdType;
 
+ULONG CmTsEnabled, CmTsAppCompat;
 WCHAR CmSuiteBuffer[128];
 ULONG CmSuiteBufferLength = sizeof(CmSuiteBuffer);
 ULONG CmSuiteBufferType;
@@ -629,14 +630,14 @@ DATA_SEG("INITDATA") CM_SYSTEM_CONTROL_VECTOR CmControlVector[] =
     {
         L"Terminal Server",
         L"TSEnabled",
-        &DummyData,
+        &CmTsEnabled,
         NULL,
         NULL
     },
     {
         L"Terminal Server",
         L"TSAppCompat",
-        &DummyData,
+        &CmTsAppCompat,
         NULL,
         NULL
     },
@@ -972,6 +973,20 @@ DATA_SEG("INITDATA") CM_SYSTEM_CONTROL_VECTOR CmControlVector[] =
         L"WMI\\Trace",
         L"TraceAlignment",
         &DummyData,
+        NULL,
+        NULL
+    },
+    {
+        L"Session Manager",
+        L"Initial Process",
+        NtInitialUserProcessBuffer,
+        &NtInitialUserProcessBufferLength,
+        &NtInitialUserProcessBufferType
+    },
+    {
+        L"EmbeddedNT\\Executive",
+        L"KernelOnlyConfiguration",
+        &PsEmbeddedNTMask,
         NULL,
         NULL
     },

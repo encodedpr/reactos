@@ -89,6 +89,10 @@ HKLM,"SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\PCI#VEN_1103&DEV_0
 HKLM,"SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\PCI#VEN_1103&DEV_0005","Service",0x00000000,"pciide"
 HKLM,"SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\PCI#VEN_1103&DEV_0005","ClassGUID",0x00000000,"{4D36E96A-E325-11CE-BFC1-08002BE10318}"
 
+HKLM,"SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\PCI#CC_010802","Service",0x00000000,"stornvme"
+HKLM,"SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\PCI#CC_010802","ClassGUID",0x00000000,"{4D36E97B-E325-11CE-BFC1-08002BE10318}"
+HKLM,"SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\PCI#CC_010802\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties","MSISupported",0x00010001,0x00000001
+
 HKLM,"SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\*PNP0600","Service",0x00000000,"atapi"
 HKLM,"SYSTEM\CurrentControlSet\Control\CriticalDeviceDatabase\*PNP0600","ClassGUID",0x00000000,"{4D36E96A-E325-11CE-BFC1-08002BE10318}"
 
@@ -780,12 +784,12 @@ HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0000043b","Layout Displa
 HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0001043b","Layout File",0x00000000,"kbdsmsno.dll"
 HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0001043b","Layout Id",0x00000000,"002c"
 HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0001043b","Layout Text",0x00000000,%SAMI_EXTENDED_NORWAY%
-HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0001043b","Layout Display Name",0x00000000,"@%SystemRoot%\system32\input.dll,-5143"
+HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0001043b","Layout Display Name",0x00000000,"@%SystemRoot%\system32\input.dll,-5147"
 
 HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0002083b","Layout File",0x00000000,"kbdsmsfi.dll"
 HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0002083b","Layout Id",  0x00000000,"002e"
 HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0002083b","Layout Text",0x00000000,%SAMI_EXTENDED_FINLAND_SWEDEN%
-HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0002083b","Layout Display Name",0x00000000,"@%SystemRoot%\system32\input.dll,-5142"
+HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\0002083b","Layout Display Name",0x00000000,"@%SystemRoot%\system32\input.dll,-5148"
 
 HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\00000415","Layout File",0x00000000,"kbdpl1.dll"
 HKLM,"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\00000415","Layout Text",0x00000000,%POLISH_PROGRAMMERS%
@@ -1865,7 +1869,7 @@ HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\DOS Devices","PRN",0x0000
 
 ; System environment settings
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","ComSpec",0x00020002,"%SystemRoot%\system32\cmd.exe"
-HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","Path",0x00020002,"%SystemRoot%\bin;%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\Wbem"
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","Path",0x00020002,"%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\Wbem"
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","PATHEXT",0x00000002,".COM;.EXE;.BAT;.CMD"
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","TEMP",0x00020002,"%SystemRoot%\TEMP"
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment","TMP",0x00020002,"%SystemRoot%\TEMP"
@@ -1915,6 +1919,19 @@ HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache","AppCompa
 
 ; Unsecure objects names
 HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\kernel","ObUnsecureGlobalNames",0x00010000,"netfxcustomerfcounters.1.0","SharedPerfIPCBlock","Cor_Private_IPCBlock","Cor_Public_IPCBlock_"
+
+; Time zone
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","Bias",0x00010001,0x1e0
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","DaylightBias",0x00010001,0xffffffc4
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","DaylightName",0x00000000,"Pacific Daylight Time"
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","DaylightStart",0x00000001, \
+0x00,0x00,0x03,0x00,0x02,0x00,0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","DynamicDaylightTimeDisabled",0x00010001,0
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","StandardBias",0x00010001,0
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","StandardName",0x00000000,"Pacific Standard Time"
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","StandardStart",0x00000001, \
+0x00,0x00,0x0b,0x00,0x01,0x00,0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","TimeZoneKeyName",0x00000000,"Pacific Standard Time"
 
 ; WOW Support
 HKLM,"SYSTEM\CurrentControlSet\Control\WOW",,0x00000012

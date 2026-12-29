@@ -25,22 +25,22 @@ PrintSize(
 
     if (ullSize >= SIZE_10TB) /* 10 TB */
     {
-        ullSize = RoundingDivide(ullSize, SIZE_1TB);
+        ullSize = ullSize / SIZE_1TB;
         nUnitId = IDS_UNIT_TB;
     }
     else if (ullSize >= SIZE_10GB) /* 10 GB */
     {
-        ullSize = RoundingDivide(ullSize, SIZE_1GB);
+        ullSize = ullSize / SIZE_1GB;
         nUnitId = IDS_UNIT_GB;
     }
     else if (ullSize >= SIZE_10MB) /* 10 MB */
     {
-        ullSize = RoundingDivide(ullSize, SIZE_1MB);
+        ullSize = ullSize / SIZE_1MB;
         nUnitId = IDS_UNIT_MB;
     }
     else if (ullSize >= SIZE_10KB) /* 10 KB */
     {
-        ullSize = RoundingDivide(ullSize, SIZE_1KB);
+        ullSize = ullSize / SIZE_1KB;
         nUnitId = IDS_UNIT_KB;
     }
     else
@@ -52,7 +52,6 @@ PrintSize(
                 nUnitId,
                 szUnitBuffer, ARRAYSIZE(szUnitBuffer));
 
-    _swprintf(pszOutBuffer, L"%4I64u %-2s", ullSize, szUnitBuffer);
     StringCchPrintfW(pszOutBuffer,
                      ulOutBufferSize,
                      L"%4I64u %-2s", ullSize, szUnitBuffer);
@@ -261,8 +260,24 @@ ListPartition(
                 PartOffset = PartEntry->StartSector.QuadPart * CurrentDisk->BytesPerSector;
                 PrintSize(PartOffset, szOffsetBuffer, ARRAYSIZE(szOffsetBuffer));
 
+                if (IsContainerPartition(PartEntry->Mbr.PartitionType))
+                {
+                    nPartitionType = IDS_PARTITION_TYPE_EXTENDED;
+                }
+                else
+                {
+                    if (PartEntry->Mbr.PartitionType == PARTITION_MSFT_RECOVERY)
+                    {
+                        nPartitionType = IDS_PARTITION_TYPE_RECOVERY;
+                    }
+                    else
+                    {
+                        nPartitionType = IDS_PARTITION_TYPE_PRIMARY;
+                    }
+                }
+
                 LoadStringW(GetModuleHandle(NULL),
-                            IsContainerPartition(PartEntry->Mbr.PartitionType) ? IDS_PARTITION_TYPE_EXTENDED : IDS_PARTITION_TYPE_PRIMARY,
+                            nPartitionType,
                             szPartitionTypeBuffer, ARRAYSIZE(szPartitionTypeBuffer));
 
                 ConResPrintf(StdOut, IDS_LIST_PARTITION_FORMAT,
@@ -434,7 +449,7 @@ PrintVolume(
     ConResPrintf(StdOut, IDS_LIST_VOLUME_FORMAT,
                  (CurrentVolume == VolumeEntry) ? L'*' : L' ',
                  VolumeEntry->VolumeNumber,
-                 VolumeEntry->DriveLetter,
+                 (VolumeEntry->DriveLetter != UNICODE_NULL) ? VolumeEntry->DriveLetter : L' ',
                  (VolumeEntry->pszLabel) ? VolumeEntry->pszLabel : L"",
                  (VolumeEntry->pszFilesystem) ? VolumeEntry->pszFilesystem : L"",
                  szVolumeTypeBuffer,

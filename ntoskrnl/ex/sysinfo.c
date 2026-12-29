@@ -369,15 +369,31 @@ ExIsProcessorFeaturePresent(IN ULONG ProcessorFeature)
     return(SharedUserData->ProcessorFeatures[ProcessorFeature]);
 }
 
-/*
- * @implemented
- */
+/**
+ * @brief
+ * Verifies that the current NT product suite corresponds to the expectation.
+ *
+ * @param[in]   SuiteType
+ * The NT product suite type to check for.
+ *
+ * @return
+ * TRUE if the @p SuiteType being checked for matches
+ * the current NT product suite; FALSE if it does not.
+ *
+ * @see
+ * https://www.geoffchappell.com/studies/windows/km/ntoskrnl/api/ex/exinit/productsuite.htm
+ **/
 BOOLEAN
 NTAPI
-ExVerifySuite(SUITE_TYPE SuiteType)
+ExVerifySuite(
+    _In_ SUITE_TYPE SuiteType)
 {
-    if (SuiteType == Personal) return TRUE;
-    return FALSE;
+    if ((ULONG)SuiteType >= MaxSuiteType)
+        return FALSE;
+
+    /* ExSuiteMask is initialized by ExpGetSuiteMask() and is
+     * a combination of VER_SUITE_* flags, indexed by SuiteType */
+    return !!(ExSuiteMask & (1UL << (ULONG)SuiteType));
 }
 
 NTSTATUS
@@ -2125,6 +2141,36 @@ SSI_DEF(SystemCurrentTimeZoneInformation)
     return ExpSetTimeZoneInformation((PRTL_TIME_ZONE_INFORMATION)Buffer);
 }
 
+/* Class 102 - Dynamic Time Zone Information */
+QSI_DEF(SystemDynamicTimeZoneInformation)
+{
+    *ReqSize = sizeof(RTL_DYNAMIC_TIME_ZONE_INFORMATION);
+
+    if (sizeof(RTL_DYNAMIC_TIME_ZONE_INFORMATION) != Size)
+    {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+    /* Copy the time zone information struct, excluding dynamic timezone info */
+    memcpy(Buffer,
+           &ExpTimeZoneInfo,
+           sizeof(RTL_TIME_ZONE_INFORMATION));
+
+    return STATUS_SUCCESS;
+}
+
+SSI_DEF(SystemDynamicTimeZoneInformation)
+{
+    /* Check user buffer's size */
+    if (Size < sizeof(RTL_DYNAMIC_TIME_ZONE_INFORMATION))
+    {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+    /* TODO: Use the dynamic time zone information registry key */
+    return ExpSetTimeZoneInformation((PRTL_TIME_ZONE_INFORMATION)Buffer);
+}
+
 static
 VOID
 ExpCopyLookasideInformation(
@@ -3075,6 +3121,7 @@ CallQS[] =
     SI_QX(SystemModuleInformationEx),
     SI_QX(SystemProcessorIdleCycleTimeInformation),
     SI_QX(SystemProcessorBrandString),
+    SI_QS(SystemDynamicTimeZoneInformation),
 };
 
 C_ASSERT(SystemBasicInformation == 0);

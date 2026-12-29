@@ -39,6 +39,9 @@ SelectDisk(
         return EXIT_SUCCESS;
     }
 
+    CurrentPartition = NULL;
+    CurrentVolume = NULL;
+
     if (!_wcsicmp(argv[2], L"system"))
     {
         CurrentDisk = NULL;
@@ -47,7 +50,6 @@ SelectDisk(
         DiskEntry = CONTAINING_RECORD(Entry, DISKENTRY, ListEntry);
 
         CurrentDisk = DiskEntry;
-        CurrentPartition = NULL;
         ConResPrintf(StdOut, IDS_SELECT_DISK, CurrentDisk->DiskNumber);
         return EXIT_SUCCESS;
     }
@@ -55,7 +57,6 @@ SelectDisk(
     {
         if (CurrentDisk == NULL)
         {
-            CurrentPartition = NULL;
             ConResPuts(StdErr, IDS_SELECT_DISK_ENUM_NO_START);
             return EXIT_SUCCESS;
         }
@@ -63,7 +64,6 @@ SelectDisk(
         if (CurrentDisk->ListEntry.Flink == &DiskListHead)
         {
             CurrentDisk = NULL;
-            CurrentPartition = NULL;
             ConResPuts(StdErr, IDS_SELECT_DISK_ENUM_FINISHED);
             return EXIT_SUCCESS;
         }
@@ -73,7 +73,6 @@ SelectDisk(
         DiskEntry = CONTAINING_RECORD(Entry, DISKENTRY, ListEntry);
 
         CurrentDisk = DiskEntry;
-        CurrentPartition = NULL;
         ConResPrintf(StdOut, IDS_SELECT_DISK, CurrentDisk->DiskNumber);
         return EXIT_SUCCESS;
     }
@@ -96,7 +95,6 @@ SelectDisk(
             if (DiskEntry->DiskNumber == ulValue)
             {
                 CurrentDisk = DiskEntry;
-                CurrentPartition = NULL;
                 ConResPrintf(StdOut, IDS_SELECT_DISK, CurrentDisk->DiskNumber);
                 return EXIT_SUCCESS;
             }
@@ -173,6 +171,7 @@ SelectPartition(
                 if (PartNumber == ulValue)
                 {
                     CurrentPartition = PartEntry;
+                    CurrentVolume = GetVolumeFromPartition(PartEntry);
                     ConResPrintf(StdOut, IDS_SELECT_PARTITION, PartNumber);
                     return EXIT_SUCCESS;
                 }
@@ -193,6 +192,7 @@ SelectPartition(
                 if (PartNumber == ulValue)
                 {
                     CurrentPartition = PartEntry;
+                    CurrentVolume = GetVolumeFromPartition(PartEntry);
                     ConResPrintf(StdOut, IDS_SELECT_PARTITION, PartNumber);
                     return EXIT_SUCCESS;
                 }
@@ -214,6 +214,7 @@ SelectPartition(
                 if (PartNumber == ulValue)
                 {
                     CurrentPartition = PartEntry;
+                    CurrentVolume = GetVolumeFromPartition(PartEntry);
                     ConResPrintf(StdOut, IDS_SELECT_PARTITION, PartNumber);
                     return EXIT_SUCCESS;
                 }
@@ -250,7 +251,7 @@ SelectVolume(
 
     if (argc == 2)
     {
-        if (CurrentDisk == NULL)
+        if (CurrentVolume == NULL)
             ConResPuts(StdOut, IDS_SELECT_NO_VOLUME);
         else
             ConResPrintf(StdOut, IDS_SELECT_VOLUME, CurrentVolume->VolumeNumber);
@@ -270,6 +271,8 @@ SelectVolume(
             if (towupper(VolumeEntry->DriveLetter) == towupper(DriveLetter))
             {
                 CurrentVolume = VolumeEntry;
+                CurrentPartition = GetPartitionFromVolume(VolumeEntry);
+                CurrentDisk = CurrentPartition ? CurrentPartition->DiskEntry : NULL;
                 ConResPrintf(StdOut, IDS_SELECT_VOLUME, CurrentVolume->VolumeNumber);
                 return EXIT_SUCCESS;
             }
@@ -300,6 +303,8 @@ SelectVolume(
             if (VolumeEntry->VolumeNumber == ulValue)
             {
                 CurrentVolume = VolumeEntry;
+                CurrentPartition = GetPartitionFromVolume(VolumeEntry);
+                CurrentDisk = CurrentPartition ? CurrentPartition->DiskEntry : NULL;
                 ConResPrintf(StdOut, IDS_SELECT_VOLUME, CurrentVolume->VolumeNumber);
                 return EXIT_SUCCESS;
             }
