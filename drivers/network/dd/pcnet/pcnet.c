@@ -49,6 +49,30 @@ DriverEntry(
     IN PDRIVER_OBJECT DriverObject,
     IN PUNICODE_STRING RegistryPath);
 
+static BOOLEAN
+NTAPI
+MiSyncResumeInterrupts(PVOID Context)
+{
+  PADAPTER Adapter = Context;
+  USHORT Data;
+
+  NdisRawWritePortUshort(Adapter->PortOffset + RAP, CSR0);
+  NdisRawReadPortUshort(Adapter->PortOffset + RDP, &Data);
+  if (!(Data & CSR0_STOP))
+      NdisRawWritePortUshort(Adapter->PortOffset + RDP, CSR0_IENA);
+  return TRUE;
+}
+
+static VOID
+NTAPI
+MiResumeInterrupts(PNDIS_WORK_ITEM WorkItem, PVOID Context)
+{
+  PADAPTER Adapter = Context;
+
+  NdisMSynchronizeWithInterrupt(&Adapter->InterruptObject, MiSyncResumeInterrupts, Adapter);
+  ExReleaseRundownProtection(&Adapter->InterruptRundown);
+}
+
 static VOID
 NTAPI
 MiniportHandleInterrupt(
@@ -63,11 +87,14 @@ MiniportHandleInterrupt(
 {
   PADAPTER Adapter = (PADAPTER)MiniportAdapterContext;
   USHORT Data;
-  UINT i = 0;
+  ULONG Recycled = 0;
 
   DPRINT("Called\n");
 
   ASSERT_IRQL_EQUAL(DISPATCH_LEVEL);
+
+  if (!ExAcquireRundownProtection(&Adapter->InterruptRundown))
+      return;
 
   NdisDprAcquireSpinLock(&Adapter->Lock);
 
@@ -76,7 +103,7 @@ MiniportHandleInterrupt(
 
   DPRINT("CSR0 is 0x%x\n", Data);
 
-  while((Data & CSR0_INTR) && i++ < INTERRUPT_LIMIT)
+  if (Data & CSR0_INTR)
     {
       /* Clear interrupt flags early to avoid race conditions. */
       NdisRawWritePortUshort(Adapter->PortOffset + RDP, Data);
@@ -94,12 +121,11 @@ MiniportHandleInterrupt(
       if(Data & CSR0_RINT)
         {
           BOOLEAN IndicatedData = FALSE;
-          ULONG Remaining = Adapter->BufferCount;
 
           DPRINT("receive interrupt\n");
 
-          /* Check TX and pending interrupts after at most one ring. */
-          while (Remaining--)
+          /* Count discarded descriptors too, so a DPC handles at most one ring. */
+          while (Recycled < Adapter->BufferCount)
             {
               PRECEIVE_DESCRIPTOR Descriptor = Adapter->ReceiveDescriptorRingVirt + Adapter->CurrentReceiveDescriptorIndex;
               PCHAR Buffer;
@@ -149,6 +175,7 @@ MiniportHandleInterrupt(
               Adapter->Statistics.RcvGoodFrames++;
 
 RecycleReceive:
+              ++Recycled;
               RtlZeroMemory(Descriptor, sizeof(RECEIVE_DESCRIPTOR));
               Descriptor->RBADR = Adapter->ReceiveBufferPtrPhys.QuadPart +
                                   (Adapter->CurrentReceiveDescriptorIndex * BUFFER_SIZE);
@@ -160,8 +187,8 @@ RecycleReceive:
               Adapter->CurrentReceiveDescriptorIndex %= Adapter->BufferCount;
             }
 
-            if (IndicatedData)
-                NdisMEthIndicateReceiveComplete(Adapter->MiniportAdapterHandle);
+          if (IndicatedData)
+              NdisMEthIndicateReceiveComplete(Adapter->MiniportAdapterHandle);
         }
       if(Data & CSR0_TINT)
         {
@@ -220,17 +247,15 @@ RecycleReceive:
         {
           DPRINT("UNHANDLED INTERRUPT CSR0 0x%x\n", Data);
         }
-
-      NdisRawReadPortUshort(Adapter->PortOffset + RDP, &Data);
     }
 
-  /* re-enable interrupts */
-  NdisRawWritePortUshort(Adapter->PortOffset + RDP, CSR0_IENA);
-
-  NdisRawReadPortUshort(Adapter->PortOffset + RDP, &Data);
-  DPRINT("CSR0 is now 0x%x\n", Data);
-
   NdisDprReleaseSpinLock(&Adapter->Lock);
+
+  /* Let receive workers return packets before rearming a busy adapter.
+   * The worker takes ownership of our rundown reference on success. */
+  if (Recycled < Adapter->BufferCount ||
+      NdisScheduleWorkItem(&Adapter->ResumeWork) != NDIS_STATUS_SUCCESS)
+      MiResumeInterrupts(NULL, Adapter);
 }
 
 static NDIS_STATUS
@@ -595,11 +620,14 @@ MiniportHalt(
   /* stop the media detection timer */
   NdisMCancelTimer(&Adapter->MediaDetectionTimer, &TimerCancelled);
 
+  ExWaitForRundownProtectionRelease(&Adapter->InterruptRundown);
+
   /* stop the chip */
   NdisMSynchronizeWithInterrupt(&Adapter->InterruptObject, MiSyncStop, Adapter);
 
-  /* deregister the interrupt */
+  /* Disconnect the interrupt source before draining queued callbacks. */
   NdisMDeregisterInterrupt(&Adapter->InterruptObject);
+  KeFlushQueuedDpcs();
 
   /* deregister i/o port range */
   NdisMDeregisterIoPortRange(Adapter->MiniportAdapterHandle, Adapter->IoBaseAddress, NUMBER_OF_PORTS, (PVOID)Adapter->PortOffset);
@@ -668,6 +696,9 @@ MiniportMediaDetectionTimer(
 
   ASSERT_IRQL_EQUAL(DISPATCH_LEVEL);
 
+  if (!ExAcquireRundownProtection(&Adapter->InterruptRundown))
+      return;
+
   if (NdisMSynchronizeWithInterrupt(&Adapter->InterruptObject,
                                     MiSyncMediaDetection,
                                     FunctionContext))
@@ -678,6 +709,7 @@ MiniportMediaDetectionTimer(
         (PVOID)0, 0);
       NdisMIndicateStatusComplete(Adapter->MiniportAdapterHandle);
     }
+  ExReleaseRundownProtection(&Adapter->InterruptRundown);
 }
 
 static VOID
@@ -890,7 +922,7 @@ MiniportInitialize(
   UINT i = 0;
   PADAPTER Adapter = 0;
   NDIS_STATUS Status = NDIS_STATUS_FAILURE;
-  BOOLEAN InterruptRegistered = FALSE, MapRegistersAllocated = FALSE;
+  BOOLEAN MapRegistersAllocated = FALSE;
   NDIS_HANDLE ConfigurationHandle;
   UINT *RegNetworkAddress = 0;
   UINT RegNetworkAddressLength = 0;
@@ -960,17 +992,6 @@ MiniportInitialize(
 
       MapRegistersAllocated = TRUE;
 
-      /* set up the interrupt */
-      Status = NdisMRegisterInterrupt(&Adapter->InterruptObject, Adapter->MiniportAdapterHandle, Adapter->InterruptVector,
-          Adapter->InterruptVector, TRUE, TRUE, NdisInterruptLevelSensitive);
-      if(Status != NDIS_STATUS_SUCCESS)
-        {
-          DPRINT1("NdisMRegisterInterrupt failed: 0x%x\n", Status);
-          break;
-        }
-
-      InterruptRegistered = TRUE;
-
       /* Allocate and initialize shared data structures */
       Status = MiAllocateSharedMemory(Adapter);
       if(Status != NDIS_STATUS_SUCCESS)
@@ -1002,12 +1023,23 @@ MiniportInitialize(
          NdisCloseConfiguration(ConfigurationHandle);
       }
 
+      /* set up the interrupt */
+      ExInitializeRundownProtection(&Adapter->InterruptRundown);
+      NdisInitializeWorkItem(&Adapter->ResumeWork, MiResumeInterrupts, Adapter);
+      NdisAllocateSpinLock(&Adapter->Lock);
+      Status = NdisMRegisterInterrupt(&Adapter->InterruptObject, Adapter->MiniportAdapterHandle, Adapter->InterruptVector,
+          Adapter->InterruptVector, TRUE, TRUE, NdisInterruptLevelSensitive);
+      if(Status != NDIS_STATUS_SUCCESS)
+        {
+          NdisFreeSpinLock(&Adapter->Lock);
+          DPRINT1("NdisMRegisterInterrupt failed: 0x%x\n", Status);
+          break;
+        }
+
       DPRINT("Interrupt registered successfully\n");
 
       /* Initialize and start the chip */
       MiInitChip(Adapter);
-
-      NdisAllocateSpinLock(&Adapter->Lock);
 
       Status = NDIS_STATUS_SUCCESS;
     }
@@ -1024,9 +1056,6 @@ MiniportInitialize(
 
       if(Adapter->PortOffset)
         NdisMDeregisterIoPortRange(Adapter->MiniportAdapterHandle, Adapter->IoBaseAddress, NUMBER_OF_PORTS, (PVOID)Adapter->PortOffset);
-
-      if(InterruptRegistered)
-        NdisMDeregisterInterrupt(&Adapter->InterruptObject);
 
       NdisFreeMemory(Adapter, 0, 0);
     }
@@ -1045,7 +1074,7 @@ MiniportInitialize(
     }
 
 #if DBG
-  if(!MiTestCard(Adapter))
+  if (Status == NDIS_STATUS_SUCCESS && !MiTestCard(Adapter))
     ASSERT(0);
 #endif
 

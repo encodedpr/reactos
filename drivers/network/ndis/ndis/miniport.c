@@ -1521,13 +1521,18 @@ NdisMDeregisterAdapterShutdownHandler(
  * ARGUMENTS:  MiniportHandle:  Handle passed into MiniportInitialize
  */
 {
-  PLOGICAL_ADAPTER  Adapter = (PLOGICAL_ADAPTER)MiniportHandle;
+  PLOGICAL_ADAPTER Adapter = (PLOGICAL_ADAPTER)MiniportHandle;
+  PMINIPORT_BUGCHECK_CONTEXT Context = Adapter->BugcheckContext;
 
-  NDIS_DbgPrint(DEBUG_MINIPORT, ("Called.\n"));
+  if (!Context)
+      return;
 
-  if(Adapter->BugcheckContext->ShutdownHandler) {
-    KeDeregisterBugCheckCallback(Adapter->BugcheckContext->CallbackRecord);
-    IoUnregisterShutdownNotification(Adapter->NdisMiniportBlock.DeviceObject);
+  IoUnregisterShutdownNotification(Adapter->NdisMiniportBlock.DeviceObject);
+  if (KeDeregisterBugCheckCallback(Context->CallbackRecord))
+  {
+      Adapter->BugcheckContext = NULL;
+      ExFreePool(Context->CallbackRecord);
+      ExFreePool(Context);
   }
 }
 
@@ -2237,7 +2242,8 @@ NdisIPnPStopDevice(
   Adapter->NdisMiniportBlock.OldPnPDeviceState = Adapter->NdisMiniportBlock.PnPDeviceState;
   Adapter->NdisMiniportBlock.PnPDeviceState = NdisPnPDeviceStopped;
 
-  (*Adapter->NdisMiniportBlock.DriverHandle->MiniportCharacteristics.HaltHandler)(Adapter);
+  (*Adapter->NdisMiniportBlock.DriverHandle->MiniportCharacteristics.HaltHandler)(
+      Adapter->NdisMiniportBlock.MiniportAdapterContext);
 
   IoSetDeviceInterfaceState(&Adapter->NdisMiniportBlock.SymbolicLinkName, FALSE);
 
@@ -2379,7 +2385,8 @@ NdisIPnPRemoveDevice(
 
         KeCancelTimer(&Adapter->NdisMiniportBlock.WakeUpDpcTimer.Timer);
 
-        Adapter->NdisMiniportBlock.DriverHandle->MiniportCharacteristics.HaltHandler(Adapter);
+        Adapter->NdisMiniportBlock.DriverHandle->MiniportCharacteristics.HaltHandler(
+            Adapter->NdisMiniportBlock.MiniportAdapterContext);
     }
 
     if (Adapter->NdisMiniportBlock.EthDB)

@@ -57,6 +57,8 @@ typedef struct _ADAPTER_STATS
 typedef struct _ADAPTER
 {
   NDIS_SPIN_LOCK Lock;
+  NDIS_WORK_ITEM ResumeWork;
+  EX_RUNDOWN_REF InterruptRundown;
 
   NDIS_HANDLE MiniportAdapterHandle;
   ULONG Flags;
@@ -157,9 +159,6 @@ MiGetMediaDuplex(PADAPTER Adapter);
 
 /* flags */
 #define RESET_IN_PROGRESS 0x1
-
-/* Maximum number of interrupts handled per call to MiniportHandleInterrupt */
-#define INTERRUPT_LIMIT 10
 
 /* memory pool tag */
 #define PCNET_TAG 'tNcP'
