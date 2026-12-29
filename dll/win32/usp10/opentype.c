@@ -274,6 +274,16 @@ typedef struct{
     WORD SubRuleSet[1];
 }GSUB_ContextSubstFormat1;
 
+#ifdef __REACTOS__
+typedef struct
+{
+    WORD SubstFormat;
+    WORD GlyphCount;
+    WORD SubstCount;
+    WORD Coverage[1];
+} GSUB_ContextSubstFormat3;
+#endif
+
 typedef struct{
     WORD SubRuleCount;
     WORD SubRule[1];
@@ -818,7 +828,8 @@ void OpenType_GDEF_UpdateGlyphProps(ScriptCache *psc, const WORD *pwGlyphs, cons
 /**********
  * GSUB
  **********/
-static INT GSUB_apply_lookup(const OT_LookupList* lookup, INT lookup_index, WORD *glyphs, INT glyph_index, INT write_dir, INT *glyph_count);
+static INT GSUB_apply_lookup(const OT_LookupList *lookup, INT lookup_index, WORD *glyphs,
+        INT glyph_index, INT write_dir, INT *glyph_count, unsigned int depth);
 
 static int GSUB_is_glyph_covered(const void *table, unsigned int glyph)
 {
@@ -1075,7 +1086,8 @@ static INT GSUB_apply_LigatureSubst(const OT_LookupTable *look, WORD *glyphs, IN
     return GSUB_E_NOGLYPH;
 }
 
-static INT GSUB_apply_ContextSubst(const OT_LookupList* lookup, const OT_LookupTable *look, WORD *glyphs, INT glyph_index, INT write_dir, INT *glyph_count)
+static INT GSUB_apply_ContextSubst(const OT_LookupList *lookup, const OT_LookupTable *look,
+        WORD *glyphs, INT glyph_index, INT write_dir, INT *glyph_count, unsigned int depth)
 {
     int j;
     TRACE("Context Substitution Subtable\n");
@@ -1142,7 +1154,8 @@ static INT GSUB_apply_ContextSubst(const OT_LookupList* lookup, const OT_LookupT
                         }
 
                         TRACE("   SUBST: %u -> %u %u.\n", l, sequence_index, lookup_index);
-                        newIndex = GSUB_apply_lookup(lookup, lookup_index, glyphs, g, write_dir, glyph_count);
+                        newIndex = GSUB_apply_lookup(lookup, lookup_index, glyphs, g,
+                                                     write_dir, glyph_count, depth + 1);
                         if (newIndex == GSUB_E_NOGLYPH)
                         {
                             ERR("   Chain failed to generate a glyph\n");
@@ -1229,7 +1242,8 @@ static INT GSUB_apply_ContextSubst(const OT_LookupList* lookup, const OT_LookupT
                         }
 
                         TRACE("   SUBST: %u -> %u %u.\n", l, sequence_index, lookup_index);
-                        newIndex = GSUB_apply_lookup(lookup, lookup_index, glyphs, g, write_dir, glyph_count);
+                        newIndex = GSUB_apply_lookup(lookup, lookup_index, glyphs, g,
+                                                     write_dir, glyph_count, depth + 1);
                         if (newIndex == GSUB_E_NOGLYPH)
                         {
                             ERR("   Chain failed to generate a glyph\n");
@@ -1240,13 +1254,55 @@ static INT GSUB_apply_ContextSubst(const OT_LookupList* lookup, const OT_LookupT
                 }
             }
         }
+#ifdef __REACTOS__
+        else if (GET_BE_WORD(csf1->SubstFormat) == 3)
+        {
+            const GSUB_ContextSubstFormat3 *csf = (const GSUB_ContextSubstFormat3 *)csf1;
+            const GSUB_SubstLookupRecord *records;
+            int count = GET_BE_WORD(csf->GlyphCount), substitutions = GET_BE_WORD(csf->SubstCount);
+            int k, next = GSUB_E_NOGLYPH;
+
+            if (!count || count > (write_dir > 0 ? *glyph_count - glyph_index : glyph_index + 1))
+                continue;
+            for (k = 0; k < count; ++k)
+            {
+                int offset = GET_BE_WORD(csf->Coverage[k]);
+                if (!offset || GSUB_is_glyph_covered((const BYTE *)csf + offset,
+                        glyphs[glyph_index + write_dir * k]) == -1)
+                    break;
+            }
+            if (k != count)
+                continue;
+
+            /* Each sequence index addresses the result of the preceding substitutions. */
+            records = (const GSUB_SubstLookupRecord *)&csf->Coverage[count];
+            for (k = 0; k < substitutions; ++k)
+            {
+                int seq = GET_BE_WORD(records[k].SequenceIndex);
+                int index = GET_BE_WORD(records[k].LookupListIndex);
+                int before = *glyph_count, result;
+
+                if (seq >= count)
+                    continue;
+                result = GSUB_apply_lookup(lookup, index, glyphs, glyph_index + write_dir * seq,
+                                           write_dir, glyph_count, depth + 1);
+                if (result != GSUB_E_NOGLYPH)
+                    next = result;
+                count += *glyph_count - before;
+                if (write_dir < 0)
+                    glyph_index += *glyph_count - before;
+            }
+            return next;
+        }
+#endif
         else
             FIXME("Unhandled Context Substitution Format %i\n", GET_BE_WORD(csf1->SubstFormat));
     }
     return GSUB_E_NOGLYPH;
 }
 
-static INT GSUB_apply_ChainContextSubst(const OT_LookupList* lookup, const OT_LookupTable *look, WORD *glyphs, INT glyph_index, INT write_dir, INT *glyph_count)
+static INT GSUB_apply_ChainContextSubst(const OT_LookupList *lookup, const OT_LookupTable *look,
+        WORD *glyphs, INT glyph_index, INT write_dir, INT *glyph_count, unsigned int depth)
 {
     int j;
 
@@ -1389,7 +1445,8 @@ static INT GSUB_apply_ChainContextSubst(const OT_LookupList* lookup, const OT_Lo
                     }
 
                     TRACE("SUBST: %u -> %u %u.\n", k, sequence_index, lookup_index);
-                    new_index = GSUB_apply_lookup(lookup, lookup_index, glyphs, g, write_dir, glyph_count);
+                    new_index = GSUB_apply_lookup(lookup, lookup_index, glyphs, g,
+                                                  write_dir, glyph_count, depth + 1);
                     if (new_index == GSUB_E_NOGLYPH)
                         ERR("Chain failed to generate a glyph.\n");
                 }
@@ -1476,7 +1533,8 @@ static INT GSUB_apply_ChainContextSubst(const OT_LookupList* lookup, const OT_Lo
                 }
 
                 TRACE("SUBST: %u -> %u %u.\n", k, sequence_index, lookup_index);
-                new_index = GSUB_apply_lookup(lookup, lookup_index, glyphs, g, write_dir, glyph_count);
+                new_index = GSUB_apply_lookup(lookup, lookup_index, glyphs, g,
+                                              write_dir, glyph_count, depth + 1);
                 if (new_index == GSUB_E_NOGLYPH)
                     ERR("Chain failed to generate a glyph.\n");
             }
@@ -1486,11 +1544,17 @@ static INT GSUB_apply_ChainContextSubst(const OT_LookupList* lookup, const OT_Lo
     return GSUB_E_NOGLYPH;
 }
 
-static INT GSUB_apply_lookup(const OT_LookupList* lookup, INT lookup_index, WORD *glyphs, INT glyph_index, INT write_dir, INT *glyph_count)
+static INT GSUB_apply_lookup(const OT_LookupList *lookup, INT lookup_index, WORD *glyphs,
+        INT glyph_index, INT write_dir, INT *glyph_count, unsigned int depth)
 {
     int offset;
     enum gsub_lookup_type type;
     const OT_LookupTable *look;
+
+    /* Contextual records can refer back to the same lookup. */
+    if (depth >= 8 || lookup_index < 0 || lookup_index >= GET_BE_WORD(lookup->LookupCount) ||
+        glyph_index < 0 || glyph_index >= *glyph_count)
+        return GSUB_E_NOGLYPH;
 
     offset = GET_BE_WORD(lookup->Lookup[lookup_index]);
     look = (const OT_LookupTable*)((const BYTE*)lookup + offset);
@@ -1529,9 +1593,11 @@ static INT GSUB_apply_lookup(const OT_LookupList* lookup, INT lookup_index, WORD
         case GSUB_LOOKUP_LIGATURE:
             return GSUB_apply_LigatureSubst(look, glyphs, glyph_index, write_dir, glyph_count);
         case GSUB_LOOKUP_CONTEXT:
-            return GSUB_apply_ContextSubst(lookup, look, glyphs, glyph_index, write_dir, glyph_count);
+            return GSUB_apply_ContextSubst(lookup, look, glyphs, glyph_index, write_dir,
+                                           glyph_count, depth);
         case GSUB_LOOKUP_CONTEXT_CHAINED:
-            return GSUB_apply_ChainContextSubst(lookup, look, glyphs, glyph_index, write_dir, glyph_count);
+            return GSUB_apply_ChainContextSubst(lookup, look, glyphs, glyph_index, write_dir,
+                                                glyph_count, depth);
         case GSUB_LOOKUP_EXTENSION:
             FIXME("Extension Substitution types not valid here\n");
             break;
@@ -1547,7 +1613,7 @@ int OpenType_apply_GSUB_lookup(const void *table, unsigned int lookup_index, WOR
     const GSUB_Header *header = (const GSUB_Header *)table;
     const OT_LookupList *lookup = (const OT_LookupList*)((const BYTE*)header + GET_BE_WORD(header->LookupList));
 
-    return GSUB_apply_lookup(lookup, lookup_index, glyphs, glyph_index, write_dir, glyph_count);
+    return GSUB_apply_lookup(lookup, lookup_index, glyphs, glyph_index, write_dir, glyph_count, 0);
 }
 
 /**********

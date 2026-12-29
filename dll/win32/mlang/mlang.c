@@ -531,6 +531,17 @@ struct font_list
 };
 
 static struct list font_cache = LIST_INIT(font_cache);
+#ifdef __REACTOS__
+/* Keep face hints, never released HFONTs. Each slot covers 32 adjacent characters. */
+static struct character_hint
+{
+    LOGFONTW face;
+    WCHAR block;
+    DWORD missing;
+    DWORD checked;
+    HFONT base_font;
+} character_hints[256];
+#endif
 static CRITICAL_SECTION font_cache_critical;
 static CRITICAL_SECTION_DEBUG font_cache_critical_debug =
 {
@@ -1451,6 +1462,9 @@ static HRESULT clear_font_cache(void)
     struct font_list *font_list_entry2;
 
     EnterCriticalSection(&font_cache_critical);
+#ifdef __REACTOS__
+    memset(character_hints, 0, sizeof(character_hints));
+#endif
     LIST_FOR_EACH_ENTRY_SAFE(font_list_entry, font_list_entry2, &font_cache, struct font_list, list_entry)
     {
         list_remove(&font_list_entry->list_entry);
@@ -3499,6 +3513,160 @@ static HRESULT WINAPI fnIMLangFontLink2_ResetFontMapping(IMLangFontLink2* This)
     return clear_font_cache();
 }
 
+#ifdef __REACTOS__
+struct character_font_search
+{
+    HDC hdc;
+    LOGFONTW lf;
+    WCHAR chars[32];
+    DWORD missing;
+    unsigned int pos;
+    BOOL enumerated;
+    HFONT font;
+};
+
+static INT CALLBACK
+enum_character_font(const LOGFONTW *lf, const TEXTMETRICW *metrics, DWORD type, LPARAM param)
+{
+    struct character_font_search *search = (struct character_font_search *)param;
+    HFONT font, previous;
+    WORD glyphs[32];
+    unsigned int i;
+
+    if (lf)
+    {
+        search->enumerated = TRUE;
+        search->lf.lfCharSet = lf->lfCharSet;
+        lstrcpynW(search->lf.lfFaceName, lf->lfFaceName, LF_FACESIZE);
+    }
+
+    font = CreateFontIndirectW(&search->lf);
+    if (!font)
+    {
+        search->missing = 0;
+        return TRUE;
+    }
+
+    previous = SelectObject(search->hdc, font);
+    if (previous)
+    {
+        DWORD count = GetGlyphIndicesW(search->hdc, search->chars, ARRAY_SIZE(glyphs),
+                                       glyphs, GGI_MARK_NONEXISTING_GLYPHS);
+        SelectObject(search->hdc, previous);
+        if (count == ARRAY_SIZE(glyphs))
+        {
+            for (i = 0; i < count; ++i)
+                if (glyphs[i] != 0xffff && glyphs[i])
+                    search->missing &= ~(1u << i);
+            if (glyphs[search->pos] != 0xffff && glyphs[search->pos])
+            {
+                search->font = font;
+                return FALSE;
+            }
+            DeleteObject(font);
+            return TRUE;
+        }
+    }
+    /* A failed GDI call cannot establish that a glyph is absent. */
+    search->missing = 0;
+    DeleteObject(font);
+    return TRUE;
+}
+
+static HRESULT
+map_character_font(HDC hdc, WCHAR ch, HFONT *font)
+{
+    HFONT src = GetCurrentObject(hdc, OBJ_FONT);
+    struct character_font_search search;
+    struct font_list *entry;
+    WCHAR block = ch / ARRAY_SIZE(search.chars);
+    struct character_hint *slot = &character_hints[block % ARRAY_SIZE(character_hints)], hint;
+    unsigned int i;
+    /* Charset keys occupy only the BYTE range in the shared font cache. */
+    UINT key = 0x100 + ch;
+
+    *font = NULL;
+    if (!GetObjectW(src, sizeof(search.lf), &search.lf)) return E_FAIL;
+
+    EnterCriticalSection(&font_cache_critical);
+    hint = *slot;
+    LIST_FOR_EACH_ENTRY(entry, &font_cache, struct font_list, list_entry)
+    {
+        if (entry->base_font == src && entry->charset == key)
+        {
+            *font = entry->font;
+            break;
+        }
+    }
+    LeaveCriticalSection(&font_cache_critical);
+    if (*font) return S_OK;
+
+    search.hdc = hdc;
+    search.lf.lfWidth = 0;
+    search.pos = ch % ARRAY_SIZE(search.chars);
+    for (i = 0; i < ARRAY_SIZE(search.chars); ++i)
+        search.chars[i] = ch - search.pos + i;
+    search.missing = ~0u;
+    search.font = NULL;
+    if (enum_character_font(NULL, NULL, 0, (LPARAM)&search))
+    {
+        BOOL display = GetDeviceCaps(hdc, TECHNOLOGY) == DT_RASDISPLAY;
+        if (display && hint.block == block)
+        {
+            /* Expire misses even if a caller adds fonts without resetting MLang. */
+            if ((hint.missing & (1u << search.pos)) && hint.base_font == src &&
+                GetTickCount() - hint.checked < 30000)
+                return E_FAIL;
+            if (hint.face.lfFaceName[0])
+                enum_character_font(&hint.face, NULL, 0, (LPARAM)&search);
+        }
+        if (!search.font)
+        {
+            int result;
+
+            /* EnumFontFamiliesW can return nonzero without calling the callback. */
+            search.enumerated = FALSE;
+            result = EnumFontFamiliesW(hdc, NULL, enum_character_font, (LPARAM)&search);
+            if (display && search.enumerated && (search.font || (result && search.missing)))
+            {
+                EnterCriticalSection(&font_cache_critical);
+                if (slot->block != block)
+                    memset(slot, 0, sizeof(*slot));
+                slot->block = block;
+                if (search.font)
+                {
+                    slot->face = search.lf;
+                    slot->missing &= search.missing;
+                }
+                else
+                {
+                    slot->missing = search.missing;
+                    slot->checked = GetTickCount();
+                    slot->base_font = src;
+                }
+                LeaveCriticalSection(&font_cache_critical);
+            }
+        }
+    }
+    if (!search.font) return E_FAIL;
+
+    entry = malloc(sizeof(*entry));
+    if (!entry)
+    {
+        DeleteObject(search.font);
+        return E_OUTOFMEMORY;
+    }
+    entry->base_font = src;
+    entry->charset = key;
+    entry->font = search.font;
+    EnterCriticalSection(&font_cache_critical);
+    list_add_tail(&font_cache, &entry->list_entry);
+    LeaveCriticalSection(&font_cache_critical);
+    *font = search.font;
+    return S_OK;
+}
+#endif
+
 static HRESULT WINAPI fnIMLangFontLink2_MapFont(IMLangFontLink2* This,
         HDC hDC, DWORD dwCodePages, WCHAR chSrc, HFONT *pFont)
 {
@@ -3516,8 +3684,12 @@ static HRESULT WINAPI fnIMLangFontLink2_MapFont(IMLangFontLink2* This,
     else
     {
         if (pFont == NULL) return E_INVALIDARG;
+#ifdef __REACTOS__
+        return map_character_font(hDC, chSrc, pFont);
+#else
         FIXME("the situation where dwCodepages is set to zero is not implemented\n");
         return E_FAIL;
+#endif
     }
 }
 

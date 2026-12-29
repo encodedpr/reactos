@@ -2772,9 +2772,29 @@ static void test_MapFont(IMLangFontLink *font_link, IMLangFontLink2 *font_link2)
     ok(ret == E_INVALIDARG, "IMLangFontLink2_MapFont: expected E_INVALIDARG, got %08lx\n", ret);
 
     ret = IMLangFontLink2_MapFont(font_link2, hdc, 0, ch, &new_font);
+#ifdef __REACTOS__
+    ok((ret == S_OK && new_font) || (!is_reactos() && broken(ret == E_FAIL)),
+       "MapFont(U+FEED) returned %#lx, %p\n", ret, new_font);
+    ok(GetCurrentObject(hdc, OBJ_FONT) == old_font, "MapFont changed the selected font\n");
+    if (ret == S_OK && new_font)
+    {
+        WORD glyph;
+        HFONT previous = SelectObject(hdc, new_font);
+        ok(previous != NULL, "Could not select mapped font\n");
+        if (previous)
+        {
+            ok(GetGlyphIndicesW(hdc, &ch, 1, &glyph, GGI_MARK_NONEXISTING_GLYPHS) == 1 &&
+               glyph != 0xffff && glyph != 0, "Mapped font does not contain U+FEED\n");
+            SelectObject(hdc, previous);
+        }
+        ret = IMLangFontLink2_ReleaseFont(font_link2, new_font);
+        ok(ret == S_OK, "ReleaseFont failed, hr %#lx\n", ret);
+    }
+#else
     todo_wine
     ok(ret == S_OK || broken(ret == E_FAIL), /* got E_FAIL on winxp and win2k */
        "IMLangFontLink2_MapFont: expected S_OK || E_FAIL, got %08lx\n", ret);
+#endif
     ret = IMLangFontLink2_MapFont(font_link2, hdc, codepages, 0, NULL);
     ok(ret == S_OK, "IMLangFontLink2_MapFont: expected S_OK, got %08lx\n", ret);
     ret = IMLangFontLink2_MapFont(font_link2, hdc, codepages, 0, &new_font);
