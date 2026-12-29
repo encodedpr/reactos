@@ -436,7 +436,8 @@ IopDeviceFsIoControl(IN HANDLE DeviceHandle,
                 /* If we had an event, signal it */
                 if (Event)
                 {
-                    KeSetEvent(EventObject, IO_NO_INCREMENT, FALSE);
+                    if (!(FileObject->Flags & FO_SKIP_SET_FAST_IO))
+                        KeSetEvent(EventObject, IO_NO_INCREMENT, FALSE);
                     ObDereferenceObject(EventObject);
                 }
 
@@ -447,7 +448,8 @@ IopDeviceFsIoControl(IN HANDLE DeviceHandle,
                 }
 
                 /* Set completion if required */
-                if (CompletionInfo.Port != NULL && UserApcContext != NULL)
+                if (CompletionInfo.Port != NULL && UserApcContext != NULL &&
+                    !(FileObject->Flags & FO_SKIP_COMPLETION_PORT))
                 {
                     if (!NT_SUCCESS(IoSetIoCompletion(CompletionInfo.Port,
                                                       CompletionInfo.Key,
@@ -1889,12 +1891,14 @@ NtLockFile(IN HANDLE FileHandle,
             /* If we had an event, signal it */
             if (EventHandle)
             {
-                KeSetEvent(Event, IO_NO_INCREMENT, FALSE);
+                if (!(FileObject->Flags & FO_SKIP_SET_FAST_IO))
+                    KeSetEvent(Event, IO_NO_INCREMENT, FALSE);
                 ObDereferenceObject(Event);
             }
 
             /* Set completion if required */
-            if (FileObject->CompletionContext != NULL && ApcContext != NULL)
+            if (FileObject->CompletionContext != NULL && ApcContext != NULL &&
+                !(FileObject->Flags & FO_SKIP_COMPLETION_PORT))
             {
                 if (!NT_SUCCESS(IoSetIoCompletion(FileObject->CompletionContext->Port,
                                                   FileObject->CompletionContext->Key,
@@ -2557,6 +2561,21 @@ NtQueryInformationFile(IN HANDLE FileHandle,
         ModeBuffer = Irp->AssociatedIrp.SystemBuffer;
         ModeBuffer->Mode = IopGetFileMode(FileObject);
         Irp->IoStatus.Information = sizeof(FILE_MODE_INFORMATION);
+        CallDriver = FALSE;
+    }
+    else if (FileInformationClass == FileIoCompletionNotificationInformation)
+    {
+        PFILE_IO_COMPLETION_NOTIFICATION_INFORMATION Info = Irp->AssociatedIrp.SystemBuffer;
+        ULONG Flags = FileObject->Flags;
+
+        Info->Flags = 0;
+        if (Flags & FO_SKIP_COMPLETION_PORT)
+            Info->Flags |= FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
+        if (Flags & FO_SKIP_SET_EVENT)
+            Info->Flags |= FILE_SKIP_SET_EVENT_ON_HANDLE;
+        if (Flags & FO_SKIP_SET_FAST_IO)
+            Info->Flags |= FILE_SKIP_SET_USER_EVENT_ON_FAST_IO;
+        Irp->IoStatus.Information = sizeof(*Info);
         CallDriver = FALSE;
     }
     else if (FileInformationClass == FileAlignmentInformation)
@@ -3372,6 +3391,32 @@ NtSetInformationFile(IN HANDLE FileHandle,
         }
 
         /* Set the IRP Status */
+        Irp->IoStatus.Status = Status;
+        Irp->IoStatus.Information = 0;
+    }
+    else if (FileInformationClass == FileIoCompletionNotificationInformation)
+    {
+        PFILE_IO_COMPLETION_NOTIFICATION_INFORMATION Info = Irp->AssociatedIrp.SystemBuffer;
+        ULONG Flags = 0;
+
+        if (FileObject->Flags & FO_SYNCHRONOUS_IO)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+        else
+        {
+            if (Info->Flags & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)
+                Flags |= FO_SKIP_COMPLETION_PORT;
+            if (Info->Flags & FILE_SKIP_SET_EVENT_ON_HANDLE)
+                Flags |= FO_SKIP_SET_EVENT;
+            if (Info->Flags & FILE_SKIP_SET_USER_EVENT_ON_FAST_IO)
+                Flags |= FO_SKIP_SET_FAST_IO;
+
+            /* Notification modes accumulate for the lifetime of the file object. */
+            InterlockedOr((PLONG)&FileObject->Flags, Flags);
+            Status = STATUS_SUCCESS;
+        }
+
         Irp->IoStatus.Status = Status;
         Irp->IoStatus.Information = 0;
     }

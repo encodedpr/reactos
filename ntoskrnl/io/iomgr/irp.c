@@ -379,7 +379,9 @@ IopCompleteRequest(IN PKAPC Apc,
          !IsIrpSynchronous(Irp, FileObject)))
     {
         /* Get any information we need from the FO before we kill it */
-        if ((FileObject) && (FileObject->CompletionContext))
+        /* Requests that returned pending still need a completion packet. */
+        if (FileObject && FileObject->CompletionContext &&
+            (Irp->PendingReturned || !(FileObject->Flags & FO_SKIP_COMPLETION_PORT)))
         {
             /* Save Completion Data */
             Port = FileObject->CompletionContext->Port;
@@ -431,8 +433,9 @@ IopCompleteRequest(IN PKAPC Apc,
         }
         else if (FileObject)
         {
-            /* Signal the file object and set the status */
-            KeSetEvent(&FileObject->Event, 0, FALSE);
+            /* This mode suppresses the implicit event only, never an explicit one. */
+            if (!(FileObject->Flags & FO_SKIP_SET_EVENT))
+                KeSetEvent(&FileObject->Event, 0, FALSE);
             FileObject->FinalStatus = Irp->IoStatus.Status;
 
             /*
