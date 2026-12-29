@@ -1,3 +1,6 @@
 add_subdirectory(mmixer_test)
 add_subdirectory(dllexport)
 add_subdirectory(spec2def)
+if(TARGET smb2)
+    add_subdirectory(smb2 EXCLUDE_FROM_ALL)
+endif()
