@@ -1,8 +1,8 @@
 # smbclient for ReactOS
 
-Build with `ninja smbclient` in the i386 RosBE GCC build directory.
+Build with `ninja smbclient` in an i386 or amd64 GCC or MSVC build directory.
 The build produces `base/applications/network/smbclient/smbclient.exe`.
-It links the vendored libsmb2 library statically. The i386 GCC BootCD installs
+It links the vendored libsmb2 library statically. BootCD installs
 it in `%SystemRoot%\System32`, and LiveCD includes it in the same directory.
 
 ## Credits

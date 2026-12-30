@@ -1,9 +1,9 @@
 # SMB2 client test
 
-From a RosBE i386 GCC build with `ENABLE_ROSTESTS=ON`, run
+From an i386 or amd64 GCC or MSVC build with `ENABLE_ROSTESTS=ON`, run
 `ninja smb2_test`. The executable is under `modules/rostests/tests/smb2/`
-in the build tree. Both targets are excluded from the default build and
-the test is not installed on the boot media.
+in the build tree. The test is excluded from the default build and is
+not installed on the boot media.
 
 - `smb2_test.exe` checks the linked library version, initializes a client,
   parses an SMB 3.1.1 URL and checks that the parser rejects SMB 1.0.

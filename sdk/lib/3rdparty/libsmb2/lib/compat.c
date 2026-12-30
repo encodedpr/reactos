@@ -1,6 +1,8 @@
 /* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 /*
    Copyright (C) 2020 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
+   Modified 2026-12-30 by Samuel Serapion for ReactOS to retain Win64
+   socket handles in poll. Winsock ignores the first argument to select.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU Lesser General Public License as published by
@@ -683,9 +685,11 @@ int poll(struct pollfd *fds, unsigned int nfds, int timo)
                         FD_SET(fds[i].fd, op);
                 }
                 FD_SET(fds[i].fd, &efds);
+#ifndef _WINDOWS
                 if (fds[i].fd > (int)maxfd) {
                     maxfd = fds[i].fd;
 		}
+#endif
         } 
 #endif
 
@@ -739,7 +743,7 @@ int poll(struct pollfd *fds, unsigned int nfds, int timo)
 #else
         if(rc > 0)  {
                 for (i = 0; i < nfds; ++i) {
-                        int fd = fds[i].fd;
+                        t_socket fd = fds[i].fd;
                         if(fds[i].events & (POLLIN|POLLPRI) && FD_ISSET(fd, &ifds))
                                 fds[i].revents |= POLLIN;
                         if(fds[i].events & POLLOUT && FD_ISSET(fd, &ofds))

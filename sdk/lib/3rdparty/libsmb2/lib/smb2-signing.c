@@ -1,6 +1,8 @@
 /* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 /*
    Copyright (C) 2018 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
+   Modified 2026-12-30 by Samuel Serapion for ReactOS to use portable
+   AES-CMAC because the target SDK lacks wmmintrin.h.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU Lesser General Public License as published by
@@ -123,7 +125,7 @@ void aes_cmac_sub_keys(
         }
 }
 
-#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) && !defined(__REACTOS__)
 /* AES-CMAC with the CPU's AES instructions: the key expanded once per message, each block ten
  * instructions. The portable code below expands the key again for every 16-byte block and runs AES a
  * byte at a time, which limited a signed SMB3 transfer to a few MB/s on a PS5. Results are the same
@@ -321,7 +323,7 @@ void smb3_aes_cmac_128(uint8_t key[AES128_KEY_LEN],
                    uint8_t mac[AES128_KEY_LEN]
                   )
 {
-#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+#ifdef SMB2_AESNI
         if (smb2_aesni_available()) {
                 smb2_aesni_cmac(key, msg, msg_len, mac);
                 return;
@@ -445,7 +447,7 @@ smb2_calc_signature(struct smb2_context *smb2, uint8_t *signature,
                 for (i=0; i < niov; i++) {
                         len += iov[i].len;
                 }
-#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+#ifdef SMB2_AESNI
                 if (smb2_aesni_available()) {
                         smb2_aesni_cmac_iov(smb2->signing_key, iov, niov, len, aes_mac);
                         memcpy(&signature[0], aes_mac, SMB2_SIGNATURE_SIZE);

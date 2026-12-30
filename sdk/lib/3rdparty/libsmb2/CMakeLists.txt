@@ -57,9 +57,13 @@ add_library(smb2 STATIC
 
 target_include_directories(smb2 PUBLIC include PRIVATE include/smb2 lib)
 target_compile_definitions(smb2 PUBLIC _WINDOWS WIN32_LEAN_AND_MEAN PRIVATE
-    "_U_=__attribute__((unused))" _vscprintf_so=_vscprintf
+    _DLL __USE_CRTIMP
+    "_U_=$<$<C_COMPILER_ID:GNU>:__attribute__((unused))>" _vscprintf_so=_vscprintf
     O_CREAT=_O_CREAT O_EXCL=_O_EXCL O_TRUNC=_O_TRUNC
     HAVE_ERRNO_H HAVE_FCNTL_H HAVE_INTTYPES_H HAVE_STDINT_H HAVE_STDIO_H
     HAVE_STDLIB_H HAVE_STRING_H HAVE_SYS_STAT_H HAVE_SYS_TYPES_H HAVE_TIME_H
     HAVE_LINGER NEED_GETLOGIN_R NEED_GETPID NEED_RANDOM NEED_SRANDOM NEED_POLL)
+if(MSVC AND ARCH STREQUAL "i386")
+    add_importlibs(smb2 ntdll) # 64-bit arithmetic helpers
+endif()
 add_dependencies(smb2 psdk)

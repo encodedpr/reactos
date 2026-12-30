@@ -1,6 +1,8 @@
 /* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 /*
    Copyright (C) 2018 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
+   Modified 2026-12-30 by Samuel Serapion for ReactOS to check the challenge
+   length before narrowing and remove an unused buffer.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU Lesser General Public License as published by
@@ -720,7 +722,6 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
                  struct auth_data *auth_data, char *server_challenge)
 {
         int ret = -1;
-        unsigned char lm_buf[16] _U_;
         unsigned char *NTChallengeResponse_buf = NULL;
         unsigned char ResponseKeyNT[16];
         struct smb2_utf16 *utf16_domain = NULL;
@@ -966,7 +967,7 @@ encode_ntlm_challenge(struct smb2_context *smb2, struct auth_data *auth_data)
         uint32_t u32;
         uint64_t u64;
         uint8_t anonymous = 0;
-        int target_info_pos;
+        size_t target_info_pos;
         int namelen;
         char *upper = NULL;
 
@@ -1094,7 +1095,10 @@ encode_ntlm_challenge(struct smb2_context *smb2, struct auth_data *auth_data)
         encoder(&u32, 4, auth_data);
 
         /* save the target info in auth-data for later */
-        auth_data->target_info_len = auth_data->len - target_info_pos;
+        if (auth_data->len > UINT16_MAX || auth_data->len < target_info_pos) {
+                goto finished;
+        }
+        auth_data->target_info_len = (int)(auth_data->len - target_info_pos);
         free(auth_data->target_info);
         auth_data->target_info = malloc(auth_data->target_info_len);
         if (auth_data->target_info == NULL) {
@@ -1106,10 +1110,10 @@ encode_ntlm_challenge(struct smb2_context *smb2, struct auth_data *auth_data)
                         auth_data->target_info_len);
 
         /* back annotate length of target info  */
-        u16 = htole16(auth_data->len - target_info_pos);
+        u16 = htole16((uint16_t)auth_data->target_info_len);
         memcpy(&auth_data->buf[40], &u16, 2);
         memcpy(&auth_data->buf[42], &u16, 2);
-        u16 = htole16(target_info_pos);
+        u16 = htole16((uint16_t)target_info_pos);
         memcpy(&auth_data->buf[44], &u16, 2);
 
         ret = 0;
