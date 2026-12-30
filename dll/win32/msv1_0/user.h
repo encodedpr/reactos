@@ -12,7 +12,7 @@ NTAPI
 SpInstanceInit(
     _In_ ULONG Version,
     _In_ PSECPKG_DLL_FUNCTIONS FunctionTable,
-    _Inout_ PVOID *UserFunctions);
+    _Out_opt_ PVOID *UserFunctions);
 
 NTSTATUS
 NTAPI

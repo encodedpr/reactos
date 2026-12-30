@@ -29,12 +29,12 @@ SpAcceptCredentials(
 NTSTATUS
 NTAPI
 LsaSpAcquireCredentialsHandle(
-    _In_ PUNICODE_STRING PrincipalName,
+    _In_opt_ PUNICODE_STRING PrincipalName,
     _In_ ULONG CredentialUseFlags,
-    _In_ PLUID LogonId,
-    _In_ PVOID AuthorizationData,
-    _In_ PVOID GetKeyFunciton,
-    _In_ PVOID GetKeyArgument,
+    _In_opt_ PLUID LogonId,
+    _In_opt_ PVOID AuthorizationData,
+    _In_opt_ PVOID GetKeyFunction,
+    _In_opt_ PVOID GetKeyArgument,
     _Out_ PLSA_SEC_HANDLE CredentialHandle,
     _Out_ PTimeStamp ExpirationTime);
 
@@ -78,10 +78,10 @@ NTAPI
 LsaSpInitLsaModeContext(
     _In_ LSA_SEC_HANDLE CredentialHandle,
     _In_ LSA_SEC_HANDLE ContextHandle,
-    _In_ PUNICODE_STRING TargetName,
+    _In_opt_ PUNICODE_STRING TargetName,
     _In_ ULONG ContextRequirements,
     _In_ ULONG TargetDataRep,
-    _In_ PSecBufferDesc InputBuffers,
+    _In_opt_ PSecBufferDesc InputBuffers,
     _Out_ PLSA_SEC_HANDLE NewContextHandle,
     _Inout_ PSecBufferDesc OutputBuffers,
     _Out_ PULONG ContextAttributes,

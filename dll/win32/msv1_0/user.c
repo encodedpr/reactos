@@ -15,11 +15,16 @@ NTAPI
 SpInstanceInit(
     _In_ ULONG Version,
     _In_ PSECPKG_DLL_FUNCTIONS FunctionTable,
-    _Inout_ PVOID *UserFunctions)
+    _Out_opt_ PVOID *UserFunctions)
 {
-    TRACE("SpInstanceInit(Version 0x%lx, 0x%p, 0x%p)\n",
-          Version, FunctionTable, UserFunctions);
-    return STATUS_NOT_IMPLEMENTED;
+    if (Version != SECPKG_INTERFACE_VERSION || !FunctionTable)
+        return STATUS_INVALID_PARAMETER;
+
+    /* Keep the user dispatch separate even when the same process hosts both tables. */
+    UsrFunctions = FunctionTable;
+    if (UserFunctions)
+        *UserFunctions = NULL;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -47,7 +52,7 @@ UsrSpVerifySignature(
     TRACE("UsrSpVerifySignature(0x%p 0x%x 0x%x 0x%p)\n",
           phContext, pMessage, MessageSeqNo, pfQOP);
 
-    return ERROR_NOT_SUPPORTED;
+    return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
 NTSTATUS
@@ -131,7 +136,7 @@ UsrSpFormatCredentials(
     TRACE("UsrSpFormatCredentials(0x%p 0x%p)\n",
           Credentials, FormattedCredentials);
 
-    return ERROR_NOT_SUPPORTED;
+    return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
 NTSTATUS
@@ -145,7 +150,7 @@ UsrSpMarshallSupplementalCreds(
     TRACE("UsrSpMarshallSupplementalCreds(0x%x 0x%p 0x%p 0x%p)\n",
           CredentialSize, Credentials, MarshalledCredSize, MarshalledCreds);
 
-    return ERROR_NOT_SUPPORTED;
+    return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
 NTSTATUS
@@ -159,7 +164,7 @@ UsrSpExportSecurityContext(
     TRACE("UsrSpExportSecurityContext(0x%p 0x%x 0x%p 0x%p)\n",
           phContext, fFlags, pPackedContext, pToken);
 
-    return ERROR_NOT_SUPPORTED;
+    return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
 NTSTATUS
@@ -172,5 +177,5 @@ UsrSpImportSecurityContext(
     TRACE("UsrSpImportSecurityContext(0x%p 0x%x 0x%p)\n",
           pPackedContext, Token, phContext);
 
-    return ERROR_NOT_SUPPORTED;
+    return SEC_E_UNSUPPORTED_FUNCTION;
 }
