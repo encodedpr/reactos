@@ -6,6 +6,7 @@
  */
 
 #include "precomp.h"
+#include "ntlm/context.h"
 
 #include "wine/debug.h"
 WINE_DEFAULT_DEBUG_CHANNEL(msv1_0);
@@ -35,10 +36,9 @@ UsrSpMakeSignature(
     _Inout_ PSecBufferDesc MessageBuffers,
     _In_ ULONG MessageSequenceNumber)
 {
-    TRACE("UsrSpMakeSignature(0x%p 0x%x 0x%p 0x%x)\n",
-          ContextHandle, QualityOfProtection,
-          MessageBuffers, MessageSequenceNumber);
-    return STATUS_NOT_IMPLEMENTED;
+    if (QualityOfProtection)
+        return SEC_E_QOP_NOT_SUPPORTED;
+    return NtlmMessage(ContextHandle, FALSE, FALSE, MessageBuffers);
 }
 
 NTSTATUS
@@ -49,10 +49,11 @@ UsrSpVerifySignature(
     _In_ ULONG MessageSeqNo,
     _In_ PULONG pfQOP)
 {
-    TRACE("UsrSpVerifySignature(0x%p 0x%x 0x%x 0x%p)\n",
-          phContext, pMessage, MessageSeqNo, pfQOP);
+    NTSTATUS Status = NtlmMessage(phContext, TRUE, FALSE, pMessage);
 
-    return SEC_E_UNSUPPORTED_FUNCTION;
+    if (NT_SUCCESS(Status) && pfQOP)
+        *pfQOP = 0;
+    return Status;
 }
 
 NTSTATUS
@@ -63,10 +64,9 @@ UsrSpSealMessage(
     _Inout_ PSecBufferDesc MessageBuffers,
     _In_ ULONG MessageSequenceNumber)
 {
-    TRACE("UsrSpSealMessage(0x%p 0x%x 0x%p 0x%x)\n",
-          ContextHandle, QualityOfProtection,
-          MessageBuffers, MessageSequenceNumber);
-    return STATUS_NOT_IMPLEMENTED;
+    if (QualityOfProtection)
+        return SEC_E_QOP_NOT_SUPPORTED;
+    return NtlmMessage(ContextHandle, FALSE, TRUE, MessageBuffers);
 }
 
 NTSTATUS
@@ -77,10 +77,11 @@ UsrSpUnsealMessage(
     _In_ ULONG MessageSequenceNumber,
     _In_ PULONG QualityOfProtection)
 {
-    TRACE("UsrSpUnsealMessage(0x%p 0x%x 0x%p 0x%x)\n",
-          ContextHandle, MessageBuffers,
-          MessageSequenceNumber, QualityOfProtection);
-    return STATUS_NOT_IMPLEMENTED;
+    NTSTATUS Status = NtlmMessage(ContextHandle, TRUE, TRUE, MessageBuffers);
+
+    if (NT_SUCCESS(Status) && QualityOfProtection)
+        *QualityOfProtection = 0;
+    return Status;
 }
 
 NTSTATUS
@@ -101,9 +102,9 @@ UsrSpQueryContextAttributes(
     _In_ ULONG ContextAttribute,
     _Inout_ PVOID Buffer)
 {
-    TRACE("UsrSpQueryContextAttributes(0x%p 0x%x 0x%p)\n",
-            ContextHandle, ContextAttribute, Buffer);
-    return STATUS_NOT_IMPLEMENTED;
+    if (ContextAttribute == SECPKG_ATTR_SIZES)
+        return NtlmContextSizes(ContextHandle, Buffer);
+    return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
 NTSTATUS

@@ -6,6 +6,9 @@
  */
 
 #include "precomp.h"
+#include "ntlm/exchange.h"
+#include "ntlm/protect.h"
+#include "ntlm/context.h"
 
 #include "wine/debug.h"
 WINE_DEFAULT_DEBUG_CHANNEL(msv1_0);
@@ -20,6 +23,13 @@ typedef struct _NTLM_HANDLE
     LUID LogonId;
     ULONG ProcessId;
     BOOLEAN IsContext;
+    BOOLEAN Established;
+    ULONG Use;
+    ULONG Requirements;
+    LSA_SEC_HANDLE Credential;
+    NTLM_IDENTITY Identity;
+    NTLM_EXCHANGE Exchange;
+    NTLM_PROTECTION Protection;
 } NTLM_HANDLE, *PNTLM_HANDLE;
 
 static RTL_CRITICAL_SECTION HandleLock;
@@ -83,6 +93,13 @@ SpInitialize(
     return STATUS_SUCCESS;
 }
 
+static VOID
+DestroyHandle(PNTLM_HANDLE Item)
+{
+    RtlSecureZeroMemory(Item, sizeof(*Item));
+    LsaFunctions->FreeLsaHeap(Item);
+}
+
 NTSTATUS
 NTAPI
 LsaSpShutDown(VOID)
@@ -93,7 +110,7 @@ LsaSpShutDown(VOID)
         while (!IsListEmpty(&Handles))
         {
             PLIST_ENTRY Entry = RemoveHeadList(&Handles);
-            LsaFunctions->FreeLsaHeap(CONTAINING_RECORD(Entry, NTLM_HANDLE, Entry));
+            DestroyHandle(CONTAINING_RECORD(Entry, NTLM_HANDLE, Entry));
         }
         LsaFunctions = NULL;
         RtlDeleteCriticalSection(&HandleLock);
@@ -118,34 +135,26 @@ FindHandle(LSA_SEC_HANDLE Id, BOOLEAN IsContext, const SECPKG_CLIENT_INFO *Clien
     return NULL;
 }
 
+/* Publish only completely initialized handles. The caller holds HandleLock. */
 static NTSTATUS
-CreateHandle(const SECPKG_CLIENT_INFO *Client, BOOLEAN IsContext,
-             PLSA_SEC_HANDLE Handle, PTimeStamp ExpirationTime)
+PublishHandle(PNTLM_HANDLE Item, const SECPKG_CLIENT_INFO *Client, PLSA_SEC_HANDLE Id)
 {
-    PNTLM_HANDLE Item = LsaFunctions->AllocateLsaHeap(sizeof(*Item));
-
-    if (!Item)
+    if (LastId == (LSA_SEC_HANDLE)-2)
         return SEC_E_INSUFFICIENT_MEMORY;
 
     Item->LogonId = Client->LogonId;
     Item->ProcessId = Client->ProcessID;
-    Item->IsContext = IsContext;
-    RtlEnterCriticalSection(&HandleLock);
-    /* Never recycle a stale ID, including across package reinitialization. */
-    if (LastId == (LSA_SEC_HANDLE)-2)
-    {
-        RtlLeaveCriticalSection(&HandleLock);
-        LsaFunctions->FreeLsaHeap(Item);
-        return SEC_E_INSUFFICIENT_MEMORY;
-    }
     Item->Id = ++LastId;
     InsertTailList(&Handles, &Item->Entry);
-    *Handle = Item->Id;
-    RtlLeaveCriticalSection(&HandleLock);
-
-    ExpirationTime->HighPart = MAXLONG;
-    ExpirationTime->LowPart = 0xffffffff;
+    *Id = Item->Id;
     return STATUS_SUCCESS;
+}
+
+static VOID
+SetExpiry(PTimeStamp Expiry)
+{
+    Expiry->HighPart = MAXLONG;
+    Expiry->LowPart = 0xffffffff;
 }
 
 static NTSTATUS
@@ -169,7 +178,7 @@ CloseHandleById(LSA_SEC_HANDLE Id, BOOLEAN IsContext)
     if (!Item)
         return SEC_E_INVALID_HANDLE;
 
-    LsaFunctions->FreeLsaHeap(Item);
+    DestroyHandle(Item);
     return STATUS_SUCCESS;
 }
 
@@ -202,15 +211,15 @@ LsaSpAcquireCredentialsHandle(
     SECPKG_CLIENT_INFO Client;
     NTSTATUS Status;
 
+    PNTLM_HANDLE Item;
+
     if (!CredentialHandle || !ExpirationTime)
         return STATUS_INVALID_PARAMETER;
     if (!LsaFunctions)
         return SEC_E_INVALID_HANDLE;
 
-    /* Only the current caller's default outbound identity is representable so far.
-     * Never silently substitute that identity for explicit credentials. */
-    if (CredentialUseFlags != SECPKG_CRED_OUTBOUND || PrincipalName ||
-        AuthorizationData || GetKeyFunction || GetKeyArgument)
+    if (!CredentialUseFlags || (CredentialUseFlags & ~SECPKG_CRED_BOTH) ||
+        PrincipalName || GetKeyFunction || GetKeyArgument)
         return SEC_E_UNSUPPORTED_FUNCTION;
 
     Status = LsaFunctions->GetClientInfo(&Client);
@@ -218,7 +227,38 @@ LsaSpAcquireCredentialsHandle(
         return Status;
     if (LogonId && !RtlEqualLuid(LogonId, &Client.LogonId))
         return SEC_E_NO_CREDENTIALS;
-    return CreateHandle(&Client, FALSE, CredentialHandle, ExpirationTime);
+
+    Item = LsaFunctions->AllocateLsaHeap(sizeof(*Item));
+    if (!Item)
+        return SEC_E_INSUFFICIENT_MEMORY;
+    RtlZeroMemory(Item, sizeof(*Item));
+    Item->Use = CredentialUseFlags;
+    if (AuthorizationData)
+    {
+        SEC_WINNT_AUTH_IDENTITY_W *Identity = AuthorizationData;
+
+        /* A partial outbound identity can open a context. It must never
+         * complete with credentials inherited from the process. */
+        if (CredentialUseFlags == SECPKG_CRED_OUTBOUND &&
+            Identity->Flags == SEC_WINNT_AUTH_IDENTITY_UNICODE &&
+            (!Identity->UserLength || !Identity->PasswordLength))
+            Status = STATUS_SUCCESS;
+        else
+            Status = NtlmSetIdentity(&Item->Identity, Identity);
+        if (!NT_SUCCESS(Status))
+        {
+            DestroyHandle(Item);
+            return Status;
+        }
+    }
+    RtlEnterCriticalSection(&HandleLock);
+    Status = PublishHandle(Item, &Client, CredentialHandle);
+    RtlLeaveCriticalSection(&HandleLock);
+    if (NT_SUCCESS(Status))
+        SetExpiry(ExpirationTime);
+    else
+        DestroyHandle(Item);
+    return Status;
 }
 
 NTSTATUS
@@ -333,80 +373,16 @@ C_ASSERT(sizeof(NTLM_NEGOTIATE_MESSAGE) == 40);
 #define NTLM_NEGOTIATE_128         0x20000000
 #define NTLM_NEGOTIATE_56          0x80000000
 
-NTSTATUS
-NTAPI
-LsaSpInitLsaModeContext(
-    _In_ LSA_SEC_HANDLE CredentialHandle,
-    _In_ LSA_SEC_HANDLE ContextHandle,
-    _In_opt_ PUNICODE_STRING TargetName,
-    _In_ ULONG ContextRequirements,
-    _In_ ULONG TargetDataRep,
-    _In_opt_ PSecBufferDesc InputBuffers,
-    _Out_ PLSA_SEC_HANDLE NewContextHandle,
-    _Inout_ PSecBufferDesc OutputBuffers,
-    _Out_ PULONG ContextAttributes,
-    _Out_ PTimeStamp ExpirationTime,
-    _Out_ PBOOLEAN MappedContext,
-    _Out_ PSecBuffer ContextData)
+static NTSTATUS
+WriteNegotiate(PNTLM_EXCHANGE State, ULONG Flags, PSecBuffer Token)
 {
     NTLM_NEGOTIATE_MESSAGE Message = { "NTLMSSP", 1 };
     RTL_OSVERSIONINFOW Version = { sizeof(Version) };
-    SECPKG_CLIENT_INFO Client;
-    PSecBuffer Token = NULL;
     ULONG Size;
-    BOOLEAN Valid;
-    ULONG Index;
     NTSTATUS Status;
 
-    if (!LsaFunctions)
-        return SEC_E_INVALID_HANDLE;
-    if (!NewContextHandle || !ContextAttributes || !ExpirationTime ||
-        !MappedContext || !ContextData)
-        return STATUS_INVALID_PARAMETER;
-
-    Status = LsaFunctions->GetClientInfo(&Client);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    RtlEnterCriticalSection(&HandleLock);
-    if (ContextHandle)
-        Valid = FindHandle(ContextHandle, TRUE, &Client) != NULL;
-    else
-        Valid = FindHandle(CredentialHandle, FALSE, &Client) != NULL;
-    RtlLeaveCriticalSection(&HandleLock);
-    if (!Valid)
-        return SEC_E_INVALID_HANDLE;
-
-    /* Do not downgrade requests for services we cannot supply. */
-    if (ContextHandle || TargetName || (ContextRequirements & ~ISC_REQ_CONNECTION))
-        return SEC_E_UNSUPPORTED_FUNCTION;
-    /* An empty descriptor or token is equivalent to no initial input. Never
-     * ignore nonempty input, including channel bindings, on an unsupported path. */
-    if (InputBuffers)
-    {
-        if (InputBuffers->ulVersion != SECBUFFER_VERSION ||
-            (InputBuffers->cBuffers && !InputBuffers->pBuffers))
-            return SEC_E_INVALID_TOKEN;
-        for (Index = 0; Index < InputBuffers->cBuffers; ++Index)
-        {
-            PSecBuffer Input = &InputBuffers->pBuffers[Index];
-            if (Input->cbBuffer ||
-                (Input->BufferType != SECBUFFER_EMPTY && Input->BufferType != SECBUFFER_TOKEN))
-                return SEC_E_UNSUPPORTED_FUNCTION;
-        }
-    }
-    if (!OutputBuffers || OutputBuffers->ulVersion != SECBUFFER_VERSION ||
-        !OutputBuffers->pBuffers)
-        return SEC_E_INVALID_TOKEN;
-    for (Index = 0; Index < OutputBuffers->cBuffers; ++Index)
-    {
-        if (OutputBuffers->pBuffers[Index].BufferType == SECBUFFER_TOKEN)
-        {
-            Token = &OutputBuffers->pBuffers[Index];
-            break;
-        }
-    }
-    if (!Token)
-        return SEC_E_INVALID_TOKEN;
+    C_ASSERT(sizeof(Message) + sizeof(StationBuffer) + sizeof(DomainBuffer) <=
+             sizeof(State->Negotiate));
     Size = sizeof(Message) + Station.Length + Domain.Length;
     if (!Token->pvBuffer || Token->cbBuffer < Size)
         return SEC_E_BUFFER_TOO_SMALL;
@@ -417,6 +393,7 @@ LsaSpInitLsaModeContext(
     Message.Flags = NTLM_NEGOTIATE_UNICODE | NTLM_NEGOTIATE_OEM | NTLM_REQUEST_TARGET |
                     NTLM_NEGOTIATE_NTLM | NTLM_NEGOTIATE_ALWAYS_SIGN | NTLM_NEGOTIATE_EXTENDED |
                     NTLM_NEGOTIATE_VERSION | NTLM_NEGOTIATE_128 | NTLM_NEGOTIATE_56;
+    Message.Flags |= Flags;
     Message.Major = (UCHAR)Version.dwMajorVersion;
     Message.Minor = (UCHAR)Version.dwMinorVersion;
     Message.Build = (USHORT)Version.dwBuildNumber;
@@ -433,10 +410,6 @@ LsaSpInitLsaModeContext(
         Message.Domain.Offset = sizeof(Message) + Station.Length;
     }
 
-    Status = CreateHandle(&Client, TRUE, NewContextHandle, ExpirationTime);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
     /* Commit the token only after all fallible operations have succeeded. */
     RtlCopyMemory(Token->pvBuffer, &Message, sizeof(Message));
     if (Domain.Length)
@@ -446,10 +419,212 @@ LsaSpInitLsaModeContext(
         RtlCopyMemory(Buffer + Message.Domain.Offset, Domain.Buffer, Domain.Length);
     }
     Token->cbBuffer = Size;
-    *ContextAttributes = (ContextRequirements & ISC_REQ_CONNECTION) ? ISC_RET_CONNECTION : 0;
-    *MappedContext = FALSE;
-    RtlZeroMemory(ContextData, sizeof(*ContextData));
-    return SEC_I_CONTINUE_NEEDED;
+    State->Flags = Message.Flags;
+    State->NegotiateLength = Size;
+    RtlCopyMemory(State->Negotiate, Token->pvBuffer, Size);
+    return STATUS_SUCCESS;
+}
+
+/* Never silently discard channel bindings or other unsupported input. */
+static NTSTATUS
+GetToken(PSecBufferDesc Buffers, BOOLEAN Input, PSecBuffer *Token)
+{
+    ULONG i;
+
+    *Token = NULL;
+    if (!Buffers)
+        return STATUS_SUCCESS;
+    if (Buffers->ulVersion != SECBUFFER_VERSION || (Buffers->cBuffers && !Buffers->pBuffers))
+        return SEC_E_INVALID_TOKEN;
+    for (i = 0; i < Buffers->cBuffers; ++i)
+    {
+        PSecBuffer Buffer = Buffers->pBuffers + i;
+        if (Buffer->BufferType == SECBUFFER_TOKEN)
+        {
+            if (*Token)
+                return SEC_E_INVALID_TOKEN;
+            if (Buffer->cbBuffer && !Buffer->pvBuffer)
+                return Input ? SEC_E_INVALID_TOKEN : SEC_E_INTERNAL_ERROR;
+            *Token = Buffer;
+        }
+        else if (!Input && (Buffer->BufferType & ~SECBUFFER_ATTRMASK) == SECBUFFER_TOKEN)
+            return SEC_E_INVALID_TOKEN;
+        else if (Input && (Buffer->BufferType != SECBUFFER_EMPTY || Buffer->cbBuffer))
+            return SEC_E_UNSUPPORTED_FUNCTION;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AdvanceContext(BOOLEAN Server, LSA_SEC_HANDLE Cred, LSA_SEC_HANDLE Context,
+               ULONG Requirements, PSecBufferDesc Input, PLSA_SEC_HANDLE NewContext,
+               PSecBufferDesc Output, PULONG Attributes, PTimeStamp Expiry,
+               PBOOLEAN Mapped, PSecBuffer Data)
+{
+    SECPKG_CLIENT_INFO Client;
+    ULONG Use = Server ? SECPKG_CRED_INBOUND : SECPKG_CRED_OUTBOUND;
+    ULONG Integrity = Server ? ASC_REQ_INTEGRITY : ISC_REQ_INTEGRITY;
+    ULONG Flags = 0;
+    PSecBuffer In, Out;
+    PNTLM_HANDLE Item, Source;
+    NTSTATUS Status;
+
+    if (!LsaFunctions)
+        return SEC_E_INVALID_HANDLE;
+    if (!NewContext || !Attributes || !Expiry || !Mapped || !Data)
+        return STATUS_INVALID_PARAMETER;
+    if (Requirements & ~(Integrity | ISC_REQ_CONNECTION | ISC_REQ_CONFIDENTIALITY |
+                         ISC_REQ_REPLAY_DETECT | ISC_REQ_SEQUENCE_DETECT))
+        return SEC_E_UNSUPPORTED_FUNCTION;
+
+    Status = GetToken(Input, TRUE, &In);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = GetToken(Output, FALSE, &Out);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if ((!Server || !Context) && !Out)
+        return SEC_E_BUFFER_TOO_SMALL;
+    if (Server || Context)
+    {
+        if (!In || !In->cbBuffer)
+            return SEC_E_INVALID_TOKEN;
+    }
+    else if (In && In->cbBuffer)
+        return SEC_E_INVALID_TOKEN;
+
+    Status = LsaFunctions->GetClientInfo(&Client);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlEnterCriticalSection(&HandleLock);
+    if (!Context)
+    {
+        Source = FindHandle(Cred, FALSE, &Client);
+        if (!Source || !(Source->Use & Use))
+        {
+            Status = SEC_E_INVALID_HANDLE;
+            goto Done;
+        }
+        if (Requirements & (Integrity | ISC_REQ_REPLAY_DETECT | ISC_REQ_SEQUENCE_DETECT))
+            Flags |= NTLMSSP_NEGOTIATE_SIGN;
+        if (Requirements & ISC_REQ_CONFIDENTIALITY)
+            Flags |= NTLMSSP_NEGOTIATE_SIGN | NTLMSSP_NEGOTIATE_SEAL;
+
+        Item = LsaFunctions->AllocateLsaHeap(sizeof(*Item));
+        if (!Item)
+        {
+            Status = SEC_E_INSUFFICIENT_MEMORY;
+            goto Done;
+        }
+        RtlZeroMemory(Item, sizeof(*Item));
+        Item->IsContext = TRUE;
+        Item->Use = Use;
+        Item->Requirements = Requirements;
+        Item->Credential = Cred;
+        Item->Identity = Source->Identity;
+        if (Server)
+            Status = NtlmChallenge(&Item->Exchange, In, Out, Flags);
+        else
+            Status = WriteNegotiate(&Item->Exchange, Flags, Out);
+        if (NT_SUCCESS(Status))
+            Status = PublishHandle(Item, &Client, NewContext);
+        if (!NT_SUCCESS(Status))
+        {
+            DestroyHandle(Item);
+            goto Done;
+        }
+        Status = SEC_I_CONTINUE_NEEDED;
+    }
+    else
+    {
+        Item = FindHandle(Context, TRUE, &Client);
+        if (!Item || Item->Use != Use || (Cred && Cred != Item->Credential))
+        {
+            Status = SEC_E_INVALID_HANDLE;
+            goto Done;
+        }
+        if (Item->Established || (Requirements & ~Item->Requirements))
+        {
+            Status = SEC_E_OUT_OF_SEQUENCE;
+            goto Done;
+        }
+
+        /* No implicit account validation. Until a trusted logon service supplies
+         * credentials, only an explicitly configured endpoint can complete. */
+        if (!Item->Identity.UserLength)
+        {
+            Status = SEC_E_NO_CREDENTIALS;
+            goto Done;
+        }
+        if (Server)
+            Status = NtlmAccept(&Item->Exchange, &Item->Identity, In);
+        else
+            Status = NtlmAuthenticate(&Item->Exchange, &Item->Identity, In, Out);
+        if (!NT_SUCCESS(Status))
+            goto Done;
+
+        Status = NtlmInitializeProtection(&Item->Protection, Item->Exchange.Key,
+                                          Server, Item->Exchange.Flags);
+        RtlSecureZeroMemory(&Item->Exchange, sizeof(Item->Exchange));
+        RtlSecureZeroMemory(&Item->Identity, sizeof(Item->Identity));
+        if (!NT_SUCCESS(Status))
+            goto Done;
+        Item->Established = TRUE;
+        *NewContext = Context;
+        if (Server && Out)
+            Out->cbBuffer = 0;
+    }
+
+    /* The package and caller share this process. Never export context keys. */
+    *Mapped = FALSE;
+    RtlZeroMemory(Data, sizeof(*Data));
+    /* Report the negotiated services, including those requested by the peer. */
+    Flags = Item->Established ? Item->Protection.Flags : Item->Exchange.Flags;
+    if (Item->Established || Server)
+    {
+        *Attributes = 0;
+        if (Flags & NTLMSSP_NEGOTIATE_SIGN)
+        {
+            *Attributes |= ISC_RET_SEQUENCE_DETECT | ISC_RET_REPLAY_DETECT;
+            if (Item->Established)
+                *Attributes |= Integrity;
+        }
+        if (Flags & NTLMSSP_NEGOTIATE_SEAL)
+            *Attributes |= ISC_RET_CONFIDENTIALITY;
+    }
+    else
+    {
+        *Attributes = Item->Requirements;
+        if (Flags & NTLMSSP_NEGOTIATE_SEAL)
+            *Attributes |= ISC_RET_INTEGRITY;
+    }
+    SetExpiry(Expiry);
+Done:
+    RtlLeaveCriticalSection(&HandleLock);
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+LsaSpInitLsaModeContext(
+    _In_ LSA_SEC_HANDLE CredentialHandle,
+    _In_ LSA_SEC_HANDLE ContextHandle,
+    _In_opt_ PUNICODE_STRING TargetName,
+    _In_ ULONG ContextRequirements,
+    _In_ ULONG TargetDataRep,
+    _In_opt_ PSecBufferDesc InputBuffers,
+    _Out_ PLSA_SEC_HANDLE NewContextHandle,
+    _Inout_ PSecBufferDesc OutputBuffers,
+    _Out_ PULONG ContextAttributes,
+    _Out_ PTimeStamp ExpirationTime,
+    _Out_ PBOOLEAN MappedContext,
+    _Out_ PSecBuffer ContextData)
+{
+    if (TargetName && TargetName->Length)
+        return SEC_E_UNSUPPORTED_FUNCTION;
+    return AdvanceContext(FALSE, CredentialHandle, ContextHandle, ContextRequirements,
+                          InputBuffers, NewContextHandle, OutputBuffers, ContextAttributes,
+                          ExpirationTime, MappedContext, ContextData);
 }
 
 NTSTATUS
@@ -467,12 +642,61 @@ LsaSpAcceptLsaModeContext(
     _Out_ PBOOLEAN MappedContext,
     _Out_ PSecBuffer ContextData)
 {
-    TRACE("LsaSpAcceptLsaModeContext(0x%p 0x%p 0x%p %i %i 0x%p 0x%p 0x%p "
-          "0x%p 0x%p 0x%p)\n",
-          CredentialHandle, ContextHandle, InputBuffer, ContextRequirements,
-          TargetDataRep, NewContextHandle, OutputBuffer,
-          ContextAttributes, ExpirationTime, MappedContext, ContextData);
-    return STATUS_NOT_IMPLEMENTED;
+    return AdvanceContext(TRUE, CredentialHandle, ContextHandle, ContextRequirements,
+                          InputBuffer, NewContextHandle, OutputBuffer, ContextAttributes,
+                          ExpirationTime, MappedContext, ContextData);
+}
+
+/* Keep lookup, sequence processing and deletion mutually exclusive. */
+NTSTATUS
+NtlmMessage(LSA_SEC_HANDLE Context, BOOLEAN Verify, BOOLEAN Seal, PSecBufferDesc Message)
+{
+    SECPKG_CLIENT_INFO Client;
+    PNTLM_HANDLE Item;
+    NTSTATUS Status;
+
+    if (!LsaFunctions)
+        return SEC_E_INVALID_HANDLE;
+    Status = LsaFunctions->GetClientInfo(&Client);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlEnterCriticalSection(&HandleLock);
+    Item = FindHandle(Context, TRUE, &Client);
+    if (!Item)
+        Status = SEC_E_INVALID_HANDLE;
+    else if (!Item->Established)
+        Status = SEC_E_OUT_OF_SEQUENCE;
+    else
+        Status = NtlmProtectMessage(&Item->Protection, Verify, Seal, Message);
+    RtlLeaveCriticalSection(&HandleLock);
+    return Status;
+}
+
+NTSTATUS
+NtlmContextSizes(LSA_SEC_HANDLE Context, PSecPkgContext_Sizes Sizes)
+{
+    SECPKG_CLIENT_INFO Client;
+    PNTLM_HANDLE Item;
+    NTSTATUS Status;
+
+    if (!LsaFunctions || !Sizes)
+        return SEC_E_INVALID_HANDLE;
+    Status = LsaFunctions->GetClientInfo(&Client);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlEnterCriticalSection(&HandleLock);
+    Item = FindHandle(Context, TRUE, &Client);
+    if (Item)
+    {
+        Sizes->cbMaxToken = 1904;
+        Sizes->cbMaxSignature = 16;
+        Sizes->cbBlockSize = 0;
+        Sizes->cbSecurityTrailer = 16;
+    }
+    else
+        Status = SEC_E_INVALID_HANDLE;
+    RtlLeaveCriticalSection(&HandleLock);
+    return Status;
 }
 
 NTSTATUS
