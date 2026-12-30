@@ -24,6 +24,7 @@ LsapDeregisterLogonProcess(PLSA_API_MSG RequestMsg,
 {
     TRACE("LsapDeregisterLogonProcess(%p %p)\n", RequestMsg, LogonContext);
 
+    LsapExpireLocal(NULL, LogonContext);
     RemoveEntryList(&LogonContext->Entry);
 
     NtClose(LogonContext->ClientProcessHandle);
@@ -263,6 +264,7 @@ AuthPortThreadRoutine(PVOID Param)
                 break;
 
             case LPC_PORT_CLOSED:
+                LsapExpireLocal(NULL, LogonContext);
                 TRACE("Port closed\n");
                 ReplyMsg = NULL;
                 break;

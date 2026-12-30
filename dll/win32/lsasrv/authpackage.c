@@ -11,78 +11,10 @@
 #include <ndk/sefuncs.h>
 #include <ndk/umfuncs.h>
 
-typedef enum _LSA_TOKEN_INFORMATION_TYPE
-{
-    LsaTokenInformationNull,
-    LsaTokenInformationV1
-} LSA_TOKEN_INFORMATION_TYPE, *PLSA_TOKEN_INFORMATION_TYPE;
-
-typedef struct _LSA_TOKEN_INFORMATION_NULL
-{
-    LARGE_INTEGER ExpirationTime;
-    PTOKEN_GROUPS Groups;
-} LSA_TOKEN_INFORMATION_NULL, *PLSA_TOKEN_INFORMATION_NULL;
-
-typedef struct _LSA_TOKEN_INFORMATION_V1
-{
-    LARGE_INTEGER ExpirationTime;
-    TOKEN_USER User;
-    PTOKEN_GROUPS Groups;
-    TOKEN_PRIMARY_GROUP PrimaryGroup;
-    PTOKEN_PRIVILEGES Privileges;
-    TOKEN_OWNER Owner;
-    TOKEN_DEFAULT_DACL DefaultDacl;
-} LSA_TOKEN_INFORMATION_V1, *PLSA_TOKEN_INFORMATION_V1;
-
-typedef PVOID PLSA_CLIENT_REQUEST;
-
-typedef NTSTATUS (NTAPI *PLSA_CREATE_LOGON_SESSION)(PLUID);
-typedef NTSTATUS (NTAPI *PLSA_DELETE_LOGON_SESSION)(PLUID);
-typedef NTSTATUS (NTAPI *PLSA_ADD_CREDENTIAL)(PLUID, ULONG, PLSA_STRING, PLSA_STRING);
-typedef NTSTATUS (NTAPI *PLSA_GET_CREDENTIALS)(PLUID, ULONG, PULONG, BOOLEAN, PLSA_STRING, PULONG, PLSA_STRING);
-typedef NTSTATUS (NTAPI *PLSA_DELETE_CREDENTIAL)(PLUID, ULONG, PLSA_STRING);
-typedef PVOID (NTAPI *PLSA_ALLOCATE_LSA_HEAP)(ULONG);
-typedef VOID (NTAPI *PLSA_FREE_LSA_HEAP)(PVOID);
-typedef NTSTATUS (NTAPI *PLSA_ALLOCATE_CLIENT_BUFFER)(PLSA_CLIENT_REQUEST, ULONG, PVOID*);
-typedef NTSTATUS (NTAPI *PLSA_FREE_CLIENT_BUFFER)(PLSA_CLIENT_REQUEST, PVOID);
-typedef NTSTATUS (NTAPI *PLSA_COPY_TO_CLIENT_BUFFER)(PLSA_CLIENT_REQUEST, ULONG,
- PVOID, PVOID);
-typedef NTSTATUS (NTAPI *PLSA_COPY_FROM_CLIENT_BUFFER)(PLSA_CLIENT_REQUEST,
- ULONG, PVOID, PVOID);
-
-typedef struct LSA_DISPATCH_TABLE
-{
-    PLSA_CREATE_LOGON_SESSION CreateLogonSession;
-    PLSA_DELETE_LOGON_SESSION DeleteLogonSession;
-    PLSA_ADD_CREDENTIAL AddCredential;
-    PLSA_GET_CREDENTIALS GetCredentials;
-    PLSA_DELETE_CREDENTIAL DeleteCredential;
-    PLSA_ALLOCATE_LSA_HEAP AllocateLsaHeap;
-    PLSA_FREE_LSA_HEAP FreeLsaHeap;
-    PLSA_ALLOCATE_CLIENT_BUFFER AllocateClientBuffer;
-    PLSA_FREE_CLIENT_BUFFER FreeClientBuffer;
-    PLSA_COPY_TO_CLIENT_BUFFER CopyToClientBuffer;
-    PLSA_COPY_FROM_CLIENT_BUFFER CopyFromClientBuffer;
-} LSA_DISPATCH_TABLE, *PLSA_DISPATCH_TABLE;
-
-
-typedef NTSTATUS (NTAPI *PLSA_AP_INITIALIZE_PACKAGE)(ULONG, PLSA_DISPATCH_TABLE,
- PLSA_STRING, PLSA_STRING, PLSA_STRING *);
-typedef NTSTATUS (NTAPI *PLSA_AP_CALL_PACKAGE_INTERNAL)(PLSA_CLIENT_REQUEST, PVOID, PVOID,
- ULONG, PVOID *, PULONG, PNTSTATUS);
-typedef NTSTATUS (NTAPI *PLSA_AP_CALL_PACKAGE_PASSTHROUGH)(PLSA_CLIENT_REQUEST,
- PVOID, PVOID, ULONG, PVOID *, PULONG, PNTSTATUS);
-typedef NTSTATUS (NTAPI *PLSA_AP_CALL_PACKAGE_UNTRUSTED)(PLSA_CLIENT_REQUEST,
- PVOID, PVOID, ULONG, PVOID *, PULONG, PNTSTATUS);
-typedef VOID (NTAPI *PLSA_AP_LOGON_TERMINATED)(PLUID);
-typedef NTSTATUS (NTAPI *PLSA_AP_LOGON_USER_EX2)(PLSA_CLIENT_REQUEST,
- SECURITY_LOGON_TYPE, PVOID, PVOID, ULONG, PVOID *, PULONG, PLUID, PNTSTATUS,
- PLSA_TOKEN_INFORMATION_TYPE, PVOID *, PUNICODE_STRING *, PUNICODE_STRING *,
- PUNICODE_STRING *, PVOID /*PSECPKG_PRIMARY_CRED*/, PVOID /*PSECPKG_SUPPLEMENTAL_CRED_ARRAY **/);
-typedef NTSTATUS (NTAPI *PLSA_AP_LOGON_USER_EX)(PLSA_CLIENT_REQUEST,
- SECURITY_LOGON_TYPE, PVOID, PVOID, ULONG, PVOID *, PULONG, PLUID, PNTSTATUS,
- PLSA_TOKEN_INFORMATION_TYPE, PVOID *, PUNICODE_STRING *, PUNICODE_STRING *,
- PUNICODE_STRING *);
+#include <sspi.h>
+#include <ntsecapi.h>
+#include <ntsecpkg.h>
+#include <subsys/lsass/ntlmlocal.h>
 
 typedef NTSTATUS (NTAPI *PLSA_AP_LOGON_USER_INTERNAL)(PLSA_CLIENT_REQUEST, SECURITY_LOGON_TYPE,
  PVOID, PVOID, ULONG, PVOID *, PULONG, PLUID, PNTSTATUS, PLSA_TOKEN_INFORMATION_TYPE,
@@ -96,7 +28,8 @@ typedef struct _AUTH_PACKAGE
     PVOID ModuleHandle;
 
     PLSA_AP_INITIALIZE_PACKAGE LsaApInitializePackage;
-    PLSA_AP_CALL_PACKAGE_INTERNAL LsaApCallPackage;
+    PLSA_AP_CALL_PACKAGE LsaApCallPackage;
+    SpAcceptCredentialsFn *AcceptCredentials;
     PLSA_AP_CALL_PACKAGE_PASSTHROUGH LsaApCallPackagePassthrough;
     PLSA_AP_CALL_PACKAGE_UNTRUSTED LsaApCallPackageUntrusted;
     PLSA_AP_LOGON_TERMINATED LsaApLogonTerminated;
@@ -310,6 +243,21 @@ LsapAddAuthPackage(IN PWSTR ValueName,
 
     TRACE("Package Name: %s\n", Package->Name->Buffer);
 
+    /* An authentication package need not also implement the SSP table. */
+    Package->AcceptCredentials = NULL;
+    RtlInitAnsiString(&ProcName, "SpLsaModeInitialize");
+    {
+        SpLsaModeInitializeFn Initialize;
+        PSECPKG_FUNCTION_TABLE Tables = NULL;
+        ULONG Version = 0, Count = 0;
+
+        if (NT_SUCCESS(LdrGetProcedureAddress(Package->ModuleHandle, &ProcName, 0,
+                                              (PVOID *)&Initialize)) &&
+            NT_SUCCESS(Initialize(SECPKG_INTERFACE_VERSION, &Version, &Tables, &Count)) &&
+            Version == SECPKG_INTERFACE_VERSION && Count == 1 && Tables)
+            Package->AcceptCredentials = Tables->AcceptCredentials;
+    }
+
     Package->Id = *Id;
     (*Id)++;
 
@@ -473,6 +421,31 @@ LsapCopyFromClientBuffer(IN PLSA_CLIENT_REQUEST ClientRequest,
 }
 
 
+/* Notify the installed MSV package only after LSASS has committed the identity.
+ * Neither a password nor supplemental credentials are required for local calls. */
+BOOLEAN
+LsapNotifyLocalLogon(PLUID Id, ULONG Type, PUNICODE_STRING Name, PUNICODE_STRING Domain, PSID Sid)
+{
+    static const ANSI_STRING Msv = RTL_CONSTANT_STRING(MSV1_0_PACKAGE_NAME);
+    SECPKG_PRIMARY_CRED Primary = {0};
+    PLIST_ENTRY Entry;
+
+    if (Type != Interactive && Type != Service && Type != Batch)
+        return FALSE;
+    Primary.LogonId = *Id;
+    Primary.DownlevelName = *Name;
+    Primary.DomainName = *Domain;
+    Primary.UserSid = Sid;
+    for (Entry = PackageListHead.Flink; Entry != &PackageListHead; Entry = Entry->Flink)
+    {
+        PAUTH_PACKAGE Package = CONTAINING_RECORD(Entry, AUTH_PACKAGE, Entry);
+        if (Package->AcceptCredentials && RtlEqualString(Package->Name, &Msv, TRUE))
+            return NT_SUCCESS(Package->AcceptCredentials(Type, Name, &Primary, NULL));
+    }
+    return FALSE;
+}
+
+
 NTSTATUS
 LsapInitAuthPackages(VOID)
 {
@@ -504,6 +477,8 @@ LsapInitAuthPackages(VOID)
                                     AuthPackageTable,
                                     &PackageId,
                                     NULL);
+    if (NT_SUCCESS(Status))
+        LsapRegisterSystemLogon();
 
     return Status;
 }
@@ -525,6 +500,13 @@ LsapLookupAuthenticationPackage(PLSA_API_MSG RequestMsg,
 
     if (PackageNameLength > LSASS_MAX_PACKAGE_NAME_LENGTH)
         return STATUS_NAME_TOO_LONG;
+
+    if (PackageNameLength == sizeof(LSAP_LOCAL_NAME) - 1 &&
+        !_strnicmp(PackageName, LSAP_LOCAL_NAME, PackageNameLength))
+    {
+        RequestMsg->LookupAuthenticationPackage.Reply.Package = LSAP_LOCAL_ID;
+        return STATUS_SUCCESS;
+    }
 
     if (PackageNameLength == sizeof("Negotiate") - 1 &&
         _strnicmp(PackageName, "Negotiate", PackageNameLength) == 0)
@@ -646,6 +628,8 @@ LsapCallAuthenticationPackage(PLSA_API_MSG RequestMsg,
     TRACE("(%p %p)\n", RequestMsg, LogonContext);
 
     PackageId = RequestMsg->CallAuthenticationPackage.Request.AuthenticationPackage;
+    if (PackageId == LSAP_LOCAL_ID)
+        return LsapLocalCall(RequestMsg, LogonContext);
     if (PackageId == LSAP_NEGOTIATE_ID)
         return LsapCallNegotiate(&RequestMsg->CallAuthenticationPackage, LogonContext);
 
@@ -1954,6 +1938,230 @@ done:
 
     TRACE("LsapLogonUser done (Status 0x%08lx)\n", Status);
 
+    return Status;
+}
+
+/* The authentication port dispatches requests serially. Bind each pending
+ * challenge to the issuing connection, not an ID supplied by either caller. */
+typedef struct _LOCAL_OFFER
+{
+    PLSAP_LOGON_CONTEXT Owner;
+    LUID LogonId;
+    DWORD Started;
+    HANDLE ServerToken;
+    HANDLE ClientToken;
+    LSAP_LOCAL_REQUEST Request;
+} LOCAL_OFFER;
+
+static LOCAL_OFFER Offers[32];
+
+static VOID
+LsapClearOffer(LOCAL_OFFER *Offer)
+{
+    if (Offer->ServerToken)
+        NtClose(Offer->ServerToken);
+    if (Offer->ClientToken)
+        NtClose(Offer->ClientToken);
+    RtlSecureZeroMemory(Offer, sizeof(*Offer));
+}
+
+VOID
+LsapExpireLocal(PLUID Id, PLSAP_LOGON_CONTEXT Owner)
+{
+    ULONG i;
+    for (i = 0; i < ARRAYSIZE(Offers); ++i)
+    {
+        LOCAL_OFFER *Offer = &Offers[i];
+        if (Offer->Owner && (Offer->Owner == Owner ||
+            (Id && RtlEqualLuid(Id, &Offer->LogonId)) ||
+            (DWORD)(GetTickCount() - Offer->Started) >= 30000))
+            LsapClearOffer(Offer);
+    }
+}
+
+/* Never substitute the process identity for an impersonating thread. */
+static NTSTATUS
+LsapLocalCaller(PLSAP_LOGON_CONTEXT Context, PCLIENT_ID Caller, PHANDLE Token, PLUID Id)
+{
+    OBJECT_ATTRIBUTES Attributes;
+    PROCESS_BASIC_INFORMATION Process;
+    HANDLE Thread, Impersonation;
+    TOKEN_STATISTICS Stats;
+    ULONG Size;
+    NTSTATUS Status;
+
+    Status = NtQueryInformationProcess(Context->ClientProcessHandle, ProcessBasicInformation,
+                                       &Process, sizeof(Process), NULL);
+    if (!NT_SUCCESS(Status) || (HANDLE)Process.UniqueProcessId != Caller->UniqueProcess)
+        return STATUS_ACCESS_DENIED;
+    InitializeObjectAttributes(&Attributes, NULL, 0, NULL, NULL);
+    Status = NtOpenThread(&Thread, THREAD_QUERY_INFORMATION, &Attributes, Caller);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtOpenThreadToken(Thread, TOKEN_QUERY, TRUE, &Impersonation);
+    NtClose(Thread);
+    if (NT_SUCCESS(Status))
+        NtClose(Impersonation);
+    if (Status != STATUS_NO_TOKEN)
+        return STATUS_ACCESS_DENIED;
+    Status = NtOpenProcessToken(Context->ClientProcessHandle, TOKEN_QUERY | TOKEN_DUPLICATE, Token);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtQueryInformationToken(*Token, TokenStatistics, &Stats, sizeof(Stats), &Size);
+    if (!NT_SUCCESS(Status) || !LsapLocalEnabled(&Stats.AuthenticationId))
+        return STATUS_NO_SUCH_LOGON_SESSION;
+    *Id = Stats.AuthenticationId;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+LsapCompleteLocal(PLSAP_LOGON_CONTEXT Context, LOCAL_OFFER *Offer,
+                  PLSA_CALL_AUTHENTICATION_PACKAGE_MSG Message)
+{
+    PLSA_CLIENT_REQUEST Client = (PLSA_CLIENT_REQUEST)Context;
+    LSAP_LOCAL_REPLY Reply = {0};
+    PVOID Output;
+    NTSTATUS Status;
+
+    if (!Offer->ClientToken)
+        return STATUS_LOGON_FAILURE;
+    Status = LsapAllocateClientBuffer(Client, sizeof(Reply), &Output);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlCopyMemory(Reply.ContextKey, Offer->Request.ContextKey, sizeof(Reply.ContextKey));
+    Status = LsapCopyToClientBuffer(Client, sizeof(Reply), Output, &Reply);
+    if (NT_SUCCESS(Status))
+        Status = NtDuplicateObject(NtCurrentProcess(), Offer->ClientToken,
+                                   Context->ClientProcessHandle, &Reply.ClientToken,
+                                   TOKEN_QUERY | TOKEN_IMPERSONATE, 0, 0);
+    if (NT_SUCCESS(Status))
+        Status = LsapCopyToClientBuffer(Client, sizeof(HANDLE), Output, &Reply.ClientToken);
+    RtlSecureZeroMemory(&Reply, sizeof(Reply));
+    if (!NT_SUCCESS(Status))
+        LsapFreeClientBuffer(Client, Output);
+    else
+    {
+        Message->Reply.ProtocolReturnBuffer = Output;
+        Message->Reply.ReturnBufferLength = sizeof(Reply);
+    }
+    return Status;
+}
+
+NTSTATUS
+LsapLocalCall(PLSA_API_MSG Message, PLSAP_LOGON_CONTEXT Context)
+{
+    PLSA_CALL_AUTHENTICATION_PACKAGE_MSG Call = &Message->CallAuthenticationPackage;
+    LSAP_LOCAL_REQUEST Request;
+    LOCAL_OFFER *Offer = NULL, *Available = NULL;
+    SECURITY_QUALITY_OF_SERVICE Qos = {sizeof(Qos), SecurityImpersonation, SECURITY_STATIC_TRACKING, TRUE};
+    OBJECT_ATTRIBUTES Attributes;
+    ULONG i;
+    HANDLE Token = NULL;
+    LUID Id;
+    BOOLEAN Equal = FALSE;
+    NTSTATUS Status;
+
+    if (!Context || Call->Request.SubmitBufferLength != sizeof(Request))
+        return STATUS_INVALID_PARAMETER;
+    Status = LsapCopyFromClientBuffer((PLSA_CLIENT_REQUEST)Context, sizeof(Request), &Request,
+                                      Call->Request.ProtocolSubmitBuffer);
+    RtlZeroMemory(&Call->Reply, sizeof(Call->Reply));
+    if (!NT_SUCCESS(Status))
+        goto Done;
+    Status = STATUS_INVALID_PARAMETER;
+    if (Request.Operation < LocalOffer || Request.Operation > LocalCancel ||
+        Request.NegotiateLength < 40 || Request.NegotiateLength > sizeof(Request.Negotiate) ||
+        Request.ChallengeLength < 56 || Request.ChallengeLength > sizeof(Request.Challenge))
+        goto Done;
+
+    LsapExpireLocal(NULL, NULL);
+    Status = LsapLocalCaller(Context, &Message->h.ClientId, &Token, &Id);
+    if (!NT_SUCCESS(Status))
+        goto Done;
+    for (i = 0; i < ARRAYSIZE(Offers); ++i)
+    {
+        LOCAL_OFFER *Entry = &Offers[i];
+        if (!Entry->Owner)
+        {
+            Available = Entry;
+            continue;
+        }
+        if (Entry->Owner == Context && Request.Operation == LocalOffer)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto Done;
+        }
+        if (RtlEqualLuid(&Entry->LogonId, &Id) &&
+            Entry->Request.NegotiateLength == Request.NegotiateLength &&
+            Entry->Request.ChallengeLength == Request.ChallengeLength &&
+            RtlEqualMemory(Entry->Request.Negotiate, Request.Negotiate, Request.NegotiateLength) &&
+            RtlEqualMemory(Entry->Request.Challenge, Request.Challenge, Request.ChallengeLength))
+        {
+            Offer = Entry;
+            break;
+        }
+    }
+    if (Request.Operation == LocalOffer)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        if (Offer || !Available)
+            goto Done;
+        Available->Owner = Context;
+        Available->Started = GetTickCount();
+        Available->LogonId = Id;
+        Available->Request = Request;
+        Available->ServerToken = Token;
+        Token = NULL;
+        Status = STATUS_SUCCESS;
+        goto Done;
+    }
+
+    Status = STATUS_NO_SUCH_LOGON_SESSION;
+    if (!Offer)
+        goto Done;
+    Status = NtCompareTokens(Token, Offer->ServerToken, &Equal);
+    if (!NT_SUCCESS(Status) || !Equal)
+    {
+        Status = STATUS_ACCESS_DENIED;
+        goto Done;
+    }
+    if (Request.Operation == LocalJoin)
+    {
+        /* Only the same logon and equivalent token rights can opt in.
+         * Never elevate the identification-level LPC connection. */
+        if (Offer->ClientToken || Offer->Owner == Context)
+        {
+            Status = STATUS_ACCESS_DENIED;
+            goto Done;
+        }
+        InitializeObjectAttributes(&Attributes, NULL, 0, NULL, NULL);
+        Attributes.SecurityQualityOfService = &Qos;
+        Status = NtDuplicateToken(Token, TOKEN_QUERY | TOKEN_IMPERSONATE,
+                                  &Attributes, TRUE, TokenImpersonation, &Offer->ClientToken);
+        if (NT_SUCCESS(Status))
+        {
+            RtlCopyMemory(Offer->Request.ContextKey, Request.ContextKey, sizeof(Request.ContextKey));
+            RtlCopyMemory(Offer->Request.Authenticate, Request.Authenticate, sizeof(Request.Authenticate));
+        }
+    }
+    else if (Offer->Owner == Context)
+    {
+        if (Request.Operation == LocalFinish)
+        {
+            if (!RtlEqualMemory(Offer->Request.Authenticate, Request.Authenticate,
+                                sizeof(Request.Authenticate)))
+                Status = STATUS_LOGON_FAILURE;
+            else
+                Status = LsapCompleteLocal(Context, Offer, Call);
+        }
+        LsapClearOffer(Offer);
+    }
+    else
+        Status = STATUS_ACCESS_DENIED;
+Done:
+    if (Token)
+        NtClose(Token);
+    RtlSecureZeroMemory(&Request, sizeof(Request));
     return Status;
 }
 

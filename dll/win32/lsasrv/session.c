@@ -14,6 +14,7 @@ typedef struct _LSAP_LOGON_SESSION
     LIST_ENTRY Entry;
     LUID LogonId;
     ULONG LogonType;
+    BOOLEAN LocalDefault;
     ULONG Session;
     LARGE_INTEGER LogonTime;
     PSID Sid;
@@ -78,6 +79,14 @@ LsapInitLogonSessions(VOID)
     SessionCount = 2;
 }
 
+
+VOID
+LsapRegisterSystemLogon(VOID)
+{
+    SystemSession.LocalDefault = LsapNotifyLocalLogon(&SystemSession.LogonId,
+        SystemSession.LogonType, &SystemSession.UserName, &SystemSession.LogonDomain,
+        SystemSession.Sid);
+}
 
 static
 PLSAP_LOGON_SESSION
@@ -206,8 +215,12 @@ LsapSetLogonSessionData(
 
     RtlCopyMemory(Session->Sid, Sid, Length);
 
-    return RtlAnsiStringToUnicodeString(&Session->AuthenticationPackage,
-                                         AuthenticationPackage, TRUE);
+    Status = RtlAnsiStringToUnicodeString(&Session->AuthenticationPackage,
+                                           AuthenticationPackage, TRUE);
+    if (NT_SUCCESS(Status))
+        Session->LocalDefault = LsapNotifyLocalLogon(LogonId, LogonType, UserName,
+                                                    LogonDomain, Sid);
+    return Status;
 }
 
 
@@ -279,6 +292,7 @@ LsapDeleteLogonSession(IN PLUID LogonId)
         return Status;
 
     /* Notify the authentication packages */
+    LsapExpireLocal(LogonId, NULL);
     LsapTerminateLogon(LogonId);
 
     /* Remove the session entry from the list */
@@ -634,3 +648,10 @@ done:
 }
 
 /* EOF */
+
+BOOLEAN
+LsapLocalEnabled(PLUID Id)
+{
+    PLSAP_LOGON_SESSION Session = LsapGetLogonSession(Id);
+    return Session && Session->LocalDefault;
+}

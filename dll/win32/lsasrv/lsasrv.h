@@ -110,6 +110,22 @@ extern PSID LsapLocalSystemSid;
 extern PSID LsapAdministratorsSid;
 
 
+/* Local SSPI notifications and one-use rendezvous. */
+BOOLEAN
+LsapNotifyLocalLogon(PLUID Id, ULONG Type, PUNICODE_STRING Name, PUNICODE_STRING Domain, PSID Sid);
+
+BOOLEAN
+LsapLocalEnabled(PLUID Id);
+
+VOID
+LsapExpireLocal(PLUID Id, PLSAP_LOGON_CONTEXT Owner);
+
+VOID
+LsapRegisterSystemLogon(VOID);
+
+NTSTATUS
+LsapLocalCall(PLSA_API_MSG Message, PLSAP_LOGON_CONTEXT Context);
+
 /* authpackage.c */
 NTSTATUS
 LsapInitAuthPackages(VOID);
