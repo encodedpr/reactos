@@ -124,7 +124,7 @@ VOID
 LsapRegisterSystemLogon(VOID);
 
 NTSTATUS
-LsapLocalCall(PLSA_API_MSG Message, PLSAP_LOGON_CONTEXT Context);
+LsapSspCall(PLSA_API_MSG Message, PLSAP_LOGON_CONTEXT Context);
 
 /* authpackage.c */
 NTSTATUS

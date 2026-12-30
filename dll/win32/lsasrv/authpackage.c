@@ -14,7 +14,7 @@
 #include <sspi.h>
 #include <ntsecapi.h>
 #include <ntsecpkg.h>
-#include <subsys/lsass/ntlmlocal.h>
+#include <subsys/lsass/ntlmssp.h>
 
 typedef NTSTATUS (NTAPI *PLSA_AP_LOGON_USER_INTERNAL)(PLSA_CLIENT_REQUEST, SECURITY_LOGON_TYPE,
  PVOID, PVOID, ULONG, PVOID *, PULONG, PLUID, PNTSTATUS, PLSA_TOKEN_INFORMATION_TYPE,
@@ -98,6 +98,10 @@ static ULONG PackageId;
 /* Negotiate has its own package number, independent of the registry order. */
 #define LSAP_NEGOTIATE_ID 0
 static LSA_DISPATCH_TABLE DispatchTable;
+static PSECPKG_FUNCTION_TABLE MsvSsp;
+static PSECPKG_USER_FUNCTION_TABLE MsvUser;
+static ULONG MsvId;
+static VOID LsapInitializeSsp(PAUTH_PACKAGE Package, PSECPKG_FUNCTION_TABLE Table);
 
 #define CONST_LUID(x1, x2) {x1, x2}
 static const LUID SeChangeNotifyPrivilege = CONST_LUID(SE_CHANGE_NOTIFY_PRIVILEGE, 0);
@@ -255,7 +259,11 @@ LsapAddAuthPackage(IN PWSTR ValueName,
                                               (PVOID *)&Initialize)) &&
             NT_SUCCESS(Initialize(SECPKG_INTERFACE_VERSION, &Version, &Tables, &Count)) &&
             Version == SECPKG_INTERFACE_VERSION && Count == 1 && Tables)
+        {
+            Package->Id = *Id;
             Package->AcceptCredentials = Tables->AcceptCredentials;
+            LsapInitializeSsp(Package, Tables);
+        }
     }
 
     Package->Id = *Id;
@@ -501,10 +509,10 @@ LsapLookupAuthenticationPackage(PLSA_API_MSG RequestMsg,
     if (PackageNameLength > LSASS_MAX_PACKAGE_NAME_LENGTH)
         return STATUS_NAME_TOO_LONG;
 
-    if (PackageNameLength == sizeof(LSAP_LOCAL_NAME) - 1 &&
-        !_strnicmp(PackageName, LSAP_LOCAL_NAME, PackageNameLength))
+    if (MsvSsp && PackageNameLength == sizeof(LSAP_SSPI_NAME) - 1 &&
+        !_strnicmp(PackageName, LSAP_SSPI_NAME, PackageNameLength))
     {
-        RequestMsg->LookupAuthenticationPackage.Reply.Package = LSAP_LOCAL_ID;
+        RequestMsg->LookupAuthenticationPackage.Reply.Package = LSAP_SSPI_ID;
         return STATUS_SUCCESS;
     }
 
@@ -628,8 +636,8 @@ LsapCallAuthenticationPackage(PLSA_API_MSG RequestMsg,
     TRACE("(%p %p)\n", RequestMsg, LogonContext);
 
     PackageId = RequestMsg->CallAuthenticationPackage.Request.AuthenticationPackage;
-    if (PackageId == LSAP_LOCAL_ID)
-        return LsapLocalCall(RequestMsg, LogonContext);
+    if (PackageId == LSAP_SSPI_ID)
+        return LsapSspCall(RequestMsg, LogonContext);
     if (PackageId == LSAP_NEGOTIATE_ID)
         return LsapCallNegotiate(&RequestMsg->CallAuthenticationPackage, LogonContext);
 
@@ -1941,51 +1949,155 @@ done:
     return Status;
 }
 
-/* The authentication port dispatches requests serially. Bind each pending
- * challenge to the issuing connection, not an ID supplied by either caller. */
-typedef struct _LOCAL_OFFER
+/* The port serializes calls. Bind handles to the issuing connection as
+ * well as the process and effective logon checked by MSV1_0. */
+typedef struct _SSP_HANDLE
 {
+    LIST_ENTRY Entry;
     PLSAP_LOGON_CONTEXT Owner;
-    LUID LogonId;
-    DWORD Started;
-    HANDLE ServerToken;
-    HANDLE ClientToken;
-    LSAP_LOCAL_REQUEST Request;
-} LOCAL_OFFER;
+    SECPKG_CLIENT_INFO Client;
+    LSA_SEC_HANDLE Id;
+    BOOLEAN IsContext;
+} SSP_HANDLE;
 
-static LOCAL_OFFER Offers[32];
+static LIST_ENTRY SspHandles;
+static RTL_CRITICAL_SECTION SspLock;
+static SECPKG_CLIENT_INFO SspClient;
+static HANDLE SspToken;
+
+static NTSTATUS NTAPI
+LsapSspClient(PSECPKG_CLIENT_INFO Client)
+{
+    if (!SspClient.ProcessID)
+        return STATUS_INVALID_HANDLE;
+    *Client = SspClient;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI
+LsapSspOpenToken(PLUID Id, PHANDLE Token)
+{
+    if (!SspToken || SspClient.Restricted || !RtlEqualLuid(Id, &SspClient.LogonId) ||
+        !LsapLocalEnabled(Id))
+        return STATUS_NO_SUCH_LOGON_SESSION;
+    return NtDuplicateObject(NtCurrentProcess(), SspToken, NtCurrentProcess(),
+                             Token, TOKEN_QUERY | TOKEN_DUPLICATE, 0, 0);
+}
+
+/* Trusted package callback. Calling the public LPC port from its only
+ * receiver would deadlock. The profile and token stay in LSASS. */
+static NTSTATUS NTAPI
+LsapSspNetwork(PUNICODE_STRING Name, PVOID Request, PVOID Token,
+               ULONG Length, PVOID *Profile, PULONG Size, PNTSTATUS SubStatus)
+{
+    LSA_API_MSG Message = {0};
+    LSAP_LOGON_CONTEXT Local = {0};
+    NTSTATUS Status;
+
+    if (!Request || Length < sizeof(MSV1_0_LM20_LOGON) ||
+        ((PMSV1_0_LM20_LOGON)Request)->MessageType != MsV1_0NetworkLogon ||
+        !Token || !Profile || !Size || !SubStatus)
+        return STATUS_INVALID_PARAMETER;
+    Local.ClientProcessHandle = NtCurrentProcess();
+    Message.LogonUser.Request.LogonType = Network;
+    Message.LogonUser.Request.AuthenticationPackage = MsvId;
+    Message.LogonUser.Request.AuthenticationInformation = Request;
+    Message.LogonUser.Request.AuthenticationInformationLength = Length;
+    RtlCopyMemory(Message.LogonUser.Request.SourceContext.SourceName, "NTLM", 4);
+    Status = NtAllocateLocallyUniqueId(&Message.LogonUser.Request.SourceContext.SourceIdentifier);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = LsapLogonUser(&Message, &Local);
+    *SubStatus = Message.LogonUser.Reply.SubStatus;
+    if (NT_SUCCESS(Status))
+    {
+        *(PHANDLE)Token = Message.LogonUser.Reply.Token;
+        *Profile = Message.LogonUser.Reply.ProfileBuffer;
+        *Size = Message.LogonUser.Reply.ProfileBufferLength;
+    }
+    return Status;
+}
 
 static VOID
-LsapClearOffer(LOCAL_OFFER *Offer)
+LsapInitializeSsp(PAUTH_PACKAGE Package, PSECPKG_FUNCTION_TABLE Table)
 {
-    if (Offer->ServerToken)
-        NtClose(Offer->ServerToken);
-    if (Offer->ClientToken)
-        NtClose(Offer->ClientToken);
-    RtlSecureZeroMemory(Offer, sizeof(*Offer));
+    static const ANSI_STRING Name = RTL_CONSTANT_STRING(MSV1_0_PACKAGE_NAME);
+    static LSA_SECPKG_FUNCTION_TABLE Functions;
+    ANSI_STRING Proc = RTL_CONSTANT_STRING("SpUserModeInitialize");
+    SECPKG_PARAMETERS Params = {0};
+    SpUserModeInitializeFn Init;
+    PSECPKG_USER_FUNCTION_TABLE User;
+    ULONG Version, Count;
+
+    if (MsvSsp || !RtlEqualString(Package->Name, &Name, TRUE) ||
+        !Table->Initialize || !Table->SpAcquireCredentialsHandle ||
+        !Table->FreeCredentialsHandle || !Table->DeleteContext ||
+        !Table->InitLsaModeContext || !Table->AcceptLsaModeContext ||
+        !NT_SUCCESS(LdrGetProcedureAddress(Package->ModuleHandle, &Proc, 0, (PVOID *)&Init)) ||
+        !NT_SUCCESS(Init(SECPKG_INTERFACE_VERSION, &Version, &User, &Count)) ||
+        Version != SECPKG_INTERFACE_VERSION || Count != 1 || !User || !User->GetContextToken)
+        return;
+    Functions.AllocateLsaHeap = LsapAllocateHeapZero;
+    Functions.FreeLsaHeap = LsapFreeHeap;
+    Functions.GetClientInfo = LsapSspClient;
+    Functions.OpenTokenByLogonId = LsapSspOpenToken;
+    Functions.CallPackageEx = LsapSspNetwork;
+    if (!NT_SUCCESS(RtlInitializeCriticalSection(&SspLock)))
+        return;
+    InitializeListHead(&SspHandles);
+    if (!NT_SUCCESS(Table->Initialize(Package->Id, &Params, &Functions)))
+    {
+        RtlDeleteCriticalSection(&SspLock);
+        return;
+    }
+    MsvId = Package->Id;
+    MsvUser = User;
+    MsvSsp = Table;
+}
+
+static NTSTATUS
+LsapSspClose(SSP_HANDLE *Item)
+{
+    NTSTATUS Status = Item->IsContext ? MsvSsp->DeleteContext(Item->Id) :
+                                        MsvSsp->FreeCredentialsHandle(Item->Id);
+    if (NT_SUCCESS(Status))
+    {
+        RemoveEntryList(&Item->Entry);
+        LsapFreeHeap(Item);
+    }
+    return Status;
 }
 
 VOID
 LsapExpireLocal(PLUID Id, PLSAP_LOGON_CONTEXT Owner)
 {
-    ULONG i;
-    for (i = 0; i < ARRAYSIZE(Offers); ++i)
+    PLIST_ENTRY Link, Next;
+    SECPKG_CLIENT_INFO Saved;
+
+    if (!MsvSsp || (!Id && !Owner))
+        return;
+    RtlEnterCriticalSection(&SspLock);
+    Saved = SspClient;
+    for (Link = SspHandles.Flink; Link != &SspHandles; Link = Next)
     {
-        LOCAL_OFFER *Offer = &Offers[i];
-        if (Offer->Owner && (Offer->Owner == Owner ||
-            (Id && RtlEqualLuid(Id, &Offer->LogonId)) ||
-            (DWORD)(GetTickCount() - Offer->Started) >= 30000))
-            LsapClearOffer(Offer);
+        SSP_HANDLE *Item = CONTAINING_RECORD(Link, SSP_HANDLE, Entry);
+        Next = Link->Flink;
+        if (Item->Owner == Owner || (Id && RtlEqualLuid(Id, &Item->Client.LogonId)))
+        {
+            SspClient = Item->Client;
+            LsapSspClose(Item);
+        }
     }
+    SspClient = Saved;
+    RtlLeaveCriticalSection(&SspLock);
 }
 
-/* Never substitute the process identity for an impersonating thread. */
 static NTSTATUS
-LsapLocalCaller(PLSAP_LOGON_CONTEXT Context, PCLIENT_ID Caller, PHANDLE Token, PLUID Id)
+LsapSspIdentify(PLSAP_LOGON_CONTEXT Context, PCLIENT_ID Caller)
 {
-    OBJECT_ATTRIBUTES Attributes;
     PROCESS_BASIC_INFORMATION Process;
-    HANDLE Thread, Impersonation;
+    OBJECT_ATTRIBUTES Attributes;
+    HANDLE Thread;
     TOKEN_STATISTICS Stats;
     ULONG Size;
     NTSTATUS Status;
@@ -1998,171 +2110,224 @@ LsapLocalCaller(PLSAP_LOGON_CONTEXT Context, PCLIENT_ID Caller, PHANDLE Token, P
     Status = NtOpenThread(&Thread, THREAD_QUERY_INFORMATION, &Attributes, Caller);
     if (!NT_SUCCESS(Status))
         return Status;
-    Status = NtOpenThreadToken(Thread, TOKEN_QUERY, TRUE, &Impersonation);
+    Status = NtOpenThreadToken(Thread, TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &SspToken);
     NtClose(Thread);
-    if (NT_SUCCESS(Status))
-        NtClose(Impersonation);
-    if (Status != STATUS_NO_TOKEN)
-        return STATUS_ACCESS_DENIED;
-    Status = NtOpenProcessToken(Context->ClientProcessHandle, TOKEN_QUERY | TOKEN_DUPLICATE, Token);
+    if (Status == STATUS_NO_TOKEN)
+        Status = NtOpenProcessToken(Context->ClientProcessHandle, TOKEN_QUERY | TOKEN_DUPLICATE, &SspToken);
+    else if (NT_SUCCESS(Status))
+        SspClient.Impersonating = TRUE;
     if (!NT_SUCCESS(Status))
         return Status;
-    Status = NtQueryInformationToken(*Token, TokenStatistics, &Stats, sizeof(Stats), &Size);
-    if (!NT_SUCCESS(Status) || !LsapLocalEnabled(&Stats.AuthenticationId))
-        return STATUS_NO_SUCH_LOGON_SESSION;
-    *Id = Stats.AuthenticationId;
+    Status = NtQueryInformationToken(SspToken, TokenStatistics, &Stats, sizeof(Stats), &Size);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    SspClient.Restricted = SspClient.Impersonating && Stats.ImpersonationLevel < SecurityImpersonation;
+    SspClient.ProcessID = HandleToUlong(Caller->UniqueProcess);
+    SspClient.ThreadID = HandleToUlong(Caller->UniqueThread);
+    SspClient.LogonId = Stats.AuthenticationId;
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-LsapCompleteLocal(PLSAP_LOGON_CONTEXT Context, LOCAL_OFFER *Offer,
-                  PLSA_CALL_AUTHENTICATION_PACKAGE_MSG Message)
+static SSP_HANDLE *
+LsapSspFind(PLSAP_LOGON_CONTEXT Owner, ULONG_PTR Id, BOOLEAN IsContext)
 {
-    PLSA_CLIENT_REQUEST Client = (PLSA_CLIENT_REQUEST)Context;
-    LSAP_LOCAL_REPLY Reply = {0};
-    PVOID Output;
-    NTSTATUS Status;
+    PLIST_ENTRY Link;
+    for (Link = SspHandles.Flink; Link != &SspHandles; Link = Link->Flink)
+    {
+        SSP_HANDLE *Item = CONTAINING_RECORD(Link, SSP_HANDLE, Entry);
+        if (Item->Owner == Owner && Item->Id == Id && Item->IsContext == IsContext)
+            return Item;
+    }
+    return NULL;
+}
 
-    if (!Offer->ClientToken)
-        return STATUS_LOGON_FAILURE;
-    Status = LsapAllocateClientBuffer(Client, sizeof(Reply), &Output);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    RtlCopyMemory(Reply.ContextKey, Offer->Request.ContextKey, sizeof(Reply.ContextKey));
-    Status = LsapCopyToClientBuffer(Client, sizeof(Reply), Output, &Reply);
-    if (NT_SUCCESS(Status))
-        Status = NtDuplicateObject(NtCurrentProcess(), Offer->ClientToken,
-                                   Context->ClientProcessHandle, &Reply.ClientToken,
-                                   TOKEN_QUERY | TOKEN_IMPERSONATE, 0, 0);
-    if (NT_SUCCESS(Status))
-        Status = LsapCopyToClientBuffer(Client, sizeof(HANDLE), Output, &Reply.ClientToken);
-    RtlSecureZeroMemory(&Reply, sizeof(Reply));
-    if (!NT_SUCCESS(Status))
-        LsapFreeClientBuffer(Client, Output);
+static NTSTATUS
+LsapSspDispatch(PLSAP_LOGON_CONTEXT Owner, LSAP_SSP_REQUEST *Request,
+                LSAP_SSP_REPLY *Reply, SSP_HANDLE **Created)
+{
+    SSP_HANDLE *Credential = NULL, *Context = NULL, *New = NULL;
+    LSA_SEC_HANDLE Id = 0;
+    BOOLEAN Mapped = FALSE;
+    TimeStamp Expiry = {0};
+    NTSTATUS Status;
+    SecBuffer Data = {0};
+    SecBuffer In = {Request->InputLength, SECBUFFER_TOKEN, Request->Input};
+    SecBuffer Out = {Request->OutputCapacity, SECBUFFER_TOKEN, Reply->Output};
+    SecBufferDesc Input = {SECBUFFER_VERSION, 1, &In};
+    SecBufferDesc Output = {SECBUFFER_VERSION, 1, &Out};
+    PSecBufferDesc OutputPtr = Request->HasOutput ? &Output : NULL;
+    UNICODE_STRING Target;
+    SEC_WINNT_AUTH_IDENTITY_W Identity = {0};
+
+    if (Request->Credential)
+    {
+        Credential = LsapSspFind(Owner, Request->Credential, FALSE);
+        if (!Credential)
+            return SEC_E_INVALID_HANDLE;
+    }
+    if (Request->Context)
+    {
+        Context = LsapSspFind(Owner, Request->Context, TRUE);
+        if (!Context || !RtlEqualLuid(&Context->Client.LogonId, &SspClient.LogonId))
+            return SEC_E_INVALID_HANDLE;
+    }
+    if (Request->Operation == SspFree)
+        return Credential ? LsapSspClose(Credential) : SEC_E_INVALID_HANDLE;
+    if (Request->Operation == SspDelete)
+        return Context ? LsapSspClose(Context) : SEC_E_INVALID_HANDLE;
+    if (Request->Operation == SspSizes)
+        return Context ? SEC_E_OK : SEC_E_INVALID_HANDLE;
+    if (Request->Operation == SspQueryToken)
+    {
+        HANDLE Token = NULL;
+        if (!Context || SspClient.Restricted)
+            return SEC_E_INVALID_HANDLE;
+        Status = MsvUser->GetContextToken(Context->Id, &Token);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Status = NtDuplicateObject(NtCurrentProcess(), Token, Owner->ClientProcessHandle,
+                                   &Reply->Token, TOKEN_QUERY | TOKEN_IMPERSONATE, 0, 0);
+        NtClose(Token);
+        return NT_SUCCESS(Status) ? SEC_E_OK : SEC_E_NO_IMPERSONATION;
+    }
+    if (Request->Operation != SspAcquire && Request->Operation != SspInitialize &&
+        Request->Operation != SspAccept)
+        return SEC_E_UNSUPPORTED_FUNCTION;
+    if (Request->Operation == SspAcquire && (Context || Credential))
+        return SEC_E_INVALID_HANDLE;
+    if (!Context)
+    {
+        New = LsapAllocateHeapZero(sizeof(*New));
+        if (!New)
+            return SEC_E_INSUFFICIENT_MEMORY;
+    }
+    if (Request->Operation == SspAcquire)
+    {
+        Identity.Flags = SEC_WINNT_AUTH_IDENTITY_UNICODE;
+        Identity.User = Request->User;
+        Identity.UserLength = Request->UserLength;
+        Identity.Domain = Request->Domain;
+        Identity.DomainLength = Request->DomainLength;
+        Identity.Password = (PWSTR)(Request + 1);
+        Identity.PasswordLength = Request->PasswordLength;
+        Status = MsvSsp->SpAcquireCredentialsHandle(NULL, Request->Flags,
+                  Request->HasLogon ? &Request->LogonId : NULL, Request->Explicit ? &Identity : NULL,
+                  NULL, NULL, &Id, &Expiry);
+    }
     else
     {
-        Message->Reply.ProtocolReturnBuffer = Output;
-        Message->Reply.ReturnBufferLength = sizeof(Reply);
+        Target.Buffer = Request->Target;
+        Target.Length = Target.MaximumLength = Request->TargetLength * sizeof(WCHAR);
+        if (Request->Operation == SspInitialize)
+            Status = MsvSsp->InitLsaModeContext((LSA_SEC_HANDLE)Request->Credential,
+                     (LSA_SEC_HANDLE)Request->Context, Target.Length ? &Target : NULL,
+                     Request->Flags, Request->Representation, &Input, &Id, OutputPtr,
+                     &Reply->Attributes, &Expiry, &Mapped, &Data);
+        else
+            Status = MsvSsp->AcceptLsaModeContext((LSA_SEC_HANDLE)Request->Credential,
+                     (LSA_SEC_HANDLE)Request->Context, &Input, Request->Flags,
+                     Request->Representation, &Id, OutputPtr, &Reply->Attributes,
+                     &Expiry, &Mapped, &Data);
+        if (NT_SUCCESS(Status))
+        {
+            Reply->OutputLength = OutputPtr ? Out.cbBuffer : 0;
+            if (Mapped && Data.pvBuffer && Data.cbBuffer <= sizeof(Reply->Mapped))
+            {
+                RtlCopyMemory(Reply->Mapped, Data.pvBuffer, Data.cbBuffer);
+                Reply->MappedLength = Data.cbBuffer;
+            }
+            else if (Status == SEC_E_OK)
+                Status = SEC_E_INTERNAL_ERROR;
+        }
+        if (Data.pvBuffer)
+        {
+            RtlSecureZeroMemory(Data.pvBuffer, Data.cbBuffer);
+            LsapFreeHeap(Data.pvBuffer);
+        }
     }
+    if (NT_SUCCESS(Status))
+    {
+        RtlCopyMemory(&Reply->Expiry, &Expiry, sizeof(Expiry));
+        Reply->Id = Id;
+        if (New)
+        {
+            New->Owner = Owner;
+            New->Id = Id;
+            New->Client = SspClient;
+            New->IsContext = Request->Operation != SspAcquire;
+            InsertTailList(&SspHandles, &New->Entry);
+            *Created = New;
+        }
+    }
+    else if (New)
+        LsapFreeHeap(New);
     return Status;
 }
 
 NTSTATUS
-LsapLocalCall(PLSA_API_MSG Message, PLSAP_LOGON_CONTEXT Context)
+LsapSspCall(PLSA_API_MSG Message, PLSAP_LOGON_CONTEXT Context)
 {
     PLSA_CALL_AUTHENTICATION_PACKAGE_MSG Call = &Message->CallAuthenticationPackage;
-    LSAP_LOCAL_REQUEST Request;
-    LOCAL_OFFER *Offer = NULL, *Available = NULL;
-    SECURITY_QUALITY_OF_SERVICE Qos = {sizeof(Qos), SecurityImpersonation, SECURITY_STATIC_TRACKING, TRUE};
-    OBJECT_ATTRIBUTES Attributes;
-    ULONG i;
-    HANDLE Token = NULL;
-    LUID Id;
-    BOOLEAN Equal = FALSE;
+    PLSA_CLIENT_REQUEST Client = (PLSA_CLIENT_REQUEST)Context;
+    ULONG Length = Call->Request.SubmitBufferLength;
+    PVOID Source = Call->Request.ProtocolSubmitBuffer, Output = NULL;
+    LSAP_SSP_REQUEST *Request;
+    LSAP_SSP_REPLY Reply = {0};
+    SSP_HANDLE *Created = NULL;
     NTSTATUS Status;
 
-    if (!Context || Call->Request.SubmitBufferLength != sizeof(Request))
-        return STATUS_INVALID_PARAMETER;
-    Status = LsapCopyFromClientBuffer((PLSA_CLIENT_REQUEST)Context, sizeof(Request), &Request,
-                                      Call->Request.ProtocolSubmitBuffer);
     RtlZeroMemory(&Call->Reply, sizeof(Call->Reply));
+    if (!MsvSsp || !Context || Length < sizeof(*Request) ||
+        Length > sizeof(*Request) + 0x7fff * sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
+    Request = LsapAllocateHeap(Length);
+    if (!Request)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Status = LsapCopyFromClientBuffer(Client, Length, Request, Source);
     if (!NT_SUCCESS(Status))
         goto Done;
-    Status = STATUS_INVALID_PARAMETER;
-    if (Request.Operation < LocalOffer || Request.Operation > LocalCancel ||
-        Request.NegotiateLength < 40 || Request.NegotiateLength > sizeof(Request.Negotiate) ||
-        Request.ChallengeLength < 56 || Request.ChallengeLength > sizeof(Request.Challenge))
+    if (Request->InputLength > sizeof(Request->Input) ||
+        Request->OutputCapacity > sizeof(Reply.Output) ||
+        Request->UserLength >= ARRAYSIZE(Request->User) ||
+        Request->DomainLength >= ARRAYSIZE(Request->Domain) ||
+        Request->TargetLength >= ARRAYSIZE(Request->Target) ||
+        Request->PasswordLength > 0x7fff ||
+        (Request->PasswordLength && (!Request->Explicit || Request->Operation != SspAcquire)) ||
+        Length != sizeof(*Request) + Request->PasswordLength * sizeof(WCHAR))
+    {
+        Call->Reply.ProtocolStatus = SEC_E_INVALID_TOKEN;
         goto Done;
-
-    LsapExpireLocal(NULL, NULL);
-    Status = LsapLocalCaller(Context, &Message->h.ClientId, &Token, &Id);
+    }
+    Status = LsapAllocateClientBuffer(Client, sizeof(Reply), &Output);
     if (!NT_SUCCESS(Status))
         goto Done;
-    for (i = 0; i < ARRAYSIZE(Offers); ++i)
+    RtlEnterCriticalSection(&SspLock);
+    Status = LsapSspIdentify(Context, &Message->h.ClientId);
+    Call->Reply.ProtocolStatus = NT_SUCCESS(Status) ?
+        LsapSspDispatch(Context, Request, &Reply, &Created) : SEC_E_NO_CREDENTIALS;
+    Status = STATUS_SUCCESS;
+    if (NT_SUCCESS(Call->Reply.ProtocolStatus))
     {
-        LOCAL_OFFER *Entry = &Offers[i];
-        if (!Entry->Owner)
-        {
-            Available = Entry;
-            continue;
-        }
-        if (Entry->Owner == Context && Request.Operation == LocalOffer)
-        {
-            Status = STATUS_INVALID_PARAMETER;
-            goto Done;
-        }
-        if (RtlEqualLuid(&Entry->LogonId, &Id) &&
-            Entry->Request.NegotiateLength == Request.NegotiateLength &&
-            Entry->Request.ChallengeLength == Request.ChallengeLength &&
-            RtlEqualMemory(Entry->Request.Negotiate, Request.Negotiate, Request.NegotiateLength) &&
-            RtlEqualMemory(Entry->Request.Challenge, Request.Challenge, Request.ChallengeLength))
-        {
-            Offer = Entry;
-            break;
-        }
-    }
-    if (Request.Operation == LocalOffer)
-    {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        if (Offer || !Available)
-            goto Done;
-        Available->Owner = Context;
-        Available->Started = GetTickCount();
-        Available->LogonId = Id;
-        Available->Request = Request;
-        Available->ServerToken = Token;
-        Token = NULL;
-        Status = STATUS_SUCCESS;
-        goto Done;
-    }
-
-    Status = STATUS_NO_SUCH_LOGON_SESSION;
-    if (!Offer)
-        goto Done;
-    Status = NtCompareTokens(Token, Offer->ServerToken, &Equal);
-    if (!NT_SUCCESS(Status) || !Equal)
-    {
-        Status = STATUS_ACCESS_DENIED;
-        goto Done;
-    }
-    if (Request.Operation == LocalJoin)
-    {
-        /* Only the same logon and equivalent token rights can opt in.
-         * Never elevate the identification-level LPC connection. */
-        if (Offer->ClientToken || Offer->Owner == Context)
-        {
-            Status = STATUS_ACCESS_DENIED;
-            goto Done;
-        }
-        InitializeObjectAttributes(&Attributes, NULL, 0, NULL, NULL);
-        Attributes.SecurityQualityOfService = &Qos;
-        Status = NtDuplicateToken(Token, TOKEN_QUERY | TOKEN_IMPERSONATE,
-                                  &Attributes, TRUE, TokenImpersonation, &Offer->ClientToken);
+        Status = LsapCopyToClientBuffer(Client, sizeof(Reply), Output, &Reply);
         if (NT_SUCCESS(Status))
         {
-            RtlCopyMemory(Offer->Request.ContextKey, Request.ContextKey, sizeof(Request.ContextKey));
-            RtlCopyMemory(Offer->Request.Authenticate, Request.Authenticate, sizeof(Request.Authenticate));
+            Call->Reply.ProtocolReturnBuffer = Output;
+            Call->Reply.ReturnBufferLength = sizeof(Reply);
+            Output = NULL;
         }
+        else if (Created)
+            LsapSspClose(Created);
     }
-    else if (Offer->Owner == Context)
-    {
-        if (Request.Operation == LocalFinish)
-        {
-            if (!RtlEqualMemory(Offer->Request.Authenticate, Request.Authenticate,
-                                sizeof(Request.Authenticate)))
-                Status = STATUS_LOGON_FAILURE;
-            else
-                Status = LsapCompleteLocal(Context, Offer, Call);
-        }
-        LsapClearOffer(Offer);
-    }
-    else
-        Status = STATUS_ACCESS_DENIED;
+    if (SspToken)
+        NtClose(SspToken);
+    SspToken = NULL;
+    RtlZeroMemory(&SspClient, sizeof(SspClient));
+    RtlLeaveCriticalSection(&SspLock);
+    if (Output)
+        LsapFreeClientBuffer(Client, Output);
 Done:
-    if (Token)
-        NtClose(Token);
-    RtlSecureZeroMemory(&Request, sizeof(Request));
+    RtlSecureZeroMemory(&Reply, sizeof(Reply));
+    RtlSecureZeroMemory(Request, Length);
+    LsapFreeHeap(Request);
     return Status;
 }
-
-/* EOF */
