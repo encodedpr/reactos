@@ -226,7 +226,7 @@ NtlmChallenge(PNTLM_EXCHANGE State, PSecBuffer In, PSecBuffer Out, ULONG Require
     return STATUS_SUCCESS;
 }
 
-/* Only the explicit client may supply its own timestamp. */
+/* Older servers can omit the timestamp. Validate it when present. */
 static NTSTATUS
 CheckTargetInfo(const BYTE *Info, ULONG Size, const BYTE **Time, ULONG *FlagsOffset)
 {
@@ -368,7 +368,9 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
     const BYTE *Challenge, *Info, *Time;
     BYTE Nonce[8], *Auth, *Nt, *Blob, *Pairs;
     ULONG Flags, FlagsOffset, Offset, Size, Header;
-    USHORT InfoLength, NtLength, LmLength;
+    USHORT InfoLength, NtLength, LmLength, WorkstationLength;
+    WCHAR Workstation[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD Count = ARRAYSIZE(Workstation);
     FILETIME Timestamp;
     NTSTATUS Status;
 
@@ -396,7 +398,7 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
     if (Status != STATUS_SUCCESS)
         return Status;
 
-    if (Target && (!Time || !MatchTarget(Target, Info, InfoLength)))
+    if (Target && !MatchTarget(Target, Info, InfoLength))
         return SEC_E_WRONG_PRINCIPAL;
 
     /* [MS-NLMP] 3.1.5.1.2 uses client time if the server omitted MsvAvTimestamp.
@@ -409,7 +411,13 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
 
     /* 16-byte proof, 28-byte client header, AV pairs and four reserved bytes. */
     NtLength = (USHORT)(48 + InfoLength + (FlagsOffset ? 0 : 8));
-    Size = AUTH_HEADER + Id->DomainLength + Id->UserLength + LmLength + NtLength;
+    /* [MS-NLMP] 2.2.1.3. The workstation is part of the authenticated
+     * transcript, including for an account qualified by the client machine. */
+    if (!GetComputerNameW(Workstation, &Count) || !Count || Count >= ARRAYSIZE(Workstation))
+        return SEC_E_INTERNAL_ERROR;
+    WorkstationLength = (USHORT)(Count * sizeof(WCHAR));
+    Size = AUTH_HEADER + Id->DomainLength + Id->UserLength +
+           WorkstationLength + LmLength + NtLength;
     if (!Out || !Out->pvBuffer || Size > MAX_TOKEN || Out->cbBuffer < Size)
         return SEC_E_BUFFER_TOO_SMALL;
     if (!RtlGenRandom(Nonce, sizeof(Nonce)))
@@ -433,7 +441,9 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
     SetField(Auth + 36, Offset, Id->UserLength);
     RtlCopyMemory(Auth + Offset, Id->User, Id->UserLength);
     Offset += Id->UserLength;
-    SetField(Auth + 44, Offset, 0);
+    SetField(Auth + 44, Offset, WorkstationLength);
+    RtlCopyMemory(Auth + Offset, Workstation, WorkstationLength);
+    Offset += WorkstationLength;
     /* A timestamped challenge requires a zero LM response. */
     SetField(Auth + 12, Offset, LmLength);
     Offset += LmLength;
@@ -562,6 +572,7 @@ ValidateWithLsa(const NTLM_EXCHANGE *State, const BYTE *Auth, BYTE *Key, PHANDLE
     {
         MSV1_0_LM20_LOGON Logon;
         WCHAR User[257], Domain[256];
+        WCHAR Workstation[MAX_COMPUTERNAME_LENGTH + 1];
         BYTE Response[MAX_TOKEN];
     } Request = {0};
     PMSV1_0_LM20_LOGON Logon = &Request.Logon;
@@ -571,7 +582,8 @@ ValidateWithLsa(const NTLM_EXCHANGE *State, const BYTE *Auth, BYTE *Key, PHANDLE
     NTSTATUS Status, SubStatus;
 
     if (!Read16(Auth + 36) || (Read16(Auth + 36) & 1) || (Read16(Auth + 28) & 1) ||
-        Read16(Auth + 36) >= sizeof(Request.User) || Read16(Auth + 28) >= sizeof(Request.Domain))
+        Read16(Auth + 36) >= sizeof(Request.User) || Read16(Auth + 28) >= sizeof(Request.Domain) ||
+        Read16(Auth + 44) >= sizeof(Request.Workstation))
         return SEC_E_INVALID_TOKEN;
     if (!LsaFunctions || !LsaFunctions->CallPackageEx)
         return SEC_E_NO_AUTHENTICATING_AUTHORITY;
@@ -584,6 +596,10 @@ ValidateWithLsa(const NTLM_EXCHANGE *State, const BYTE *Auth, BYTE *Key, PHANDLE
     Logon->LogonDomainName.Length = Logon->LogonDomainName.MaximumLength = Read16(Auth + 28);
     if (Logon->LogonDomainName.Length)
         RtlCopyMemory(Request.Domain, Auth + Read32(Auth + 32), Logon->LogonDomainName.Length);
+    Logon->Workstation.Buffer = Request.Workstation;
+    Logon->Workstation.Length = Logon->Workstation.MaximumLength = Read16(Auth + 44);
+    if (Logon->Workstation.Length)
+        RtlCopyMemory(Request.Workstation, Auth + Read32(Auth + 48), Logon->Workstation.Length);
     RtlCopyMemory(Logon->ChallengeToClient, State->Challenge + 24, MSV1_0_CHALLENGE_LENGTH);
     Logon->CaseSensitiveChallengeResponse.Buffer = (PCHAR)Request.Response;
     Logon->CaseSensitiveChallengeResponse.Length = Read16(Auth + 20);

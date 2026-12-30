@@ -1563,6 +1563,28 @@ MsvpFixupNetworkName(PUNICODE_STRING Name, ULONG_PTR Offset)
     return TRUE;
 }
 
+/* Only standalone machines can resolve a peer machine account against
+ * the local SAM. A failed policy query must never imply workgroup mode. */
+static BOOLEAN
+MsvpStandaloneMachine(VOID)
+{
+    LSAPR_HANDLE Policy = NULL;
+    PLSAPR_POLICY_INFORMATION Info = NULL;
+    NTSTATUS Status;
+    BOOLEAN Standalone = FALSE;
+
+    Status = LsaIOpenPolicyTrusted(&Policy);
+    if (!NT_SUCCESS(Status))
+        return FALSE;
+    Status = LsarQueryInformationPolicy(Policy, PolicyPrimaryDomainInformation, &Info);
+    if (NT_SUCCESS(Status) && Info)
+        Standalone = Info->PolicyPrimaryDomInfo.Sid == NULL;
+    if (Info)
+        LsaIFree_LSAPR_POLICY_INFORMATION(PolicyPrimaryDomainInformation, Info);
+    LsarClose(&Policy);
+    return Standalone;
+}
+
 static NTSTATUS
 LsaApLogonUserEx2_Network(
     _In_ PLSA_CLIENT_REQUEST ClientRequest,
@@ -1631,18 +1653,29 @@ LsaApLogonUserEx2_Network(
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* This package validates local accounts only. Never use the service
-     * account special cases or silently reinterpret a foreign domain. */
+    /* For workgroup logons the client can qualify its account with its
+     * workstation. This selects only the local SAM. Keep the original
+     * qualifier for NTLMv2 proof verification, and report the actual
+     * local authority for the resulting token. Never look up a service
+     * account based on a network-supplied domain. */
     if (LogonInfo->LogonDomainName.Length &&
         !RtlEqualUnicodeString(&LogonInfo->LogonDomainName, ComputerName, TRUE))
-        return STATUS_LOGON_FAILURE;
+    {
+        static const UNICODE_STRING Authority = RTL_CONSTANT_STRING(L"NT AUTHORITY");
+        if (LogonInfo->MessageType != MsV1_0NetworkLogon ||
+            LogonInfo->Workstation.Length > MAX_COMPUTERNAME_LENGTH * sizeof(WCHAR) ||
+            RtlEqualUnicodeString(&LogonInfo->LogonDomainName, &Authority, TRUE) ||
+            !RtlEqualUnicodeString(&LogonInfo->LogonDomainName, &LogonInfo->Workstation, TRUE) ||
+            !MsvpStandaloneMachine())
+            return STATUS_LOGON_FAILURE;
+    }
 
     LogonPwdData->IsNetwork = TRUE;
     LogonPwdData->LogonInfo = LogonInfo;
     LogonPwdData->ComputerName = ComputerName;
     Status = SamValidateUser(Network,
                              &LogonInfo->UserName,
-                             &LogonInfo->LogonDomainName,
+                             ComputerName,
                              LogonPwdData,
                              ComputerName,
                              SpecialAccount,
@@ -1671,7 +1704,7 @@ LsaApLogonUserEx2_Network(
     }
 
     *LogonUserRef = &LogonInfo->UserName;
-    *LogonDomainRef = &LogonInfo->LogonDomainName;
+    *LogonDomainRef = ComputerName;
 
     return Status;
 }

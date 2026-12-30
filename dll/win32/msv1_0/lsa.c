@@ -644,11 +644,6 @@ AdvanceContext(BOOLEAN Server, PUNICODE_STRING Target, LSA_SEC_HANDLE Cred, LSA_
             Status = SEC_E_WRONG_PRINCIPAL;
             goto Done;
         }
-        if (!Item->Default && Item->TargetLength)
-        {
-            Status = SEC_E_UNSUPPORTED_FUNCTION;
-            goto Done;
-        }
         Packed = LsaFunctions->AllocateLsaHeap(sizeof(*Packed));
         if (!Packed)
         {
@@ -661,16 +656,20 @@ AdvanceContext(BOOLEAN Server, PUNICODE_STRING Target, LSA_SEC_HANDLE Cred, LSA_
         else if (Server)
             Status = NtlmAccept(&Item->Exchange, Item->Default ? NULL : &Item->Identity,
                                 In, &Item->Token);
-        else if (Item->Default && Item->TargetLength)
-        {
-            UNICODE_STRING Name = {Item->TargetLength, Item->TargetLength, Item->Target};
-            Status = Client.Restricted ? SEC_E_NO_CREDENTIALS :
-                     NtlmDefaultAuthenticate(&Item->LogonId, &Item->Exchange, &Name, In, Out);
-        }
-        else if (Item->Default)
+        else if (Item->Default && !Item->TargetLength)
             Status = LocalAuthenticate(Item, In, Out);
         else
-            Status = NtlmAuthenticate(&Item->Exchange, &Item->Identity, In, Out, NULL);
+        {
+            /* A continuation may omit the name. Bind both credential modes
+             * to the target saved by the first call. */
+            UNICODE_STRING Name = {Item->TargetLength, Item->TargetLength, Item->Target};
+            if (Item->Default)
+                Status = Client.Restricted ? SEC_E_NO_CREDENTIALS :
+                         NtlmDefaultAuthenticate(&Item->LogonId, &Item->Exchange, &Name, In, Out);
+            else
+                Status = NtlmAuthenticate(&Item->Exchange, &Item->Identity, In, Out,
+                                          Name.Length ? &Name : NULL);
+        }
         if (!NT_SUCCESS(Status))
         {
             /* A rejected challenge produced no response token. */
