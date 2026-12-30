@@ -17,8 +17,9 @@ static const SMB_BACKEND *Backend = &Smb2;
 static int
 Usage(int Result)
 {
-    puts("Usage: smbclient (-U USER [-W DOMAIN] | -N) [-m VERSION] COMMAND");
+    puts("Usage: smbclient (-U USER [-W DOMAIN] | -N) [-e] [-m VERSION] COMMAND");
     puts("  Default: SMB2/3. Use -m 2.1 or -m 3.1.1 to require that version.");
+    puts("  -e, --encrypt  Require SMB3 encryption with -U. No plaintext fallback.");
 #ifdef WITH_SMB1
     puts("  -m NT1 or -m 1.0 selects signed SMB1. Use -U for shares and file commands.");
     puts("  -m NT1 negotiate SERVER   (no credentials)");
@@ -413,7 +414,7 @@ int main(int argc, char **argv)
 {
     enum smb2_negotiate_version Dialect = SMB2_VERSION_ANY;
     const char *User = NULL, *Domain = NULL, *Command, *Share;
-    BOOL Legacy = FALSE, Probe = FALSE;
+    BOOL Legacy = FALSE, Probe = FALSE, Encrypt = FALSE;
     BOOL Guest = FALSE, Shares, List, Get, Put, Mkdir, RunShell;
     WSADATA Data;
     int Index, Result = 1;
@@ -428,6 +429,13 @@ int main(int argc, char **argv)
     --argc;
     while (argc && argv[0][0] == '-')
     {
+        if ((!strcmp(argv[0], "-e") || !strcmp(argv[0], "--encrypt")) && !Encrypt)
+        {
+            Encrypt = TRUE;
+            ++argv;
+            --argc;
+            continue;
+        }
         if (!strcmp(argv[0], "-N") && !Guest)
         {
             Guest = TRUE;
@@ -465,6 +473,11 @@ int main(int argc, char **argv)
     }
     if (argc < 2)
         return Usage(2);
+    if (Encrypt && (!User || Guest || Legacy || Dialect == SMB2_VERSION_0210))
+    {
+        fputs("Encryption requires -U and SMB3. Omit -m or use -m 3.1.1.\n", stderr);
+        return 2;
+    }
     Command = argv[0];
     Probe = Legacy && !strcmp(Command, "negotiate") && argc == 2;
     if (Probe ? (User || Guest || Domain) : (User ? Guest : (!Guest || Domain || Legacy)))
@@ -486,7 +499,7 @@ int main(int argc, char **argv)
     }
     if (WSAStartup(MAKEWORD(2, 2), &Data))
         return 1;
-    Result = Backend->Connect(argv[1], Share, User, Domain, Dialect);
+    Result = Backend->Connect(argv[1], Share, User, Domain, Dialect, Encrypt);
     if (!Result && !Probe)
     {
         if (Shares)

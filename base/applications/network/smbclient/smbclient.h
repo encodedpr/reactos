@@ -22,7 +22,7 @@ enum SMB_ACTION
 typedef struct
 {
     int (*Connect)(char *Host, const char *Share, const char *User, const char *Domain,
-                   int Dialect);
+                   int Dialect, BOOL Encrypt);
     BOOL (*Disconnect)(void);
     BOOL (*ListShares)(void);
     BOOL (*Path)(enum SMB_ACTION Action, const char *Path, const char *Destination);

@@ -484,8 +484,11 @@ ValidPath(const char *Path)
 }
 
 static int
-Connect(char *Host, const char *Share, const char *User, const char *Domain, int Dialect)
+Connect(char *Host, const char *Share, const char *User, const char *Domain, int Dialect,
+        BOOL Encrypt)
 {
+    if (Encrypt)
+        return 2;
     if (!Negotiate(Host))
     {
         fputs("NT1 negotiation failed.\n", stderr);

@@ -75,7 +75,8 @@ ListDirectory(const char *Path)
 }
 
 static int
-Connect(char *Host, const char *Share, const char *User, const char *Domain, int Dialect)
+Connect(char *Host, const char *Share, const char *User, const char *Domain, int Dialect,
+        BOOL Encrypt)
 {
     char Password[PASSWORD_SIZE] = {0};
 
@@ -83,7 +84,9 @@ Connect(char *Host, const char *Share, const char *User, const char *Domain, int
     if (!Context)
         return 1;
     smb2_set_timeout(Context, 20);
-    smb2_set_version(Context, Dialect);
+    smb2_set_version(Context, Encrypt && Dialect == SMB2_VERSION_ANY ? SMB2_VERSION_ANY3 : Dialect);
+    if (Encrypt)
+        smb2_set_seal(Context, 1);
     smb2_set_authentication(Context, SMB2_SEC_NTLMSSP);
     smb2_set_user(Context, User ? User : "Guest");
     if (User)
@@ -111,11 +114,14 @@ Connect(char *Host, const char *Share, const char *User, const char *Domain, int
     }
     Connected = TRUE;
     printf("SMB dialect 0x%04x\n", smb2_get_dialect(Context));
-    if (Dialect != SMB2_VERSION_ANY && smb2_get_dialect(Context) != Dialect)
+    if ((Dialect != SMB2_VERSION_ANY && smb2_get_dialect(Context) != Dialect) ||
+        (Encrypt && smb2_get_dialect(Context) < SMB2_VERSION_0300))
     {
         fputs("Unexpected dialect.\n", stderr);
         return 1;
     }
+    if (Encrypt)
+        puts("SMB3 encryption required");
     return 0;
 }
 
