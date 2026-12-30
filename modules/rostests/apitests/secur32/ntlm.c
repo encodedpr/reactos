@@ -159,6 +159,7 @@ typedef enum
     OpeningOnly,
     ExplicitPair,
     NamedTarget,
+    ChangedTarget,
     LocalDefault,
     MissingAccount
 } EXCHANGE_MODE;
@@ -212,6 +213,7 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
     if (Status != SEC_E_OK)
         goto FreeOutbound;
     Status = Table->InitializeSecurityContextW(&Outbound, NULL,
+                                                Mode == ChangedTarget ? L"HOST/first.invalid" :
                                                 Mode == NamedTarget ? L"service/localhost" : NULL,
                                                 Mode == OpeningOnly ? 0 : ClientFlags, 0,
                                                 SECURITY_NATIVE_DREP, NULL, 0, &Client,
@@ -236,6 +238,15 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
         goto DeleteServer;
 
     ClientToken.cbBuffer = MaxToken;
+    if (Mode == ChangedTarget)
+    {
+        Status = Table->InitializeSecurityContextW(&Outbound, &Client, L"HOST/second.invalid",
+                                                    ClientFlags, 0, SECURITY_NATIVE_DREP, &ToClient,
+                                                    0, &Client, &ToServer, &Attributes, &Expiry);
+        ok_hex(Status, SEC_E_WRONG_PRINCIPAL);
+        ok_int(ClientToken.cbBuffer, 0);
+        goto DeleteServer;
+    }
     Status = Table->InitializeSecurityContextW(&Outbound, &Client, NULL, ClientFlags, 0,
                                                 SECURITY_NATIVE_DREP, &ToClient, 0, &Client,
                                                 &ToServer, &Attributes, &Expiry);
@@ -691,6 +702,7 @@ START_TEST(ntlm)
             TestExchange(Table, &Identity, Info->cbMaxToken, ExplicitPair);
             TestExtended(Module, Table, &Identity);
             TestExchange(Table, &Identity, Info->cbMaxToken, NamedTarget);
+            TestExchange(Table, NULL, Info->cbMaxToken, ChangedTarget);
             trace("Local NTLM default pair\n");
             TestExchange(Table, NULL, Info->cbMaxToken, LocalDefault);
         }
