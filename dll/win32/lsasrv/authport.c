@@ -255,6 +255,7 @@ AuthPortThreadRoutine(PVOID Param)
 
         TRACE("Received message\n");
 
+        RtlEnterCriticalSection(&LsapLogonLock);
         switch (RequestMsg.h.u2.s2.Type)
         {
             case LPC_CONNECTION_REQUEST:
@@ -333,6 +334,7 @@ AuthPortThreadRoutine(PVOID Param)
 
                 break;
         }
+        RtlLeaveCriticalSection(&LsapLogonLock);
     }
 
     return STATUS_SUCCESS;

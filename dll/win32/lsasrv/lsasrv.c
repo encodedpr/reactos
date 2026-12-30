@@ -285,6 +285,10 @@ LsapInitLsa(VOID)
     /* Initialize the well known SIDs */
     LsapInitSids();
 
+    Status = RtlInitializeCriticalSection(&LsapLogonLock);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
     /* Initialize the SRM server */
     Status = LsapRmInitializeServer();
     if (!NT_SUCCESS(Status))
@@ -316,6 +320,10 @@ LsapInitLsa(VOID)
     {
         ERR("RtlAdjustPrivilege(SE_CREATE_TOKEN_PRIVILEGE) failed, ignoring (Status 0x%08lx)\n", Status);
     }
+
+    RtlEnterCriticalSection(&LsapLogonLock);
+    LsapLogonReady = TRUE;
+    RtlLeaveCriticalSection(&LsapLogonLock);
 
     /* Start the authentication LPC port thread */
     Status = StartAuthenticationPort();

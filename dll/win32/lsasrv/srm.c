@@ -16,6 +16,8 @@
 
 HANDLE SeLsaCommandPort;
 HANDLE SeRmCommandPort;
+RTL_CRITICAL_SECTION LsapLogonLock;
+BOOLEAN LsapLogonReady;
 
 /* FUNCTIONS ***************************************************************/
 
@@ -52,7 +54,7 @@ LsapRmServerThread(
     LSAP_RM_API_MESSAGE Message;
     PPORT_MESSAGE ReplyMessage;
     REMOTE_PORT_VIEW RemotePortView;
-    HANDLE MessagePort, DummyPortHandle;
+    HANDLE MessagePort, DummyPortHandle, RmProcess;
     NTSTATUS Status;
 
     /* Initialize the port message */
@@ -67,6 +69,7 @@ LsapRmServerThread(
         return Status;
     }
 
+    RmProcess = Message.Header.ClientId.UniqueProcess;
     /* Setup the Port View Structure */
     RemotePortView.Length = sizeof(REMOTE_PORT_VIEW);
     RemotePortView.ViewSize = 0;
@@ -124,6 +127,31 @@ LsapRmServerThread(
 
             /* Start over */
             ReplyMessage = NULL;
+            continue;
+        }
+
+        if (Message.Header.u2.s2.Type == LPC_DATAGRAM)
+        {
+            ReplyMessage = NULL;
+            if (Message.Header.ClientId.UniqueProcess != RmProcess ||
+                Message.Header.u1.s1.TotalLength !=
+                    FIELD_OFFSET(LSAP_RM_API_MESSAGE, u.LogonLuid) + sizeof(LUID) ||
+                Message.Header.u1.s1.DataLength !=
+                    Message.Header.u1.s1.TotalLength - sizeof(PORT_MESSAGE) ||
+                Message.Header.u2.s2.DataInfoOffset != 0 ||
+                Message.ApiNumber != LsapLogonTerminatedApi)
+                continue;
+
+            RtlEnterCriticalSection(&LsapLogonLock);
+            if (LsapLogonReady)
+            {
+                Status = LsapDeleteLogonSession(&Message.u.LogonLuid);
+                /* Explicit deletion or a newly referenced token can win this race. */
+                if (!NT_SUCCESS(Status) && Status != STATUS_NO_SUCH_LOGON_SESSION &&
+                    Status != STATUS_BAD_LOGON_SESSION_STATE)
+                    ERR("Logon session cleanup failed: %lx\n", Status);
+            }
+            RtlLeaveCriticalSection(&LsapLogonLock);
             continue;
         }
 

@@ -458,6 +458,10 @@ LsapCreateTokenSd(
     _Outptr_ PSECURITY_DESCRIPTOR *TokenSd,
     _Out_ PULONG TokenSdSize);
 
+/* Serialize the authentication port and SRM session teardown. */
+extern RTL_CRITICAL_SECTION LsapLogonLock;
+extern BOOLEAN LsapLogonReady;
+
 /* session.c */
 VOID
 LsapInitLogonSessions(VOID);
