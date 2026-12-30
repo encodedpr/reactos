@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS Security Support Provider Interface
  * LICENSE:     LGPL-2.1-or-later
- * PURPOSE:     Dispatch NTLM through the MSV1_0 package tables
+ * PURPOSE:     Dispatch NTLM to LSASS and map message protection locally
  * COPYRIGHT:   Copyright 2005, 2006 Kai Blin (Wine NTLM provider registration)
  *              See project history for subsequent changes
  *
@@ -12,8 +12,9 @@
 #include <ntsecapi.h>
 #include <ntsecpkg.h>
 #include <rpc.h>
+#include <lsass/ntlmssp.h>
 
-static PSECPKG_FUNCTION_TABLE Lsa;
+static HANDLE SspPort;
 static PSECPKG_USER_FUNCTION_TABLE User;
 static SecPkgInfoW InfoW;
 static SecPkgInfoA InfoA;
@@ -51,28 +52,97 @@ OpenCaller(PHANDLE Token)
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, Token));
 }
 
-/* This provider is local to the caller. Capture the effective logon identity
- * only for handle ownership. It supplies no authority to authenticate a peer. */
-static NTSTATUS NTAPI
-GetClient(PSECPKG_CLIENT_INFO Client)
+/* Keep one untrusted connection for the lifetime of the package handles.
+ * A competing first call may open a port but only the winner issues requests. */
+static HANDLE
+ConnectSsp(VOID)
 {
-    TOKEN_STATISTICS Stats;
-    HANDLE Token;
-    DWORD Size;
-    BOOL Success;
+    LSA_STRING Name;
+    HANDLE Port = NULL, Previous;
+    ULONG Id;
 
-    RtlZeroMemory(Client, sizeof(*Client));
-    if (!OpenCaller(&Token))
-        return SEC_E_NO_CREDENTIALS;
-    Success = GetTokenInformation(Token, TokenStatistics, &Stats, sizeof(Stats), &Size);
-    CloseHandle(Token);
-    if (!Success)
-        return SEC_E_NO_CREDENTIALS;
+    Previous = InterlockedCompareExchangePointer(&SspPort, NULL, NULL);
+    if (Previous)
+        return Previous;
+    if (!NT_SUCCESS(LsaConnectUntrusted(&Port)))
+    {
+        if (Port)
+            CloseHandle(Port);
+        return NULL;
+    }
+    RtlInitAnsiString(&Name, LSAP_SSPI_NAME);
+    if (!NT_SUCCESS(LsaLookupAuthenticationPackage(Port, &Name, &Id)) || Id != LSAP_SSPI_ID)
+    {
+        LsaDeregisterLogonProcess(Port);
+        return NULL;
+    }
+    Previous = InterlockedCompareExchangePointer(&SspPort, Port, NULL);
+    if (!Previous)
+        return Port;
+    LsaDeregisterLogonProcess(Port);
+    return Previous;
+}
 
-    Client->LogonId = Stats.AuthenticationId;
-    Client->ProcessID = GetCurrentProcessId();
-    Client->ThreadID = GetCurrentThreadId();
-    return SEC_E_OK;
+static VOID
+FreeReply(LSAP_SSP_REPLY *Reply)
+{
+    RtlSecureZeroMemory(Reply, sizeof(*Reply));
+    LsaFreeReturnBuffer(Reply);
+}
+
+static SECURITY_STATUS
+CallSsp(LSAP_SSP_REQUEST *Request, LSAP_SSP_REPLY **Result)
+{
+    HANDLE Port = ConnectSsp();
+    ULONG Size = sizeof(*Request) + Request->PasswordLength * sizeof(WCHAR);
+    ULONG Length = 0, Operation = Request->Operation;
+    LSAP_SSP_REPLY *Reply = NULL;
+    NTSTATUS Status, Protocol = SEC_E_INTERNAL_ERROR;
+
+    if (Result)
+        *Result = NULL;
+    Status = Port ? LsaCallAuthenticationPackage(Port, LSAP_SSPI_ID, Request, Size,
+                                                  (PVOID *)&Reply, &Length, &Protocol)
+                  : SEC_E_NO_AUTHENTICATING_AUTHORITY;
+    RtlSecureZeroMemory(Request, Size);
+    if (!NT_SUCCESS(Status))
+        return SEC_E_NO_AUTHENTICATING_AUTHORITY;
+
+    if (Protocol == SEC_E_OK || (Protocol == SEC_I_CONTINUE_NEEDED &&
+        (Operation == SspInitialize || Operation == SspAccept)))
+    {
+        if (!Reply || Length != sizeof(*Reply) || (LSA_SEC_HANDLE)Reply->Id != Reply->Id)
+            Protocol = SEC_E_INTERNAL_ERROR;
+        else if (Result)
+        {
+            *Result = Reply;
+            return Protocol;
+        }
+    }
+    else if (NT_SUCCESS(Protocol))
+        Protocol = SEC_E_INTERNAL_ERROR;
+
+    if (Reply)
+    {
+        RtlSecureZeroMemory(Reply, Length < sizeof(*Reply) ? Length : sizeof(*Reply));
+        LsaFreeReturnBuffer(Reply);
+    }
+    return Protocol;
+}
+
+static SECURITY_STATUS
+HandleCall(ULONG Operation, ULONG_PTR Id, LSAP_SSP_REPLY **Reply)
+{
+    LSAP_SSP_REQUEST Request = {0};
+
+    if (!User || !Id)
+        return SEC_E_INVALID_HANDLE;
+    Request.Operation = Operation;
+    if (Operation == SspFree)
+        Request.Credential = Id;
+    else
+        Request.Context = Id;
+    return CallSsp(&Request, Reply);
 }
 
 /* Capture the display name before a caller reverts impersonation. It never
@@ -138,13 +208,15 @@ ntlm_AcquireCredentialsHandleW(SEC_WCHAR *Principal, SEC_WCHAR *Package, ULONG U
                                PCredHandle Handle, PTimeStamp Expiry)
 {
     const SEC_WINNT_AUTH_IDENTITY_EXA *Extended = Data;
+    const SEC_WINNT_AUTH_IDENTITY_W *Identity;
     SEC_WINNT_AUTH_IDENTITY_A *Ansi;
     SEC_WINNT_AUTH_IDENTITY_W Wide = {0};
-    TimeStamp Temp;
-    LSA_SEC_HANDLE Id;
+    LSAP_SSP_REQUEST *Request;
+    LSAP_SSP_REPLY *Reply;
+    ULONG Size = sizeof(*Request);
     SECURITY_STATUS Status;
 
-    if (!Lsa)
+    if (!User)
         return SEC_E_SECPKG_NOT_FOUND;
     if (!Handle)
         return SEC_E_INVALID_HANDLE;
@@ -177,12 +249,63 @@ ntlm_AcquireCredentialsHandleW(SEC_WCHAR *Principal, SEC_WCHAR *Package, ULONG U
             goto Done;
         Data = &Wide;
     }
-    Status = Lsa->SpAcquireCredentialsHandle(NULL, Use, Logon, Data, NULL, NULL,
-                                              &Id, Expiry ? Expiry : &Temp);
+    Identity = Data;
+    if (Identity)
+    {
+        if (Identity->Flags != SEC_WINNT_AUTH_IDENTITY_UNICODE ||
+            Identity->UserLength >= ARRAYSIZE(Request->User) ||
+            Identity->DomainLength >= ARRAYSIZE(Request->Domain) ||
+            Identity->PasswordLength > 0x7fff ||
+            (Identity->UserLength && !Identity->User) ||
+            (Identity->DomainLength && !Identity->Domain) ||
+            (Identity->PasswordLength && !Identity->Password))
+        {
+            Status = SEC_E_NO_CREDENTIALS;
+            goto Done;
+        }
+        Size += Identity->PasswordLength * sizeof(WCHAR);
+    }
+    Request = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, Size);
+    if (!Request)
+    {
+        Status = SEC_E_INSUFFICIENT_MEMORY;
+        goto Done;
+    }
+    Request->Operation = SspAcquire;
+    Request->Flags = Use;
+    if (Logon)
+    {
+        Request->HasLogon = TRUE;
+        Request->LogonId = *Logon;
+    }
+    if (Identity)
+    {
+        /* An incomplete explicit identity must never select default credentials. */
+        Request->Explicit = TRUE;
+        Request->UserLength = Identity->UserLength;
+        Request->DomainLength = Identity->DomainLength;
+        Request->PasswordLength = Identity->PasswordLength;
+        if (Request->UserLength)
+            RtlCopyMemory(Request->User, Identity->User, Request->UserLength * sizeof(WCHAR));
+        if (Request->DomainLength)
+            RtlCopyMemory(Request->Domain, Identity->Domain, Request->DomainLength * sizeof(WCHAR));
+        if (Request->PasswordLength)
+            RtlCopyMemory(Request + 1, Identity->Password, Request->PasswordLength * sizeof(WCHAR));
+    }
+    Status = CallSsp(Request, &Reply);
+    Release(Request);
     if (Status == SEC_E_OK)
     {
-        Handle->dwLower = Id;
-        Handle->dwUpper = (ULONG_PTR)CredentialName(Data);
+        if (!Reply->Id)
+            Status = SEC_E_INTERNAL_ERROR;
+        else
+        {
+            Handle->dwLower = Reply->Id;
+            Handle->dwUpper = (ULONG_PTR)CredentialName(Identity);
+            if (Expiry)
+                RtlCopyMemory(Expiry, &Reply->Expiry, sizeof(*Expiry));
+        }
+        FreeReply(Reply);
     }
 Done:
     if (Wide.Password)
@@ -202,9 +325,9 @@ ntlm_FreeCredentialsHandle(PCredHandle Handle)
 {
     SECURITY_STATUS Status;
 
-    if (!Lsa || !Handle)
+    if (!Handle)
         return SEC_E_INVALID_HANDLE;
-    Status = Lsa->FreeCredentialsHandle(Handle->dwLower);
+    Status = HandleCall(SspFree, Handle->dwLower, NULL);
     if (Status == SEC_E_OK && Handle->dwUpper)
         Release((PVOID)Handle->dwUpper);
     return Status;
@@ -250,13 +373,24 @@ QueryCredentialA(PCredHandle Handle, ULONG Attribute, PVOID Buffer)
 SECURITY_STATUS SEC_ENTRY
 ntlm_QuerySecurityContextToken(PCtxtHandle Context, PHANDLE Token)
 {
+    LSAP_SSP_REPLY *Reply;
+    SECURITY_STATUS Status;
+
     if (!Token)
         return SEC_E_INVALID_HANDLE;
     *Token = NULL;
     if (!User || !Context || !Context->dwLower)
         return SEC_E_INVALID_HANDLE;
-    /* The user package validates the owner and returns a caller-owned handle. */
-    return User->GetContextToken(Context->dwLower, Token);
+    Status = HandleCall(SspQueryToken, Context->dwLower, &Reply);
+    if (Status == SEC_E_OK)
+    {
+        if (!Reply->Token || Reply->Token == INVALID_HANDLE_VALUE)
+            Status = SEC_E_NO_IMPERSONATION;
+        else
+            *Token = Reply->Token;
+        FreeReply(Reply);
+    }
+    return Status;
 }
 
 static VOID
@@ -355,7 +489,7 @@ ntlm_DeleteSecurityContext(PCtxtHandle Handle)
     PLIST_ENTRY Entry;
     SECURITY_STATUS Status;
 
-    if (!Lsa || !User || !Handle)
+    if (!User || !Handle)
         return SEC_E_INVALID_HANDLE;
     /* Another thread may still need this handle to restore its caller. */
     RtlEnterCriticalSection(&ImpersonationLock);
@@ -367,58 +501,137 @@ ntlm_DeleteSecurityContext(PCtxtHandle Handle)
             return SEC_E_OUT_OF_SEQUENCE;
         }
     }
-    /* An opening context may be deleted before it is mapped. */
-    Status = User->DeleteUserModeContext(Handle->dwLower);
-    if (Status == SEC_E_OK || Status == SEC_E_INVALID_HANDLE)
-        Status = Lsa->DeleteContext(Handle->dwLower);
+    Status = HandleCall(SspDelete, Handle->dwLower, NULL);
+    if (Status == SEC_E_OK)
+    {
+        /* An opening context may be deleted before it is mapped. */
+        Status = User->DeleteUserModeContext(Handle->dwLower);
+        if (Status == SEC_E_INVALID_HANDLE)
+            Status = SEC_E_OK;
+    }
     RtlLeaveCriticalSection(&ImpersonationLock);
     return Status;
 }
 
+/* Mirror MSV1_0's descriptor rules before flattening a single token for LPC.
+ * In particular, do not silently discard channel bindings. */
 static SECURITY_STATUS
-Dispatch(BOOLEAN Server, BOOLEAN Named, PCredHandle Cred, PCtxtHandle Old, ULONG Req, ULONG Rep,
+GetToken(PSecBufferDesc Buffers, BOOLEAN Input, PSecBuffer *Token)
+{
+    ULONG i;
+
+    *Token = NULL;
+    if (!Buffers)
+        return SEC_E_OK;
+    if (Buffers->ulVersion != SECBUFFER_VERSION || (Buffers->cBuffers && !Buffers->pBuffers))
+        return SEC_E_INVALID_TOKEN;
+    for (i = 0; i < Buffers->cBuffers; ++i)
+    {
+        PSecBuffer Buffer = Buffers->pBuffers + i;
+        if (Buffer->BufferType == SECBUFFER_TOKEN)
+        {
+            if (*Token)
+                return SEC_E_INVALID_TOKEN;
+            if (Buffer->cbBuffer && !Buffer->pvBuffer)
+                return Input ? SEC_E_INVALID_TOKEN : SEC_E_INTERNAL_ERROR;
+            *Token = Buffer;
+        }
+        else if (!Input && (Buffer->BufferType & ~SECBUFFER_ATTRMASK) == SECBUFFER_TOKEN)
+            return SEC_E_INVALID_TOKEN;
+        else if (Input && (Buffer->BufferType != SECBUFFER_EMPTY || Buffer->cbBuffer))
+            return SEC_E_UNSUPPORTED_FUNCTION;
+    }
+    return SEC_E_OK;
+}
+
+static SECURITY_STATUS
+Dispatch(BOOLEAN Server, PCWSTR Target, PCredHandle Cred, PCtxtHandle Old, ULONG Req, ULONG Rep,
          PSecBufferDesc Input, PCtxtHandle New, PSecBufferDesc Output,
          PULONG Attr, PTimeStamp Expiry)
 {
-    LSA_SEC_HANDLE Credential = Cred ? Cred->dwLower : 0;
-    LSA_SEC_HANDLE Context = Old ? Old->dwLower : 0, Id;
-    SecBuffer Data = {0};
-    TimeStamp Temp;
-    BOOLEAN Mapped = FALSE;
+    LSAP_SSP_REQUEST Request = {0};
+    LSAP_SSP_REPLY *Reply;
+    ULONG_PTR Context = Old ? Old->dwLower : 0;
+    PSecBuffer In, Out;
     SECURITY_STATUS Status;
 
-    if (!Lsa || !User || !New || !Attr)
+    if (!User || !New || !Attr)
         return SEC_E_INVALID_HANDLE;
-    /* The opening token is target-independent. Keep a marker even if the caller
-     * omits the target on continuation, until MSV1_0 implements target binding. */
-    if (Old && (Old->dwUpper || Named))
-        return SEC_E_UNSUPPORTED_FUNCTION;
-    if (Server)
-        Status = Lsa->AcceptLsaModeContext(Credential, Context, Input, Req, Rep,
-                                           &Id, Output, Attr, Expiry ? Expiry : &Temp,
-                                           &Mapped, &Data);
-    else
-        Status = Lsa->InitLsaModeContext(Credential, Context, NULL, Req, Rep, Input,
-                                         &Id, Output, Attr, Expiry ? Expiry : &Temp,
-                                         &Mapped, &Data);
-    if (Status == SEC_E_OK)
+    Status = GetToken(Input, TRUE, &In);
+    if (Status != SEC_E_OK)
+        return Status;
+    Status = GetToken(Output, FALSE, &Out);
+    if (Status != SEC_E_OK)
+        return Status;
+    if ((!Server || !Context) && !Out)
+        return SEC_E_BUFFER_TOO_SMALL;
+    Request.Operation = Server ? SspAccept : SspInitialize;
+    Request.Credential = Cred ? Cred->dwLower : 0;
+    Request.Context = Context;
+    Request.Flags = Req;
+    Request.Representation = Rep;
+    if (Target)
     {
-        Status = Mapped ? User->InitUserModeContext(Id, &Data) : SEC_E_INTERNAL_ERROR;
-        /* An existing handle remains owned by the caller on a failed continuation. */
-        if (Status != SEC_E_OK && Id != Context)
-            Lsa->DeleteContext(Id);
+        Request.TargetLength = lstrlenW(Target);
+        if (Request.TargetLength >= ARRAYSIZE(Request.Target))
+            return SEC_E_INVALID_TOKEN;
+        RtlCopyMemory(Request.Target, Target, Request.TargetLength * sizeof(WCHAR));
     }
-    if (Data.pvBuffer)
+    if (Out)
     {
-        /* AllocateLsaHeap uses the process heap. Only the user copy survives. */
-        RtlSecureZeroMemory(Data.pvBuffer, Data.cbBuffer);
-        Release(Data.pvBuffer);
+        Request.HasOutput = TRUE;
+        Request.OutputCapacity = Out->cbBuffer;
+        if (Request.OutputCapacity > sizeof(Reply->Output))
+            Request.OutputCapacity = sizeof(Reply->Output);
     }
+    if (In && In->cbBuffer)
+    {
+        if (In->cbBuffer > sizeof(Request.Input))
+            return SEC_E_INVALID_TOKEN;
+        Request.InputLength = In->cbBuffer;
+        RtlCopyMemory(Request.Input, In->pvBuffer, In->cbBuffer);
+    }
+
+    Status = CallSsp(&Request, &Reply);
+    if (Status != SEC_E_OK && Status != SEC_I_CONTINUE_NEEDED)
+    {
+        if (Context && !Server && Status != SEC_E_BUFFER_TOO_SMALL)
+            Out->cbBuffer = 0;
+        return Status;
+    }
+    if (!Reply->Id || (Context && Reply->Id != Context) ||
+        Reply->OutputLength > sizeof(Reply->Output) ||
+        Reply->OutputLength > (Out ? Out->cbBuffer : 0) ||
+        Reply->MappedLength > sizeof(Reply->Mapped) ||
+        (Status == SEC_E_OK) != (Reply->MappedLength != 0))
+        Status = SEC_E_INTERNAL_ERROR;
+    else if (Status == SEC_E_OK)
+    {
+        SecBuffer Data = {Reply->MappedLength, SECBUFFER_DATA, Reply->Mapped};
+        Status = User->InitUserModeContext((LSA_SEC_HANDLE)Reply->Id, &Data);
+    }
+
     if (Status == SEC_E_OK || Status == SEC_I_CONTINUE_NEEDED)
     {
-        New->dwLower = Id;
-        New->dwUpper = Named;
+        if (Reply->OutputLength)
+            RtlCopyMemory(Out->pvBuffer, Reply->Output, Reply->OutputLength);
+        if (Out)
+            Out->cbBuffer = Reply->OutputLength;
+        New->dwLower = Reply->Id;
+        New->dwUpper = 0;
+        *Attr = Reply->Attributes;
+        if (Expiry)
+            RtlCopyMemory(Expiry, &Reply->Expiry, sizeof(*Expiry));
     }
+    else
+    {
+        /* On a failed continuation the caller still owns the original handle. */
+        if (!Context && Reply->Id)
+            HandleCall(SspDelete, Reply->Id, NULL);
+        if (!Server)
+            Out->cbBuffer = 0;
+    }
+    FreeReply(Reply);
     return Status;
 }
 
@@ -428,7 +641,7 @@ ntlm_InitializeSecurityContextW(PCredHandle Cred, PCtxtHandle Old, SEC_WCHAR *Ta
                                 ULONG Reserved2, PCtxtHandle New, PSecBufferDesc Output,
                                 PULONG Attr, PTimeStamp Expiry)
 {
-    return Dispatch(FALSE, Target && *Target, Cred, Old, Req, Rep, Input, New,
+    return Dispatch(FALSE, Target, Cred, Old, Req, Rep, Input, New,
                     Output, Attr, Expiry);
 }
 
@@ -437,12 +650,29 @@ ntlm_AcceptSecurityContext(PCredHandle Cred, PCtxtHandle Old, PSecBufferDesc Inp
                            ULONG Req, ULONG Rep, PCtxtHandle New, PSecBufferDesc Output,
                            PULONG Attr, PTimeStamp Expiry)
 {
-    return Dispatch(TRUE, FALSE, Cred, Old, Req, Rep, Input, New, Output, Attr, Expiry);
+    return Dispatch(TRUE, NULL, Cred, Old, Req, Rep, Input, New, Output, Attr, Expiry);
 }
 
 SECURITY_STATUS SEC_ENTRY
 ntlm_QueryContextAttributesW(PCtxtHandle Context, ULONG Attribute, PVOID Buffer)
 {
+    if (Attribute == SECPKG_ATTR_SIZES)
+    {
+        PSecPkgContext_Sizes Sizes = Buffer;
+        SECURITY_STATUS Status;
+
+        if (!Context || !Sizes)
+            return SEC_E_INVALID_HANDLE;
+        Status = HandleCall(SspSizes, Context->dwLower, NULL);
+        if (Status == SEC_E_OK)
+        {
+            Sizes->cbMaxToken = InfoW.cbMaxToken;
+            Sizes->cbMaxSignature = 16;
+            Sizes->cbBlockSize = 0;
+            Sizes->cbSecurityTrailer = 16;
+        }
+        return Status;
+    }
     if ((Attribute == SECPKG_ATTR_NEGOTIATION_INFO || Attribute == SECPKG_ATTR_PACKAGE_INFO) && Buffer)
     {
         SecPkgContext_NegotiationInfoW *Info = Buffer;
@@ -554,8 +784,15 @@ InitializeA(PCredHandle Cred, PCtxtHandle Old, SEC_CHAR *Target, ULONG Req, ULON
             ULONG Rep, PSecBufferDesc Input, ULONG Reserved2, PCtxtHandle New,
             PSecBufferDesc Output, PULONG Attr, PTimeStamp Expiry)
 {
-    return Dispatch(FALSE, Target && *Target, Cred, Old, Req, Rep, Input, New,
-                    Output, Attr, Expiry);
+    PWSTR Wide = SECUR32_AllocWideFromMultiByte(Target);
+    SECURITY_STATUS Status;
+
+    if (Target && !Wide)
+        return SEC_E_INSUFFICIENT_MEMORY;
+    Status = Dispatch(FALSE, Wide, Cred, Old, Req, Rep, Input, New, Output, Attr, Expiry);
+    if (Wide)
+        Release(Wide);
+    return Status;
 }
 
 static const SecurityFunctionTableA TableA =
@@ -599,7 +836,7 @@ static const SecurityFunctionTableW TableW =
 VOID
 SECUR32_shutdownNTLM(VOID)
 {
-    if (Lsa)
+    if (User)
     {
         /* Provider dispatch has stopped. Release any abandoned thread records. */
         if (ImpersonationSlot != TLS_OUT_OF_INDEXES)
@@ -616,23 +853,18 @@ SECUR32_shutdownNTLM(VOID)
             ReleaseImpersonation(CONTAINING_RECORD(Entry, NTLM_IMPERSONATION, Entry));
         }
         RtlDeleteCriticalSection(&ImpersonationLock);
-        Lsa->Shutdown();
+        /* DLL detach must not issue a synchronous LPC request under the loader lock. */
+        if (SspPort)
+            CloseHandle(SspPort);
     }
-    Lsa = NULL;
+    SspPort = NULL;
     User = NULL;
 }
 
 VOID
 SECUR32_initNTLMSP(VOID)
 {
-    static LSA_SECPKG_FUNCTION_TABLE Functions =
-    {
-        .AllocateLsaHeap = Allocate,
-        .FreeLsaHeap = Release,
-        .GetClientInfo = GetClient
-    };
     static SECPKG_DLL_FUNCTIONS DllFunctions = { Allocate, Release };
-    SECPKG_PARAMETERS Params = {0};
     PSECPKG_FUNCTION_TABLE LsaTable;
     PSECPKG_USER_FUNCTION_TABLE UserTable;
     SpLsaModeInitializeFn InitLsa;
@@ -650,6 +882,7 @@ SECUR32_initNTLMSP(VOID)
     if (!Library)
         return;
 
+    /* Only the package metadata is read from this table in the caller. */
     InitLsa = (SpLsaModeInitializeFn)GetProcAddress(Library, "SpLsaModeInitialize");
     InitUser = (SpUserModeInitializeFn)GetProcAddress(Library, "SpUserModeInitialize");
     if (!InitLsa || !InitUser ||
@@ -657,32 +890,27 @@ SECUR32_initNTLMSP(VOID)
         !Count || Version != SECPKG_INTERFACE_VERSION || !LsaTable ||
         InitUser(SECPKG_INTERFACE_VERSION, &Version, &UserTable, &Count) ||
         !Count || Version != SECPKG_INTERFACE_VERSION || !UserTable ||
-        !LsaTable->Initialize || !LsaTable->Shutdown || !LsaTable->GetInfo ||
-        !LsaTable->SpAcquireCredentialsHandle || !LsaTable->FreeCredentialsHandle ||
-        !LsaTable->InitLsaModeContext || !LsaTable->AcceptLsaModeContext ||
-        !LsaTable->DeleteContext || !UserTable->InstanceInit ||
+        !LsaTable->GetInfo || !UserTable->InstanceInit ||
         !UserTable->InitUserModeContext || !UserTable->DeleteUserModeContext ||
-        !UserTable->GetContextToken ||
         !UserTable->MakeSignature || !UserTable->VerifySignature || !UserTable->SealMessage ||
         !UserTable->UnsealMessage || !UserTable->SpQueryContextAttributes ||
-        LsaTable->GetInfo(&InfoW) || LsaTable->Initialize(0, &Params, &Functions))
+        LsaTable->GetInfo(&InfoW))
         goto Failed;
 
     if (UserTable->InstanceInit(SECPKG_INTERFACE_VERSION, &DllFunctions, NULL))
-        goto Shutdown;
+        goto Failed;
 
     if (!NT_SUCCESS(RtlInitializeCriticalSection(&ImpersonationLock)))
-        goto Shutdown;
+        goto Failed;
     InitializeListHead(&Impersonations);
     Provider = SECUR32_addProvider(&TableA, &TableW, NULL);
     if (!Provider)
     {
         RtlDeleteCriticalSection(&ImpersonationLock);
-        goto Shutdown;
+        goto Failed;
     }
     ImpersonationSlot = TlsAlloc();
     Provider->lib = Library;
-    Lsa = LsaTable;
     User = UserTable;
     InfoA.fCapabilities = InfoW.fCapabilities;
     InfoA.wVersion = InfoW.wVersion;
@@ -693,8 +921,6 @@ SECUR32_initNTLMSP(VOID)
     SECUR32_addPackages(Provider, 1, &InfoA, &InfoW);
     return;
 
-Shutdown:
-    LsaTable->Shutdown();
 Failed:
     FreeLibrary(Library);
 }
