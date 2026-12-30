@@ -416,6 +416,13 @@ SampRemoveUserFromDomainAliases(
                             L"Members",
                             KEY_READ | KEY_WRITE,
                             &AliasesMembersKeyHandle);
+    /* The membership index is created with the domain's first alias. */
+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
+    {
+        Status = STATUS_SUCCESS;
+        goto done;
+    }
+
     if (!NT_SUCCESS(Status))
     {
         ERR("Failed to open the Members key (Status %08lX)\n", Status);
