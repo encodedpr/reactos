@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Filter device objects over foreign PDOs matched by _ADR
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -316,7 +317,8 @@ UacpiNtFilterQueryCapabilities(
         Capabilities->Size >= sizeof(*Capabilities) &&
         Filter->Node)
     {
-        UacpiNtPowerMergeWakeCaps(Filter->Node, Capabilities);
+        /* Use the same validated _PRW as WAIT_WAKE, retaining the bus driver's limits. */
+        UacpiNtPowerMergeWakeCaps(&Filter->Wake, Capabilities);
     }
 
     return UacpiNtCompleteIrp(Irp, Status, Irp->IoStatus.Information);

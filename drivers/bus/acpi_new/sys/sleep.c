@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     System sleep state handling on the ACPI FDO
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -153,7 +154,11 @@ UacpiNtSystemSetPower(
         if (SystemState == PowerSystemWorking)
         {
             if (UacpiNtPendingSleepState != UACPI_SLEEP_STATE_S0)
+            {
                 UacpiNtResumeFromSleep();
+                /* Notify(2) runs asynchronously and may mark the first wake IRP. */
+                uacpi_kernel_wait_for_work_completion();
+            }
 
             /* Any wake press was delivered by now */
             InterlockedExchange(&UacpiNtSystemResuming, 0);

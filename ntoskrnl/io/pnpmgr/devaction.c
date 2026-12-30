@@ -6,6 +6,7 @@
  *              2007 Hervé Poussineau (hpoussin@reactos.org)
  *              2014-2017 Thomas Faber (thomas.faber@reactos.org)
  *              2020 Victor Perevertkin (victor.perevertkin@reactos.org)
+ *              2026 Samuel Serapion
  */
 
 /* Device tree is a resource shared among all system services: hal, kernel, drivers etc.
@@ -1193,6 +1194,74 @@ PiSetDevNodeText(
 }
 
 static
+VOID
+PiQueryInitialResources(
+    _In_ PDEVICE_NODE DeviceNode,
+    _In_opt_ HANDLE InstanceKey)
+{
+    IO_STATUS_BLOCK IoStatusBlock;
+    NTSTATUS Status;
+    BOOLEAN IsBootConfigQueried;
+
+    /* Free the requirements left from a previous initialization */
+    if (DeviceNode->ResourceRequirements != NULL)
+    {
+        ExFreePool(DeviceNode->ResourceRequirements);
+        DeviceNode->ResourceRequirements = NULL;
+    }
+
+    /* A boot configuration that is already known is kept */
+    IsBootConfigQueried = (DeviceNode->BootResources == NULL);
+    if (IsBootConfigQueried)
+    {
+        DPRINT("Sending IRP_MN_QUERY_RESOURCES to device stack\n");
+
+        Status = IopInitiatePnpIrp(DeviceNode->PhysicalDeviceObject,
+                                   &IoStatusBlock,
+                                   IRP_MN_QUERY_RESOURCES,
+                                   NULL);
+        if (NT_SUCCESS(Status) && IoStatusBlock.Information)
+            DeviceNode->BootResources = (PCM_RESOURCE_LIST)IoStatusBlock.Information;
+        else
+            DPRINT("IopInitiatePnpIrp() failed (Status %x) or IoStatusBlock.Information=NULL\n",
+                   Status);
+    }
+
+    DPRINT("Sending IRP_MN_QUERY_RESOURCE_REQUIREMENTS to device stack\n");
+
+    Status = IopInitiatePnpIrp(DeviceNode->PhysicalDeviceObject,
+                               &IoStatusBlock,
+                               IRP_MN_QUERY_RESOURCE_REQUIREMENTS,
+                               NULL);
+    if (NT_SUCCESS(Status))
+    {
+        DeviceNode->ResourceRequirements = (PIO_RESOURCE_REQUIREMENTS_LIST)IoStatusBlock.Information;
+        IopDeviceNodeSetFlag(DeviceNode, DNF_RESOURCE_REQUIREMENTS_NEED_FILTERED);
+    }
+    else
+    {
+        DPRINT("IopInitiatePnpIrp() failed (Status %08lx)\n", Status);
+        DeviceNode->ResourceRequirements = NULL;
+    }
+
+    if (InstanceKey != NULL)
+    {
+        IopSetDeviceInstanceData(InstanceKey, DeviceNode);
+    }
+
+    /* Keep other devices from being assigned the boot configuration */
+    if (IsBootConfigQueried && DeviceNode->BootResources != NULL)
+    {
+        Status = IopReserveBootConfig(DeviceNode);
+        if (NT_SUCCESS(Status))
+            IopDeviceNodeSetFlag(DeviceNode, DNF_HAS_BOOT_CONFIG);
+        else
+            DPRINT1("Failed to reserve the boot config of %wZ (Status 0x%08lx)\n",
+                    &DeviceNode->InstancePath, Status);
+    }
+}
+
+static
 NTSTATUS
 PiInitializeDevNode(
     _In_ PDEVICE_NODE DeviceNode)
@@ -1200,7 +1269,6 @@ PiInitializeDevNode(
     IO_STATUS_BLOCK IoStatusBlock;
     NTSTATUS Status;
     HANDLE InstanceKey = NULL;
-    BOOLEAN IsBootConfigQueried;
     UNICODE_STRING InstancePathU;
     PDEVICE_OBJECT OldDeviceObject;
 
@@ -1288,62 +1356,7 @@ PiInitializeDevNode(
         DeviceNode->ChildBusTypeIndex = -1;
     }
 
-    /* Free the requirements left from a previous initialization */
-    if (DeviceNode->ResourceRequirements != NULL)
-    {
-        ExFreePool(DeviceNode->ResourceRequirements);
-        DeviceNode->ResourceRequirements = NULL;
-    }
-
-    /* A boot configuration that is already known is kept */
-    IsBootConfigQueried = (DeviceNode->BootResources == NULL);
-    if (IsBootConfigQueried)
-    {
-        DPRINT("Sending IRP_MN_QUERY_RESOURCES to device stack\n");
-
-        Status = IopInitiatePnpIrp(DeviceNode->PhysicalDeviceObject,
-                                   &IoStatusBlock,
-                                   IRP_MN_QUERY_RESOURCES,
-                                   NULL);
-        if (NT_SUCCESS(Status) && IoStatusBlock.Information)
-            DeviceNode->BootResources = (PCM_RESOURCE_LIST)IoStatusBlock.Information;
-        else
-            DPRINT("IopInitiatePnpIrp() failed (Status %x) or IoStatusBlock.Information=NULL\n",
-                   Status);
-    }
-
-    DPRINT("Sending IRP_MN_QUERY_RESOURCE_REQUIREMENTS to device stack\n");
-
-    Status = IopInitiatePnpIrp(DeviceNode->PhysicalDeviceObject,
-                               &IoStatusBlock,
-                               IRP_MN_QUERY_RESOURCE_REQUIREMENTS,
-                               NULL);
-    if (NT_SUCCESS(Status))
-    {
-        DeviceNode->ResourceRequirements = (PIO_RESOURCE_REQUIREMENTS_LIST)IoStatusBlock.Information;
-        IopDeviceNodeSetFlag(DeviceNode, DNF_RESOURCE_REQUIREMENTS_NEED_FILTERED);
-    }
-    else
-    {
-        DPRINT("IopInitiatePnpIrp() failed (Status %08lx)\n", Status);
-        DeviceNode->ResourceRequirements = NULL;
-    }
-
-    if (InstanceKey != NULL)
-    {
-        IopSetDeviceInstanceData(InstanceKey, DeviceNode);
-    }
-
-    /* Keep other devices from being assigned the boot configuration */
-    if (IsBootConfigQueried && DeviceNode->BootResources != NULL)
-    {
-        Status = IopReserveBootConfig(DeviceNode);
-        if (NT_SUCCESS(Status))
-            IopDeviceNodeSetFlag(DeviceNode, DNF_HAS_BOOT_CONFIG);
-        else
-            DPRINT1("Failed to reserve the boot config of %wZ (Status 0x%08lx)\n",
-                    &DeviceNode->InstancePath, Status);
-    }
+    PiQueryInitialResources(DeviceNode, InstanceKey);
 
     // Try installing a critical device, so its Service key is populated
     // then call IopSetServiceEnumData to populate service's Enum key.
@@ -1779,11 +1792,8 @@ IopSendRemoveDevice(IN PDEVICE_OBJECT DeviceObject)
 
     PiSetDevNodeState(DeviceNode, DeviceNodeRemoved);
     PiNotifyTargetDeviceChange(&GUID_TARGET_DEVICE_REMOVE_COMPLETE, DeviceObject, NULL);
-    LONG_PTR refCount = ObDereferenceObject(DeviceObject);
-    if (refCount != 0)
-    {
-        DPRINT1("Leaking device %wZ, refCount = %d\n", &DeviceNode->InstancePath, (INT32)refCount);
-    }
+    /* Drop the enumeration reference. A bus or ejection list may still hold the PDO. */
+    ObDereferenceObject(DeviceObject);
 }
 
 static
@@ -1817,7 +1827,8 @@ IopSendRemoveChildDevices(PDEVICE_NODE ParentDeviceNode)
         NextDeviceNode = ChildDeviceNode->Sibling;
         KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
 
-        IopSendRemoveDevice(ChildDeviceNode->PhysicalDeviceObject);
+        if (ChildDeviceNode->State != DeviceNodeRemoved)
+            IopSendRemoveDevice(ChildDeviceNode->PhysicalDeviceObject);
 
         ChildDeviceNode = NextDeviceNode;
 
@@ -1845,29 +1856,6 @@ IopCancelRemoveDevice(IN PDEVICE_OBJECT DeviceObject)
     PiIrpSendRemoveCheckVpb(DeviceObject, IRP_MN_CANCEL_REMOVE_DEVICE);
 
     PiNotifyTargetDeviceChange(&GUID_TARGET_DEVICE_REMOVE_CANCELLED, DeviceObject, NULL);
-}
-
-static
-VOID
-IopCancelRemoveChildDevices(PDEVICE_NODE ParentDeviceNode)
-{
-    PDEVICE_NODE ChildDeviceNode, NextDeviceNode;
-    KIRQL OldIrql;
-
-    KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
-    ChildDeviceNode = ParentDeviceNode->Child;
-    while (ChildDeviceNode != NULL)
-    {
-        NextDeviceNode = ChildDeviceNode->Sibling;
-        KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
-
-        IopCancelPrepareDeviceForRemoval(ChildDeviceNode->PhysicalDeviceObject);
-
-        ChildDeviceNode = NextDeviceNode;
-
-        KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
-    }
-    KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
 }
 
 static
@@ -1960,13 +1948,15 @@ IopQueryRemoveChildDevices(PDEVICE_NODE ParentDeviceNode, BOOLEAN Force)
     {
         NextDeviceNode = ChildDeviceNode->Sibling;
         KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
-        PiSetDevNodeState(ChildDeviceNode, DeviceNodeAwaitingQueuedRemoval);
-
-        Status = IopPrepareDeviceForRemoval(ChildDeviceNode->PhysicalDeviceObject, Force);
-        if (!NT_SUCCESS(Status))
+        if (ChildDeviceNode->State != DeviceNodeRemoved)
         {
-            FailedRemoveDevice = ChildDeviceNode;
-            goto cleanup;
+            PiSetDevNodeState(ChildDeviceNode, DeviceNodeAwaitingQueuedRemoval);
+            Status = IopPrepareDeviceForRemoval(ChildDeviceNode->PhysicalDeviceObject, Force);
+            if (!NT_SUCCESS(Status))
+            {
+                FailedRemoveDevice = ChildDeviceNode;
+                goto cleanup;
+            }
         }
 
         KeAcquireSpinLock(&IopDeviceTreeLock, &OldIrql);
@@ -1984,7 +1974,8 @@ cleanup:
         NextDeviceNode = ChildDeviceNode->Sibling;
         KeReleaseSpinLock(&IopDeviceTreeLock, OldIrql);
 
-        IopCancelPrepareDeviceForRemoval(ChildDeviceNode->PhysicalDeviceObject);
+        if (ChildDeviceNode->State != DeviceNodeRemoved)
+            IopCancelPrepareDeviceForRemoval(ChildDeviceNode->PhysicalDeviceObject);
 
         /* IRP_MN_CANCEL_REMOVE_DEVICE is also sent to the device
          * that failed the IRP_MN_QUERY_REMOVE_DEVICE request */
@@ -2212,6 +2203,19 @@ PiEnumerateDevice(
                 ObDereferenceObject(ChildDeviceObject);
             }
         }
+        else if (ChildDeviceNode->State == DeviceNodeRemoved &&
+                 ChildDeviceNode->Parent == DeviceNode &&
+                 (ChildDeviceNode->Flags & DNF_DEVICE_GONE) &&
+                 !(ChildDeviceNode->Flags & DNF_HAS_PROBLEM) &&
+                 !(IoGetDevObjExtension(ChildDeviceObject)->ExtensionFlags & DOE_DELETE_PENDING))
+        {
+            /* The bus retained the same PDO across unplug. Its instance is already
+             * registered. Retain this BusRelations reference for the new lifetime. */
+            ChildDeviceNode->Flags &= ~(DNF_DEVICE_GONE | DNF_NO_RESOURCE_REQUIRED);
+            ChildDeviceNode->Flags |= DNF_ENUMERATED;
+            PiQueryInitialResources(ChildDeviceNode, NULL);
+            PiSetDevNodeState(ChildDeviceNode, DeviceNodeInitialized);
+        }
         else
         {
             /* Mark it as enumerated */
@@ -2224,7 +2228,8 @@ PiEnumerateDevice(
     // time to remove non-reported devices
     for (PDEVICE_NODE child = DeviceNode->Child; child != NULL; child = child->Sibling)
     {
-        if (!(child->Flags & (DNF_ENUMERATED|DNF_DEVICE_GONE)))
+        if (child->State != DeviceNodeRemoved &&
+            !(child->Flags & (DNF_ENUMERATED | DNF_DEVICE_GONE)))
         {
             // this flag indicates that this is a surprise removal
             child->Flags |= DNF_DEVICE_GONE;
@@ -2251,6 +2256,175 @@ IopSendEject(IN PDEVICE_OBJECT DeviceObject)
     return IopSynchronousCall(DeviceObject, &Stack, &Dummy);
 }
 
+typedef struct _PI_EJECT_ENTRY
+{
+    LIST_ENTRY Link;
+    PDEVICE_NODE Node;
+} PI_EJECT_ENTRY, *PPI_EJECT_ENTRY;
+
+static
+NTSTATUS
+PiAddEjectDevice(
+    _Inout_ PLIST_ENTRY List,
+    _In_ PDEVICE_NODE Node)
+{
+    PLIST_ENTRY Link;
+    PPI_EJECT_ENTRY Entry;
+
+    if (!Node || !Node->Parent)
+        return STATUS_INVALID_DEVICE_REQUEST;
+    if (Node->State == DeviceNodeRemoved)
+        return STATUS_SUCCESS;
+    if (Node->UserFlags & DNUF_NOT_DISABLEABLE)
+        return STATUS_DEVICE_BUSY;
+
+    /* Relations may overlap or even form cycles. Query each stack only once. */
+    for (Link = List->Flink; Link != List; Link = Link->Flink)
+    {
+        if (CONTAINING_RECORD(Link, PI_EJECT_ENTRY, Link)->Node == Node)
+            return STATUS_SUCCESS;
+    }
+
+    Entry = ExAllocatePoolWithTag(PagedPool, sizeof(*Entry), TAG_PNP_DEVACTION);
+    if (!Entry)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    Entry->Node = Node;
+    ObReferenceObject(Node->PhysicalDeviceObject);
+    InsertTailList(List, &Entry->Link);
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+PiAddEjectRelations(
+    _Inout_ PLIST_ENTRY List,
+    _In_ PDEVICE_NODE Node,
+    _In_ DEVICE_RELATION_TYPE Type)
+{
+    IO_STACK_LOCATION Stack = {
+        .MajorFunction = IRP_MJ_PNP,
+        .MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS,
+        .Parameters.QueryDeviceRelations.Type = Type
+    };
+    PDEVICE_RELATIONS Relations = NULL;
+    NTSTATUS Status;
+    ULONG i;
+
+    Status = IopSynchronousCall(Node->PhysicalDeviceObject, &Stack, (PVOID *)&Relations);
+    if (Status == STATUS_NOT_SUPPORTED || Status == STATUS_NOT_IMPLEMENTED)
+        return STATUS_SUCCESS;
+    if (!NT_SUCCESS(Status) || !Relations)
+        return Status;
+
+    for (i = 0; i < Relations->Count; i++)
+    {
+        if (NT_SUCCESS(Status))
+            Status = PiAddEjectDevice(List, IopGetDeviceNode(Relations->Objects[i]));
+        ObDereferenceObject(Relations->Objects[i]);
+    }
+    ExFreePool(Relations);
+    return Status;
+}
+
+static
+VOID
+PiEjectDevice(
+    _In_ PDEVICE_NODE DeviceNode)
+{
+    DEVICE_CAPABILITIES Capabilities;
+    LIST_ENTRY List;
+    PLIST_ENTRY Link;
+    PPI_EJECT_ENTRY Entry;
+    PDEVICE_NODE Node, Child;
+    NTSTATUS Status;
+
+    if (DeviceNode->State != DeviceNodeStarted)
+        return;
+
+    InitializeListHead(&List);
+    IopQueueTargetDeviceEvent(&GUID_DEVICE_KERNEL_INITIATED_EJECT, &DeviceNode->InstancePath);
+
+    Status = IopQueryDeviceCapabilities(DeviceNode, &Capabilities);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+
+    Status = PiAddEjectDevice(&List, DeviceNode);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+
+    Status = PiAddEjectRelations(&List, DeviceNode, EjectionRelations);
+    if (!NT_SUCCESS(Status))
+        goto Cleanup;
+
+    /* Unlike ordinary recursive removal, eject must allow any member to veto
+     * before the first REMOVE_DEVICE. The action worker serializes enumeration. */
+    for (Link = List.Flink; Link != &List; Link = Link->Flink)
+    {
+        Node = CONTAINING_RECORD(Link, PI_EJECT_ENTRY, Link)->Node;
+        Status = PiAddEjectRelations(&List, Node, RemovalRelations);
+        if (!NT_SUCCESS(Status))
+            goto Cleanup;
+        for (Child = Node->Child; Child; Child = Child->Sibling)
+        {
+            Status = PiAddEjectDevice(&List, Child);
+            if (!NT_SUCCESS(Status))
+                goto Cleanup;
+        }
+    }
+
+    /* Reverse discovery order puts the eject target last, after its dependents. */
+    for (Link = List.Blink; Link != &List; Link = Link->Blink)
+    {
+        Node = CONTAINING_RECORD(Link, PI_EJECT_ENTRY, Link)->Node;
+        Status = IopQueryRemoveDevice(Node->PhysicalDeviceObject);
+        if (!NT_SUCCESS(Status))
+        {
+            /* Include the stack which rejected QUERY_REMOVE. */
+            for (; Link != &List; Link = Link->Flink)
+            {
+                Node = CONTAINING_RECORD(Link, PI_EJECT_ENTRY, Link)->Node;
+                IopCancelRemoveDevice(Node->PhysicalDeviceObject);
+            }
+            goto Cleanup;
+        }
+    }
+
+    for (Link = List.Blink; Link != &List; Link = Link->Blink)
+    {
+        Node = CONTAINING_RECORD(Link, PI_EJECT_ENTRY, Link)->Node;
+        Node->Flags &= ~DNF_ENUMERATED;
+        Node->Flags |= DNF_DEVICE_GONE;
+        PiSetDevNodeState(Node, DeviceNodeAwaitingQueuedRemoval);
+        IopSendRemoveDevice(Node->PhysicalDeviceObject);
+    }
+
+    if (Capabilities.EjectSupported)
+        Status = IopSendEject(DeviceNode->PhysicalDeviceObject);
+
+    /* Failed hardware eject leaves devices attached. Let their buses report them again. */
+    if (!NT_SUCCESS(Status))
+    {
+        for (Link = List.Flink; Link != &List; Link = Link->Flink)
+        {
+            Node = CONTAINING_RECORD(Link, PI_EJECT_ENTRY, Link)->Node;
+            if (Node->Parent->State == DeviceNodeStarted)
+                IoInvalidateDeviceRelations(Node->Parent->PhysicalDeviceObject, BusRelations);
+        }
+    }
+
+Cleanup:
+    IopQueueTargetDeviceEvent(NT_SUCCESS(Status) ? &GUID_DEVICE_EJECT : &GUID_DEVICE_EJECT_VETOED,
+                              &DeviceNode->InstancePath);
+    while (!IsListEmpty(&List))
+    {
+        Link = RemoveTailList(&List);
+        Entry = CONTAINING_RECORD(Link, PI_EJECT_ENTRY, Link);
+        ObDereferenceObject(Entry->Node->PhysicalDeviceObject);
+        ExFreePoolWithTag(Entry, TAG_PNP_DEVACTION);
+    }
+}
+
 /*
  * @implemented
  */
@@ -2258,85 +2432,7 @@ VOID
 NTAPI
 IoRequestDeviceEject(IN PDEVICE_OBJECT PhysicalDeviceObject)
 {
-    PDEVICE_NODE DeviceNode = IopGetDeviceNode(PhysicalDeviceObject);
-    PDEVICE_RELATIONS DeviceRelations;
-    IO_STATUS_BLOCK IoStatusBlock;
-    IO_STACK_LOCATION Stack;
-    DEVICE_CAPABILITIES Capabilities;
-    NTSTATUS Status;
-
-    IopQueueTargetDeviceEvent(&GUID_DEVICE_KERNEL_INITIATED_EJECT,
-                              &DeviceNode->InstancePath);
-
-    if (IopQueryDeviceCapabilities(DeviceNode, &Capabilities) != STATUS_SUCCESS)
-    {
-        goto cleanup;
-    }
-
-    Stack.Parameters.QueryDeviceRelations.Type = EjectionRelations;
-
-    Status = IopInitiatePnpIrp(PhysicalDeviceObject,
-                               &IoStatusBlock,
-                               IRP_MN_QUERY_DEVICE_RELATIONS,
-                               &Stack);
-    if (!NT_SUCCESS(Status))
-    {
-        DPRINT("IopInitiatePnpIrp() failed with status 0x%08lx\n", Status);
-        DeviceRelations = NULL;
-    }
-    else
-    {
-        DeviceRelations = (PDEVICE_RELATIONS)IoStatusBlock.Information;
-    }
-
-    if (DeviceRelations)
-    {
-        Status = IopQueryRemoveDeviceRelations(DeviceRelations, FALSE);
-        if (!NT_SUCCESS(Status))
-            goto cleanup;
-    }
-
-    Status = IopQueryRemoveChildDevices(DeviceNode, FALSE);
-    if (!NT_SUCCESS(Status))
-    {
-        if (DeviceRelations)
-            IopCancelRemoveDeviceRelations(DeviceRelations);
-        goto cleanup;
-    }
-
-    if (IopPrepareDeviceForRemoval(PhysicalDeviceObject, FALSE) != STATUS_SUCCESS)
-    {
-        if (DeviceRelations)
-            IopCancelRemoveDeviceRelations(DeviceRelations);
-        IopCancelRemoveChildDevices(DeviceNode);
-        goto cleanup;
-    }
-
-    if (DeviceRelations)
-        IopSendRemoveDeviceRelations(DeviceRelations);
-    IopSendRemoveChildDevices(DeviceNode);
-
-    DeviceNode->Problem = CM_PROB_HELD_FOR_EJECT;
-    if (Capabilities.EjectSupported)
-    {
-        if (IopSendEject(PhysicalDeviceObject) != STATUS_SUCCESS)
-        {
-            goto cleanup;
-        }
-    }
-    else
-    {
-        // DeviceNode->Flags |= DNF_DISABLED;
-    }
-
-    IopQueueTargetDeviceEvent(&GUID_DEVICE_EJECT,
-                              &DeviceNode->InstancePath);
-
-    return;
-
-cleanup:
-    IopQueueTargetDeviceEvent(&GUID_DEVICE_EJECT_VETOED,
-                              &DeviceNode->InstancePath);
+    PiQueueDeviceAction(PhysicalDeviceObject, PiActionEjectDevice, NULL, NULL);
 }
 
 static
@@ -2634,6 +2730,8 @@ ActionToStr(
             return "PiActionQueryState";
         case PiActionAssignResources:
             return "PiActionAssignResources";
+        case PiActionEjectDevice:
+            return "PiActionEjectDevice";
         default:
             return "(request unknown)";
     }
@@ -2716,6 +2814,10 @@ PipDeviceActionWorker(
                 // resources were freed, so the devices that failed to get some try again
                 IopClearResourceConflictProblems();
                 PiDevNodeStateMachine(deviceNode);
+                break;
+
+            case PiActionEjectDevice:
+                PiEjectDevice(deviceNode);
                 break;
 
             case PiActionQueryState:

@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     QUERY_INTERFACE handlers for PDOs and filters
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -181,14 +182,27 @@ UacpiNtRouteNotify(
     _In_ uacpi_namespace_node *Node,
     _In_ ULONG Value)
 {
+    PUACPINT_FDO Fdo = GlobalAcpiFdo;
     PUACPINT_FLT Filter;
     PUACPINT_PDO Pdo;
+    uacpi_namespace_node *Scope;
 
-    Pdo = UacpiNtFindPdoByNode(GlobalAcpiFdo, Node);
+    if (!Fdo)
+        return;
+
+    /* Device Check can name a device with no PDO yet. Ask its parent to rescan. */
+    if (Value == 0 || Value == 1)
+    {
+        Scope = Value == 0 ? Node : uacpi_namespace_node_parent(Node);
+        if (Scope)
+            UacpiNtInvalidateBus(Fdo, Scope);
+    }
+
+    Pdo = UacpiNtFindPdoByNode(Fdo, Node);
     if (!Pdo)
     {
         /* Not an ACPI PDO, it may be a filtered foreign PDO */
-        Filter = UacpiNtFindFilterByNode(GlobalAcpiFdo, Node);
+        Filter = UacpiNtFindFilterByNode(Fdo, Node);
         if (!Filter)
             return;
 
@@ -199,6 +213,13 @@ UacpiNtRouteNotify(
             Filter->NotifyRoutine(Filter->NotifyContext, Value);
         return;
     }
+
+    /*
+     * Queue the eject through PnP. Synchronous removal could wait for this
+     * notification to finish while tearing down the very same ACPI device.
+     */
+    if (Value == 3 && Pdo->Present && Pdo->Reported && UacpiNtNodeHasChild(Node, "_EJ0"))
+        IoRequestDeviceEject(Pdo->Shared.Self);
 
     /* Notify 2 is a device wake from the armed _PRW GPE */
     if (Value == 2 && Pdo->Wake.WaitWakeIrp)

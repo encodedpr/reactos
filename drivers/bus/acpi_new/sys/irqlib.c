@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     GSIV to IDT vector allocation for the APIC and PIC models
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -26,7 +27,6 @@
 #endif
 
 #define UACPINT_MAX_PROCESSORS          256
-#define UACPINT_MAX_GSIV                256
 #define UACPINT_MAX_MESSAGE_RUNS        128
 #define UACPINT_MAX_IDT_VECTOR          0xFF
 #define UACPINT_ISA_IRQ_COUNT           16

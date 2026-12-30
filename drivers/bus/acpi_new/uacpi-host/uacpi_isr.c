@@ -1,8 +1,9 @@
 /*
  * PROJECT:     uACPI-NT
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
- * PURPOSE:     SCI delivery and deferred work for the uACPI host
+ * PURPOSE:     SCI and GPE delivery and deferred work for the uACPI host
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -32,11 +33,18 @@ static BOOLEAN UacpiNtHostSciValid;
 static PUACPINT_HOST_INTERRUPT UacpiNtHostSciBlock;
 static ULONG UacpiNtHostSciGsi;
 
-/*
- * DIRQL of the SCI once connected, DISPATCH_LEVEL before that. The ISR takes
- * the same uACPI locks, so a lock holder must not be preemptible by it.
- */
-static KIRQL UacpiNtHostSciLockIrql = DISPATCH_LEVEL;
+/* uACPI shares one handler per GSI, and connects the SCI before named blocks. */
+static BOOLEAN UacpiNtGpeShared[UACPINT_MAX_GSIV];
+
+VOID
+NTAPI
+UacpiNtHostSetGpeSharing(
+    _In_ ULONG Gsi,
+    _In_ BOOLEAN Shared)
+{
+    ASSERT(Gsi < RTL_NUMBER_OF(UacpiNtGpeShared));
+    UacpiNtGpeShared[Gsi] = Shared;
+}
 
 static SLIST_HEADER UacpiNtHostDeferPending;
 static KDPC UacpiNtHostDeferDpc;
@@ -54,12 +62,15 @@ UacpiNtHostSetSciResource(
     UacpiNtHostSciValid = TRUE;
 }
 
-/* Raise to the SCI level, uACPI expects these locks to mask its interrupt */
+/*
+ * All interrupt contexts share the event lock. Mask device interrupts even
+ * before the first connection, since another block may use a higher DIRQL.
+ */
 uacpi_cpu_flags
 uacpi_kernel_lock_spinlock(
     _In_ uacpi_handle Handle)
 {
-    KIRQL TargetIrql = UacpiNtHostSciLockIrql;
+    KIRQL TargetIrql = PROFILE_LEVEL;
     KIRQL OldIrql;
 
     if (KeGetCurrentIrql() > TargetIrql)
@@ -346,6 +357,61 @@ UacpiNtHostIsr(
     return FALSE;
 }
 
+static
+NTSTATUS
+NTAPI
+UacpiNtHostConnectInterrupt(
+    _Inout_ PUACPINT_HOST_INTERRUPT Block,
+    _In_ ULONG Gsi,
+    _In_ BOOLEAN Shared)
+{
+    KAFFINITY Affinity = 0;
+    ULONG Polarity = 0;
+    ULONG Vector = 0;
+    ULONG Mode = 0;
+    KIRQL Irql = 0;
+    NTSTATUS Status;
+
+    Status = UacpiNtIrqLibResolveVector(Gsi,
+                                        &Vector,
+                                        &Irql,
+                                        &Affinity,
+                                        &Polarity,
+                                        &Mode);
+    if (!NT_SUCCESS(Status) || Vector == 0 || Irql > PROFILE_LEVEL)
+    {
+        DPRINT1("uACPI-NT: ACPI GSI %lu did not resolve, status 0x%lx vector 0x%lx\n",
+                Gsi,
+                Status,
+                Vector);
+        return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
+    }
+
+    Block->Vector = Vector;
+    Block->Irql = Irql;
+    Block->LevelTriggered = (BOOLEAN)(Mode == LevelSensitive);
+
+    /* uACPI does its own locking, no service spinlock */
+    Status = IoConnectInterrupt(&Block->InterruptObject,
+                                UacpiNtHostIsr,
+                                Block,
+                                NULL,
+                                Vector,
+                                Irql,
+                                Irql,
+                                (Mode == LevelSensitive) ? LevelSensitive : Latched,
+                                Shared,
+                                Affinity,
+                                FALSE);
+
+    DPRINT1("uACPI-NT: ACPI GSI %lu connected to vector 0x%lx IRQL %u, status 0x%lx\n",
+            Gsi,
+            Vector,
+            (ULONG)Irql,
+            Status);
+    return Status;
+}
+
 uacpi_status
 uacpi_kernel_install_interrupt_handler(
     _In_ uacpi_u32 Irq,
@@ -363,12 +429,21 @@ uacpi_kernel_install_interrupt_handler(
     Block->Handler = Handler;
     Block->Context = Context;
 
-    /* Only recorded here, the vector is not known until IrqLib is up */
-    UacpiNtHostSciBlock = Block;
-    UacpiNtHostSciGsi = Irq;
-    *OutIrqHandle = Block;
+    if (!UacpiNtHostSciBlock)
+    {
+        /* Namespace load precedes IrqLib initialization. */
+        UacpiNtHostSciBlock = Block;
+        UacpiNtHostSciGsi = Irq;
+    }
+    else if (Irq >= UACPINT_MAX_GSIV || Irq == UacpiNtHostSciGsi ||
+             !UacpiNtHostSciBlock->InterruptObject ||
+             !NT_SUCCESS(UacpiNtHostConnectInterrupt(Block, Irq, UacpiNtGpeShared[Irq])))
+    {
+        ExFreePoolWithTag(Block, UACPINT_HOST_POOL_TAG);
+        return UACPI_STATUS_DENIED;
+    }
 
-    DPRINT1("uACPI-NT: SCI handler recorded for GSI %u, connect deferred\n", Irq);
+    *OutIrqHandle = Block;
     return UACPI_STATUS_OK;
 }
 
@@ -376,65 +451,10 @@ NTSTATUS
 NTAPI
 UacpiNtHostConnectSci(VOID)
 {
-    PUACPINT_HOST_INTERRUPT Block = UacpiNtHostSciBlock;
-    KAFFINITY Affinity = 0;
-    ULONG Polarity = 0;
-    ULONG Vector = 0;
-    ULONG Mode = 0;
-    KIRQL Irql = 0;
-    NTSTATUS Status;
-
-    /* No SCI is not fatal */
-    if (!Block)
-    {
-        DPRINT1("uACPI-NT: no SCI handler recorded\n");
-        return STATUS_SUCCESS;
-    }
-
-    if (Block->InterruptObject)
+    if (!UacpiNtHostSciBlock || UacpiNtHostSciBlock->InterruptObject)
         return STATUS_SUCCESS;
 
-    Status = UacpiNtIrqLibResolveVector(UacpiNtHostSciGsi,
-                                        &Vector,
-                                        &Irql,
-                                        &Affinity,
-                                        &Polarity,
-                                        &Mode);
-    if (!NT_SUCCESS(Status) || Vector == 0)
-    {
-        DPRINT1("uACPI-NT: SCI GSI %lu did not resolve, status 0x%lx vector 0x%lx\n",
-                UacpiNtHostSciGsi,
-                Status,
-                Vector);
-        return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
-    }
-
-    Block->Vector = Vector;
-    Block->Irql = Irql;
-    Block->LevelTriggered = (BOOLEAN)(Mode == LevelSensitive);
-
-    /* The ISR can run from here on, so spinlocks have to mask it */
-    UacpiNtHostSciLockIrql = (Irql > DISPATCH_LEVEL) ? Irql : DISPATCH_LEVEL;
-
-    /* uACPI does its own locking, no service spinlock */
-    Status = IoConnectInterrupt(&Block->InterruptObject,
-                                UacpiNtHostIsr,
-                                Block,
-                                NULL,
-                                Vector,
-                                Irql,
-                                Irql,
-                                (Mode == LevelSensitive) ? LevelSensitive : Latched,
-                                TRUE,
-                                Affinity,
-                                FALSE);
-
-    DPRINT1("uACPI-NT: SCI GSI %lu connected to vector 0x%lx IRQL %u, status 0x%lx\n",
-            UacpiNtHostSciGsi,
-            Vector,
-            (ULONG)Irql,
-            Status);
-    return Status;
+    return UacpiNtHostConnectInterrupt(UacpiNtHostSciBlock, UacpiNtHostSciGsi, TRUE);
 }
 
 uacpi_status

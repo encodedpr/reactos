@@ -403,7 +403,17 @@ UacpiNtIsFadtGpeAlias(
     _In_ uacpi_namespace_node *Node)
 {
     uacpi_namespace_node *Child = NULL;
+    uacpi_id_string *Hid;
     uacpi_status Status;
+    BOOLEAN IsBlock;
+
+    /* A resource-less alias specifically requires _HID, not just _CID. */
+    if (uacpi_unlikely_error(uacpi_eval_hid(Node, &Hid)) || !Hid)
+        return FALSE;
+    IsBlock = !_stricmp(Hid->value, "ACPI0006");
+    uacpi_free_id_string(Hid);
+    if (!IsBlock)
+        return FALSE;
 
     if (UacpiNtNodeHasChild(Node, "_PRS") || UacpiNtNodeHasChild(Node, "_SRS"))
         return FALSE;
@@ -458,6 +468,8 @@ NTAPI
 UacpiNtGetGpeRegisters(
     _In_ uacpi_resources *Resources,
     _In_ ULONG Sci,
+    _Out_ PULONG Gsi,
+    _Out_ PBOOLEAN Shared,
     _Out_ PUACPINT_ADDRESS_WINDOW Window)
 {
     uacpi_resource *Resource;
@@ -472,7 +484,8 @@ UacpiNtGetGpeRegisters(
         if (Resource->type == UACPI_RESOURCE_TYPE_IRQ ||
             Resource->type == UACPI_RESOURCE_TYPE_EXTENDED_IRQ)
         {
-            /* The NT host connects a single interrupt. Only share its existing SCI. */
+            UCHAR Polarity;
+
             if (Resource->type == UACPI_RESOURCE_TYPE_EXTENDED_IRQ &&
                 (Resource->extended_irq.direction != UACPI_CONSUMER ||
                  Resource->extended_irq.source.length))
@@ -480,8 +493,25 @@ UacpiNtGetGpeRegisters(
                 return FALSE;
             }
             if (HaveIrq || UacpiNtGetInterrupts(Resource, &Triggering, &Sharing) != 1 ||
-                UacpiNtGetInterrupt(Resource, 0) != Sci ||
-                Triggering != UACPI_TRIGGERING_LEVEL || Sharing != UACPI_SHARED)
+                Triggering != UACPI_TRIGGERING_LEVEL)
+            {
+                return FALSE;
+            }
+
+            *Gsi = UacpiNtGetInterrupt(Resource, 0);
+            *Shared = (Sharing == UACPI_SHARED);
+            Polarity = Resource->type == UACPI_RESOURCE_TYPE_IRQ ?
+                       Resource->irq.polarity : Resource->extended_irq.polarity;
+            if (*Gsi == Sci)
+            {
+                if (!*Shared)
+                    return FALSE;
+            }
+            /* Reserve the legacy timer and PIC cascade inputs for the HAL. */
+            else if (*Gsi >= UACPINT_MAX_GSIV || *Gsi == 0 || *Gsi == 2 ||
+                     (GlobalAcpiInterruptModel == ACPI_NT_PIC && *Gsi > 15) ||
+                     Polarity != UACPI_POLARITY_ACTIVE_LOW ||
+                     UacpiNtIrqLibGsivForcedEdge(*Gsi) || !UacpiNtHalInputPresent(*Gsi))
             {
                 return FALSE;
             }
@@ -545,6 +575,7 @@ typedef struct _UACPINT_GPE_SCAN
 {
     PUACPINT_FDO Fdo;
     ULONG Sci;
+    UCHAR Lines[UACPINT_MAX_GSIV];
     RTL_RANGE_LIST Ports;
     RTL_RANGE_LIST Memory;
 } UACPINT_GPE_SCAN, *PUACPINT_GPE_SCAN;
@@ -576,6 +607,8 @@ UacpiNtInstallGpeBlock(
     UACPINT_ADDRESS_WINDOW Window;
     uacpi_status Status;
     uacpi_address_space Space;
+    ULONG Gsi = 0;
+    BOOLEAN Shared = FALSE;
 
     UNREFERENCED_PARAMETER(Depth);
 
@@ -589,20 +622,33 @@ UacpiNtInstallGpeBlock(
     if (uacpi_unlikely_error(uacpi_get_current_resources(Node, &Resources)))
         return UACPI_ITERATION_DECISION_CONTINUE;
 
-    if (!UacpiNtGetGpeRegisters(Resources, Scan->Sci, &Window))
+    if (!UacpiNtGetGpeRegisters(Resources, Scan->Sci, &Gsi, &Shared, &Window))
     {
         uacpi_free_resources(Resources);
         return UACPI_ITERATION_DECISION_CONTINUE;
     }
     uacpi_free_resources(Resources);
 
+    if (Gsi != Scan->Sci && Scan->Lines[Gsi] &&
+        (!Shared || Scan->Lines[Gsi] == CmResourceShareDeviceExclusive))
+    {
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    }
+
     Space = Window.WindowType == UACPI_RANGE_IO ? UACPI_ADDRESS_SPACE_SYSTEM_IO :
                                                 UACPI_ADDRESS_SPACE_SYSTEM_MEMORY;
     if (!UacpiNtClaimGpeRange(Scan, Space, Window.Start, Window.Length))
         return UACPI_ITERATION_DECISION_CONTINUE;
 
+    if (Gsi != Scan->Sci)
+    {
+        UacpiNtIrqLibNoteLevelGsiv(Gsi);
+        UacpiNtHostSetGpeSharing(Gsi, Shared);
+    }
     Status = uacpi_install_gpe_block(Node, Window.Start, Space,
-                                    (uacpi_u16)(Window.Length / 2), Scan->Sci);
+                                     (uacpi_u16)(Window.Length / 2), Gsi);
+    if (uacpi_likely_success(Status) && Gsi != Scan->Sci)
+        Scan->Lines[Gsi] = Shared ? CmResourceShareShared : CmResourceShareDeviceExclusive;
     if (uacpi_unlikely_error(Status))
         DPRINT1("uACPI-NT: GPE block %.4s failed: %s\n",
                 uacpi_namespace_node_name(Node).text, uacpi_status_to_string(Status));
@@ -624,6 +670,7 @@ UacpiNtInitializeGpeBlocks(
     /* uACPI owns installed blocks until reset. Only the overlap check needs this list. */
     Scan.Fdo = Fdo;
     Scan.Sci = Fadt->sci_int;
+    RtlZeroMemory(Scan.Lines, sizeof(Scan.Lines));
     RtlInitializeRangeList(&Scan.Ports);
     RtlInitializeRangeList(&Scan.Memory);
     if ((!Fadt->x_gpe0_blk.address || !Fadt->gpe0_blk_len ||

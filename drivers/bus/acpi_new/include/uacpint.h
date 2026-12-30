@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     uACPI-NT main header
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #pragma once
@@ -19,6 +20,8 @@
 #include <uacpi/status.h>
 #include <uacpi/types.h>
 
+/* Shared bound for the IRQ routing tables and per-GSI GPE sharing flags. */
+#define UACPINT_MAX_GSIV 256
 #define UACPINT_POOL_TAG    'IpcA'
 
 #define UACPINT_STA_PRESENT      0x00000001u
@@ -135,13 +138,12 @@ typedef struct _UACPINT_THERMAL_ZONE
 
 /*
  * WAIT_WAKE and _PRW GPE state. Shared by PDOs and filters so the same
- * arming code covers foreign devices too. Lock guards the cancel race.
+ * arming code covers foreign devices too. The wake mutex serializes teardown.
  */
 typedef struct _UACPINT_WAKE
 {
     uacpi_namespace_node    *Node;
     CHAR                     Name[8];
-    KSPIN_LOCK               Lock;
     PIRP                     WaitWakeIrp;
     uacpi_namespace_node    *GpeDevice;         ///< NULL means \_GPE
     uacpi_u16                GpeLine;
@@ -155,9 +157,9 @@ typedef struct _UACPINT_WAKE
     BOOLEAN                  HasPsw;
     BOOLEAN                  SetupDone;
     BOOLEAN                  Armed;
+    BOOLEAN                  Removing;
     BOOLEAN                  DepthSuspended;
-    WORK_QUEUE_ITEM          DisarmWork;
-    volatile LONG            DisarmQueued;
+    LIST_ENTRY               ArmedLink;
     PUACPINT_POWER_RESOURCE  WakeResources[UACPINT_MAX_POWER_RESOURCES];
     ULONG                    WakeResourceCount;
 } UACPINT_WAKE, *PUACPINT_WAKE;
@@ -223,6 +225,7 @@ typedef struct _UACPINT_PDO
     LIST_ENTRY              Link;
     uacpi_namespace_node   *Node;
     uacpi_namespace_node   *ScopeNode;
+    uacpi_namespace_node   *EjectTarget;
     BOOLEAN                 Present;
     BOOLEAN                 Reported;
     BOOLEAN                 Started;
@@ -400,11 +403,6 @@ NTAPI
 UacpiNtTearDownInterpreter(
     _In_ PUACPINT_FDO Fdo);
 
-/* Public API version of uACPI's internal uacpi_clear_all_events */
-uacpi_status
-NTAPI
-UacpiNtClearAllEvents(VOID);
-
 /* fwtable.c */
 
 VOID
@@ -524,6 +522,12 @@ UacpiNtFilterPower(
     _In_ PIRP Irp);
 
 /* resource.c */
+
+VOID
+NTAPI
+UacpiNtHostSetGpeSharing(
+    _In_ ULONG Gsi,
+    _In_ BOOLEAN Shared);
 
 VOID
 NTAPI
@@ -648,6 +652,12 @@ NTAPI
 UacpiNtPdoDependenciesMet(
     _In_ PUACPINT_FDO Fdo,
     _In_ PUACPINT_PDO Pdo);
+
+VOID
+NTAPI
+UacpiNtInvalidateBus(
+    _In_ PUACPINT_FDO Fdo,
+    _In_ uacpi_namespace_node *Scope);
 
 VOID
 NTAPI
@@ -929,7 +939,7 @@ UacpiNtPowerBuildStateMap(
 VOID
 NTAPI
 UacpiNtPowerMergeWakeCaps(
-    _In_ uacpi_namespace_node *Node,
+    _Inout_ PUACPINT_WAKE Wake,
     _Inout_ PDEVICE_CAPABILITIES Capabilities);
 
 NTSTATUS
@@ -1003,12 +1013,20 @@ UacpiNtPowerResReleaseDelta(
     _In_reads_(NewCount) PUACPINT_POWER_RESOURCE *NewList,
     _In_ ULONG NewCount);
 
-ULONG
+VOID
+NTAPI
+UacpiNtWakeInitialize(VOID);
+
+BOOLEAN
+NTAPI
+UacpiNtPowerResParseWake(
+    _Inout_ PUACPINT_WAKE Wake,
+    _In_ const uacpi_object_array *Package);
+
+BOOLEAN
 NTAPI
 UacpiNtPowerResAcquireWake(
-    _In_ uacpi_namespace_node *Device,
-    _Out_writes_to_(MaxCount, return) PUACPINT_POWER_RESOURCE *List,
-    _In_ ULONG MaxCount);
+    _In_ PUACPINT_WAKE Wake);
 
 VOID
 NTAPI

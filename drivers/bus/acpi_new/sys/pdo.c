@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     PnP and power handling for ACPI enumerated PDOs
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -123,7 +124,7 @@ UacpiNtPdoQueryCapabilities(
     PIO_STACK_LOCATION IoStack = IoGetCurrentIrpStackLocation(Irp);
     PDEVICE_CAPABILITIES Capabilities = IoStack->Parameters.DeviceCapabilities.Capabilities;
     uacpi_u32 Sta;
-    uacpi_u64 Sun;
+    uacpi_u64 Sun, Removable;
 
     if (!Capabilities || Capabilities->Version < 1)
         return STATUS_UNSUCCESSFUL;
@@ -141,6 +142,12 @@ UacpiNtPdoQueryCapabilities(
 
     if (!Pdo->Node)
         return STATUS_SUCCESS;
+
+    Capabilities->EjectSupported = UacpiNtNodeHasChild(Pdo->Node, "_EJ0");
+    Capabilities->LockSupported = UacpiNtNodeHasChild(Pdo->Node, "_LCK");
+    Capabilities->Removable = Capabilities->EjectSupported;
+    if (uacpi_likely_success(uacpi_eval_simple_integer(Pdo->Node, "_RMV", &Removable)))
+        Capabilities->Removable = (Removable != 0);
 
     if (uacpi_likely_success(uacpi_eval_simple_integer(Pdo->Node, "_SUN", &Sun)))
         Capabilities->UINumber = (ULONG)Sun;
@@ -321,9 +328,73 @@ UacpiNtPdoBusInformation(VOID)
     return BusInformation;
 }
 
-/* Runs a one argument control method such as _EJ0 or _LCK */
+/* _EJD names the target on the dependent, while PnP queries the target. */
 static
-VOID
+NTSTATUS
+NTAPI
+UacpiNtPdoEjectionRelations(
+    _In_ PUACPINT_PDO Pdo,
+    _In_ PIRP Irp)
+{
+    PUACPINT_FDO Fdo = Pdo->Parent;
+    PDEVICE_RELATIONS Relations;
+    PUACPINT_PDO Other;
+    uacpi_namespace_node *Scope;
+    PLIST_ENTRY Entry;
+    ULONG Count = 0;
+    SIZE_T Size;
+
+    if (!Pdo->Node)
+        return Irp->IoStatus.Status;
+
+    ExAcquireFastMutex(&Fdo->ChildLock);
+    for (Entry = Fdo->ChildList.Flink; Entry != &Fdo->ChildList; Entry = Entry->Flink)
+    {
+        Other = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
+        if (Other->EjectTarget == Pdo->Node)
+            Count++;
+    }
+
+    if (!Count)
+    {
+        ExReleaseFastMutex(&Fdo->ChildLock);
+        return Irp->IoStatus.Status;
+    }
+
+    Size = FIELD_OFFSET(DEVICE_RELATIONS, Objects) + (SIZE_T)Count * sizeof(PDEVICE_OBJECT);
+    Relations = ExAllocatePoolWithTag(PagedPool, Size, UACPINT_POOL_TAG);
+    if (!Relations)
+    {
+        ExReleaseFastMutex(&Fdo->ChildLock);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Relations->Count = 0;
+    for (Entry = Fdo->ChildList.Flink; Entry != &Fdo->ChildList; Entry = Entry->Flink)
+    {
+        Other = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
+        if (Other->EjectTarget != Pdo->Node || !Other->Present || !Other->Reported)
+            continue;
+
+        /* PnP already removes the target's subtree. */
+        for (Scope = Other->ScopeNode; Scope; Scope = uacpi_namespace_node_parent(Scope))
+        {
+            if (Scope == Pdo->Node)
+                break;
+        }
+        if (Scope)
+            continue;
+
+        ObReferenceObject(Other->Shared.Self);
+        Relations->Objects[Relations->Count++] = Other->Shared.Self;
+    }
+    ExReleaseFastMutex(&Fdo->ChildLock);
+    Irp->IoStatus.Information = (ULONG_PTR)Relations;
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
 NTAPI
 UacpiNtPdoEvalWithInteger(
     _In_ PUACPINT_PDO Pdo,
@@ -332,18 +403,54 @@ UacpiNtPdoEvalWithInteger(
 {
     uacpi_object_array Arguments;
     uacpi_object *Argument;
+    uacpi_status Status;
 
-    if (!Pdo->Node)
-        return;
+    if (!UacpiNtNodeHasChild(Pdo->Node, Method))
+        return STATUS_NOT_SUPPORTED;
 
     Argument = uacpi_object_create_integer(Value);
     if (!Argument)
-        return;
+        return STATUS_INSUFFICIENT_RESOURCES;
 
     Arguments.objects = &Argument;
     Arguments.count = 1;
-    uacpi_eval(Pdo->Node, Method, &Arguments, NULL);
+    Status = uacpi_eval(Pdo->Node, Method, &Arguments, NULL);
     uacpi_object_unref(Argument);
+    return uacpi_likely_success(Status) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+static
+NTSTATUS
+NTAPI
+UacpiNtPdoEject(
+    _Inout_ PUACPINT_PDO Pdo)
+{
+    NTSTATUS Status;
+    uacpi_u32 Sta;
+
+    if (!UacpiNtNodeHasChild(Pdo->Node, "_EJ0"))
+        return STATUS_NOT_SUPPORTED;
+
+    if (UacpiNtNodeHasChild(Pdo->Node, "_LCK"))
+    {
+        Status = UacpiNtPdoEvalWithInteger(Pdo, "_LCK", 0);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    Status = UacpiNtPdoEvalWithInteger(Pdo, "_EJ0", 1);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (UacpiNtNodeHasChild(Pdo->Node, "_STA") &&
+        (uacpi_unlikely_error(uacpi_eval_sta(Pdo->Node, &Sta)) || (Sta & UACPINT_STA_PRESENT)))
+    {
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    Pdo->Present = FALSE;
+    UacpiNtInvalidateBus(Pdo->Parent, Pdo->ScopeNode);
+    return STATUS_SUCCESS;
 }
 
 /* The PDO is the bottom of the stack, every IRP is completed here */
@@ -360,6 +467,7 @@ UacpiNtPdoPnp(
     switch (IoStack->MinorFunction)
     {
         case IRP_MN_START_DEVICE:
+            Pdo->Wake.Removing = FALSE;
             Pdo->Started = TRUE;
             UacpiNtDriversStartDevice(Pdo);
 
@@ -384,19 +492,25 @@ UacpiNtPdoPnp(
             break;
 
         case IRP_MN_SURPRISE_REMOVAL:
-            UacpiNtGpioRegionDeviceState(Pdo->Node, FALSE);
-            Pdo->StackStarted = FALSE;
-            UacpiNtWakeTeardown(&Pdo->Wake);
-            UacpiNtDriversRemoveDevice(Pdo);
-            Status = STATUS_SUCCESS;
-            break;
-
         case IRP_MN_REMOVE_DEVICE:
             UacpiNtGpioRegionDeviceState(Pdo->Node, FALSE);
             Pdo->StackStarted = FALSE;
             UacpiNtWakeTeardown(&Pdo->Wake);
             UacpiNtDriversRemoveDevice(Pdo);
-            UacpiNtResArbiterTeardown(Pdo);
+            if (IoStack->MinorFunction == IRP_MN_REMOVE_DEVICE && Pdo->Started && Pdo->Present &&
+                (Pdo->EjectTarget || UacpiNtNodeHasChild(Pdo->Node, "_EJ0")) &&
+                (!Pdo->DStateKnown || Pdo->CurrentDState != PowerDeviceD3))
+            {
+                UacpiNtPowerSetDeviceState(Pdo, PowerDeviceD3);
+            }
+            UacpiNtPowerResReleaseDelta(Pdo, Pdo->HeldResources, 0);
+            Pdo->DStateKnown = FALSE;
+            Pdo->Started = FALSE;
+            if (IoStack->MinorFunction == IRP_MN_REMOVE_DEVICE)
+            {
+                Pdo->Reported = FALSE;
+                UacpiNtResArbiterTeardown(Pdo);
+            }
             Status = STATUS_SUCCESS;
             break;
 
@@ -413,6 +527,8 @@ UacpiNtPdoPnp(
                 Status = UacpiNtPdoTargetRelation(Pdo, Irp);
             else if (IoStack->Parameters.QueryDeviceRelations.Type == BusRelations)
                 Status = UacpiNtPdoBusRelations(Pdo, Irp);
+            else if (IoStack->Parameters.QueryDeviceRelations.Type == EjectionRelations)
+                Status = UacpiNtPdoEjectionRelations(Pdo, Irp);
             break;
 
         case IRP_MN_QUERY_RESOURCES:
@@ -473,13 +589,13 @@ UacpiNtPdoPnp(
             break;
 
         case IRP_MN_EJECT:
-            UacpiNtPdoEvalWithInteger(Pdo, "_EJ0", 1);
-            Status = STATUS_SUCCESS;
+            Status = UacpiNtPdoEject(Pdo);
+            if (NT_SUCCESS(Status))
+                Irp->IoStatus.Information = 0;
             break;
 
         case IRP_MN_SET_LOCK:
-            UacpiNtPdoEvalWithInteger(Pdo, "_LCK", IoStack->Parameters.SetLock.Lock ? 1 : 0);
-            Status = STATUS_SUCCESS;
+            Status = UacpiNtPdoEvalWithInteger(Pdo, "_LCK", IoStack->Parameters.SetLock.Lock);
             break;
 
         default:

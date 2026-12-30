@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Namespace enumeration into PDOs and device IDs
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -309,6 +310,9 @@ UacpiNtGetOrCreatePdo(
     Pdo = UacpiNtFindPdoByNode(Fdo, Node);
     if (Pdo)
     {
+        /* A successful _EJ0 is authoritative when firmware supplies no presence test. */
+        if (!Pdo->Present && !UacpiNtNodeHasChild(Node, "_STA"))
+            return NULL;
         Pdo->Present = TRUE;
         return Pdo;
     }
@@ -504,8 +508,28 @@ UacpiNtPdoBelongsTo(
     _In_ PUACPINT_PDO Pdo,
     _In_opt_ uacpi_namespace_node *Parent)
 {
+    PLIST_ENTRY Entry;
+    PUACPINT_PDO Target;
+
     if (!Pdo->Present)
         return FALSE;
+
+    /* An ejected sibling may have no _STA of its own. Caller holds ChildLock. */
+    if (Pdo->EjectTarget)
+    {
+        for (Entry = Pdo->Parent->ChildList.Flink;
+             Entry != &Pdo->Parent->ChildList;
+             Entry = Entry->Flink)
+        {
+            Target = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
+            if (Target->Node == Pdo->EjectTarget)
+            {
+                if (!Target->Present)
+                    return FALSE;
+                break;
+            }
+        }
+    }
 
     return Parent ? (Pdo->ScopeNode == Parent) : UacpiNtIsRootScope(Pdo->ScopeNode);
 }

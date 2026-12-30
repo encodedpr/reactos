@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Start ordering from _DEP and from the controllers a device's resources name
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -105,7 +106,7 @@ UacpiNtPdoAddDepList(
     uacpi_object_unref(Result);
 }
 
-/* The first power resource a _PRx or _PRW lists brings its own _DEP along */
+/* Every _PRW resource can bring its own _DEP. Keep the first-resource rule for _PRx. */
 static
 VOID
 NTAPI
@@ -118,18 +119,24 @@ UacpiNtPdoAddPowerResourceDeps(
     uacpi_object_type Type;
     uacpi_object_array Package;
     uacpi_object *Result = NULL;
+    ULONG Index;
 
     if (uacpi_unlikely_error(uacpi_eval(Pdo->Node, Method, NULL, &Result)) || !Result)
         return;
 
-    if (uacpi_likely_success(uacpi_object_get_package(Result, &Package)) && Package.count > FirstIndex)
+    if (uacpi_likely_success(uacpi_object_get_package(Result, &Package)))
     {
-        Resource = UacpiNtResolvePackageName(Pdo->Node, Package.objects[FirstIndex]);
-        if (Resource &&
-            uacpi_likely_success(uacpi_namespace_node_type(Resource, &Type)) &&
-            Type == UACPI_OBJECT_POWER_RESOURCE)
+        for (Index = FirstIndex; Index < Package.count; Index++)
         {
-            UacpiNtPdoAddDepList(Pdo, Resource);
+            Resource = UacpiNtResolvePackageName(Pdo->Node, Package.objects[Index]);
+            if (Resource &&
+                uacpi_likely_success(uacpi_namespace_node_type(Resource, &Type)) &&
+                Type == UACPI_OBJECT_POWER_RESOURCE)
+            {
+                UacpiNtPdoAddDepList(Pdo, Resource);
+            }
+            if (FirstIndex == 0)
+                break;
         }
     }
 
@@ -197,11 +204,22 @@ NTAPI
 UacpiNtPdoReadDependencies(
     _Inout_ PUACPINT_PDO Pdo)
 {
+    uacpi_object *Ejd = NULL;
+
     PAGED_CODE();
 
     Pdo->DependCount = 0;
     if (!Pdo->Node)
         return;
+
+    /* Resolve _EJD before taking ChildLock for EjectionRelations. */
+    if (uacpi_likely_success(uacpi_eval(Pdo->Node, "_EJD", NULL, &Ejd)) && Ejd)
+    {
+        Pdo->EjectTarget = UacpiNtResolvePackageName(Pdo->Node, Ejd);
+        if (Pdo->EjectTarget == Pdo->Node)
+            Pdo->EjectTarget = NULL;
+        uacpi_object_unref(Ejd);
+    }
 
     UacpiNtPdoAddDepList(Pdo, Pdo->Node);
 
@@ -277,6 +295,59 @@ UacpiNtPdoDependenciesMet(
     return TRUE;
 }
 
+/* Called with ChildLock held. A filtered scope reports children through its foreign PDO. */
+static
+PDEVICE_OBJECT
+NTAPI
+UacpiNtBusForScope(
+    _In_ PUACPINT_FDO Fdo,
+    _In_ uacpi_namespace_node *Scope)
+{
+    PLIST_ENTRY Entry;
+    PUACPINT_PDO Parent;
+    PUACPINT_FLT Filter;
+
+    if (UacpiNtIsRootScope(Scope))
+        return Fdo->PhysicalDeviceObject;
+
+    for (Entry = Fdo->ChildList.Flink; Entry != &Fdo->ChildList; Entry = Entry->Flink)
+    {
+        Parent = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
+        if (Parent->Node == Scope)
+            return Parent->Shared.Self;
+    }
+
+    for (Entry = Fdo->FilterList.Flink; Entry != &Fdo->FilterList; Entry = Entry->Flink)
+    {
+        Filter = CONTAINING_RECORD(Entry, UACPINT_FLT, Link);
+        if (Filter->Node == Scope)
+            return Filter->ForeignPdo;
+    }
+
+    return NULL;
+}
+
+VOID
+NTAPI
+UacpiNtInvalidateBus(
+    _In_ PUACPINT_FDO Fdo,
+    _In_ uacpi_namespace_node *Scope)
+{
+    PDEVICE_OBJECT Bus;
+
+    ExAcquireFastMutex(&Fdo->ChildLock);
+    Bus = UacpiNtBusForScope(Fdo, Scope);
+    if (Bus)
+        ObReferenceObject(Bus);
+    ExReleaseFastMutex(&Fdo->ChildLock);
+
+    if (Bus)
+    {
+        IoInvalidateDeviceRelations(Bus, BusRelations);
+        ObDereferenceObject(Bus);
+    }
+}
+
 /**
  * @brief Asks PnP to enumerate again every bus that holds a device back, now that one more provider started.
  */
@@ -287,9 +358,8 @@ UacpiNtReleaseDependents(
 {
     PDEVICE_OBJECT Buses[UACPINT_MAX_DEPENDS];
     PDEVICE_OBJECT Bus;
-    PUACPINT_PDO Pdo, Parent;
-    PUACPINT_FLT Filter;
-    PLIST_ENTRY Entry, Inner;
+    PUACPINT_PDO Pdo;
+    PLIST_ENTRY Entry;
     ULONG Count = 0, Index;
 
     ExAcquireFastMutex(&Fdo->ChildLock);
@@ -300,32 +370,7 @@ UacpiNtReleaseDependents(
         if (!Pdo->HeldBack)
             continue;
 
-        Bus = NULL;
-        if (UacpiNtIsRootScope(Pdo->ScopeNode))
-        {
-            Bus = Fdo->PhysicalDeviceObject;
-        }
-        else
-        {
-            for (Inner = Fdo->ChildList.Flink; Inner != &Fdo->ChildList; Inner = Inner->Flink)
-            {
-                Parent = CONTAINING_RECORD(Inner, UACPINT_PDO, Link);
-                if (Parent->Node == Pdo->ScopeNode)
-                {
-                    Bus = Parent->Shared.Self;
-                    break;
-                }
-            }
-
-            /* A child of a PCI device is enumerated through the filter over its PDO */
-            for (Inner = Fdo->FilterList.Flink; !Bus && Inner != &Fdo->FilterList; Inner = Inner->Flink)
-            {
-                Filter = CONTAINING_RECORD(Inner, UACPINT_FLT, Link);
-                if (Filter->Node == Pdo->ScopeNode)
-                    Bus = Filter->ForeignPdo;
-            }
-        }
-
+        Bus = UacpiNtBusForScope(Fdo, Pdo->ScopeNode);
         for (Index = 0; Bus && Index < Count; Index++)
         {
             if (Buses[Index] == Bus)
