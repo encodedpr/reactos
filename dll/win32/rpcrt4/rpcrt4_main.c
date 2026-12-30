@@ -312,6 +312,10 @@ RPC_STATUS WINAPI UuidCreateNil(UUID *Uuid)
   return RPC_S_OK;
 }
 
+#ifdef __REACTOS__
+static RPC_STATUS RPC_UuidFromKernel(UUID *uuid);
+#endif
+
 /*************************************************************************
  *           UuidCreate   [RPCRT4.@]
  *
@@ -329,7 +333,12 @@ RPC_STATUS WINAPI UuidCreateNil(UUID *Uuid)
  */
 RPC_STATUS WINAPI UuidCreate(UUID *Uuid)
 {
+#ifdef __REACTOS__
+    if (!RtlGenRandom(Uuid, sizeof(*Uuid)))
+        return RPC_UuidFromKernel(Uuid);
+#else
     RtlGenRandom(Uuid, sizeof(*Uuid));
+#endif
     /* Clear the version bits and set the version (4) */
     Uuid->Data3 &= 0x0fff;
     Uuid->Data3 |= (4 << 12);
@@ -365,6 +374,52 @@ static void RPC_UuidGetSystemTime(ULONGLONG *time)
 
 /* Assume that a hardware address is at least 6 bytes long */
 #define ADDRESS_BYTES_NEEDED 6
+
+#ifdef __REACTOS__
+/* A version 1 identifier can keep RPC working without a source of random bytes.
+ * NtAllocateUuids reserves a range of timestamps across all processes. */
+static RPC_STATUS RPC_UuidFromKernel(UUID *uuid)
+{
+    static ULARGE_INTEGER next;
+    static ULONG remaining, sequence;
+    static BYTE node[ADDRESS_BYTES_NEEDED];
+    NTSTATUS status;
+    RPC_STATUS result;
+    ULONGLONG time;
+
+    EnterCriticalSection(&uuid_cs);
+    if (!remaining)
+    {
+        unsigned int retries = 10;
+        for (;;)
+        {
+            status = NtAllocateUuids(&next, &remaining, &sequence, node);
+            if (status != STATUS_RETRY || !retries--) break;
+            Sleep(1);
+        }
+        if (status || !remaining)
+        {
+            remaining = 0;
+            LeaveCriticalSection(&uuid_cs);
+            return status ? RtlNtStatusToDosError(status) : RPC_S_UUID_NO_ADDRESS;
+        }
+    }
+
+    time = next.QuadPart++ + TICKS_15_OCT_1582_TO_1601;
+    --remaining;
+    uuid->Data1 = (ULONG)time;
+    uuid->Data2 = (USHORT)(time >> 32);
+    uuid->Data3 = (USHORT)(((time >> 48) & 0x0fff) | 0x1000);
+    uuid->Data4[0] = ((sequence >> 8) & 0x3f) | 0x80;
+    uuid->Data4[1] = (BYTE)sequence;
+    memcpy(uuid->Data4 + 2, node, sizeof(node));
+    /* NtSetUuidSeed marks a locally generated node with the high bit. */
+    result = (node[0] & 0x80) ? RPC_S_UUID_LOCAL_ONLY : RPC_S_OK;
+    if (result == RPC_S_UUID_LOCAL_ONLY) uuid->Data4[2] |= 1;
+    LeaveCriticalSection(&uuid_cs);
+    return result;
+}
+#endif
 
 static RPC_STATUS RPC_UuidGetNodeAddress(BYTE *address)
 {
