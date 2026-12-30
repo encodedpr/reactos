@@ -21,7 +21,7 @@ set_source_files_properties(../secur32/wine/util.c PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../secur32;${REACTOS_SOURCE_DIR}/sdk/include/reactos/subsys")
 set_module_type(msv1_0 win32dll UNICODE ENTRYPOINT 0)
 target_link_libraries(msv1_0 wine ${PSEH_LIB})
-add_delay_importlibs(msv1_0 samsrv lsasrv)
+add_delay_importlibs(msv1_0 samsrv lsasrv secur32)
 add_importlibs(msv1_0 advapi32 kernel32 ntdll)
 add_dependencies(msv1_0 psdk)
 add_pch(msv1_0 precomp.h SOURCE)

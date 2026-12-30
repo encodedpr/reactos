@@ -41,3 +41,12 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
 
 NTSTATUS
 NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In);
+
+NTSTATUS
+NtlmLocalAuthenticate(PNTLM_EXCHANGE Client, PNTLM_EXCHANGE Server, PSecBuffer Out);
+
+NTSTATUS
+NtlmLocalAccept(PNTLM_EXCHANGE Server, PSecBuffer In);
+
+NTSTATUS
+NtlmValidateNetwork(PLSA_SAM_PWD_DATA Data, PSAMPR_USER_INFO_BUFFER Account);

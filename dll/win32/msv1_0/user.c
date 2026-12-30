@@ -6,6 +6,7 @@
  */
 
 #include "precomp.h"
+#include <wincrypt.h>
 #include "ntlm/context.h"
 
 #include "wine/debug.h"
@@ -18,14 +19,13 @@ SpInstanceInit(
     _In_ PSECPKG_DLL_FUNCTIONS FunctionTable,
     _Out_opt_ PVOID *UserFunctions)
 {
-    if (Version != SECPKG_INTERFACE_VERSION || !FunctionTable)
+    if (Version != SECPKG_INTERFACE_VERSION || !FunctionTable ||
+        !FunctionTable->AllocateHeap || !FunctionTable->FreeHeap)
         return STATUS_INVALID_PARAMETER;
 
-    /* Keep the user dispatch separate even when the same process hosts both tables. */
-    UsrFunctions = FunctionTable;
     if (UserFunctions)
         *UserFunctions = NULL;
-    return STATUS_SUCCESS;
+    return NtlmInitializeUserContexts(FunctionTable);
 }
 
 NTSTATUS
@@ -38,7 +38,7 @@ UsrSpMakeSignature(
 {
     if (QualityOfProtection)
         return SEC_E_QOP_NOT_SUPPORTED;
-    return NtlmMessage(ContextHandle, FALSE, FALSE, MessageBuffers);
+    return NtlmUserMessage(ContextHandle, FALSE, FALSE, MessageBuffers);
 }
 
 NTSTATUS
@@ -49,7 +49,7 @@ UsrSpVerifySignature(
     _In_ ULONG MessageSeqNo,
     _In_ PULONG pfQOP)
 {
-    NTSTATUS Status = NtlmMessage(phContext, TRUE, FALSE, pMessage);
+    NTSTATUS Status = NtlmUserMessage(phContext, TRUE, FALSE, pMessage);
 
     if (NT_SUCCESS(Status) && pfQOP)
         *pfQOP = 0;
@@ -66,7 +66,7 @@ UsrSpSealMessage(
 {
     if (QualityOfProtection)
         return SEC_E_QOP_NOT_SUPPORTED;
-    return NtlmMessage(ContextHandle, FALSE, TRUE, MessageBuffers);
+    return NtlmUserMessage(ContextHandle, FALSE, TRUE, MessageBuffers);
 }
 
 NTSTATUS
@@ -77,11 +77,8 @@ UsrSpUnsealMessage(
     _In_ ULONG MessageSequenceNumber,
     _In_ PULONG QualityOfProtection)
 {
-    NTSTATUS Status = NtlmMessage(ContextHandle, TRUE, TRUE, MessageBuffers);
-
-    if (NT_SUCCESS(Status) && QualityOfProtection)
-        *QualityOfProtection = 0;
-    return Status;
+    /* NTLM leaves the optional QOP output untouched on Windows 5.2. */
+    return NtlmUserMessage(ContextHandle, TRUE, TRUE, MessageBuffers);
 }
 
 NTSTATUS
@@ -104,6 +101,34 @@ UsrSpQueryContextAttributes(
 {
     if (ContextAttribute == SECPKG_ATTR_SIZES)
         return NtlmContextSizes(ContextHandle, Buffer);
+    if (ContextAttribute == SECPKG_ATTR_SESSION_KEY)
+        return NtlmUserSessionKey(ContextHandle, Buffer);
+    if (ContextAttribute == SECPKG_ATTR_KEY_INFO && Buffer)
+    {
+        PSecPkgContext_KeyInfoW Info = Buffer;
+        NTSTATUS Status = NtlmValidateMappedContext(ContextHandle);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        /* Only 128-bit extended session security can reach this point.
+         * Names and legacy algorithm ID match Wine's MSV1_0 key info. */
+        Info->sSignatureAlgorithmName = UsrFunctions->AllocateHeap(sizeof(L"HMAC-MD5"));
+        if (!Info->sSignatureAlgorithmName)
+            return SEC_E_INSUFFICIENT_MEMORY;
+        Info->sEncryptAlgorithmName = UsrFunctions->AllocateHeap(sizeof(L"RSADSI RC4"));
+        if (!Info->sEncryptAlgorithmName)
+        {
+            UsrFunctions->FreeHeap(Info->sSignatureAlgorithmName);
+            Info->sSignatureAlgorithmName = NULL;
+            return SEC_E_INSUFFICIENT_MEMORY;
+        }
+        RtlCopyMemory(Info->sSignatureAlgorithmName, L"HMAC-MD5", sizeof(L"HMAC-MD5"));
+        RtlCopyMemory(Info->sEncryptAlgorithmName, L"RSADSI RC4", sizeof(L"RSADSI RC4"));
+        Info->KeySize = 128;
+        Info->SignatureAlgorithm = 0xffffff76;
+        Info->EncryptAlgorithm = CALG_RC4;
+        return STATUS_SUCCESS;
+    }
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
@@ -115,16 +140,6 @@ UsrSpCompleteAuthToken(
 {
     TRACE("UsrSpCompleteAuthToken(0x%p 0x%p)\n",
           ContextHandle, InputBuffer);
-    return STATUS_NOT_IMPLEMENTED;
-}
-
-NTSTATUS
-NTAPI
-UsrSpDeleteUserModeContext(
-    _In_ LSA_SEC_HANDLE ContextHandle)
-{
-    TRACE("UsrSpDeleteUserModeContext(0x%p)\n",
-          ContextHandle);
     return STATUS_NOT_IMPLEMENTED;
 }
 

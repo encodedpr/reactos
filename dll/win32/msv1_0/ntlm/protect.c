@@ -66,6 +66,7 @@ NtlmInitializeProtection(
 
     InitializeDirection(&State->Send, Key, !Server);
     InitializeDirection(&State->Receive, Key, Server);
+    RtlCopyMemory(State->SessionKey, Key, sizeof(State->SessionKey));
     State->Flags = Flags;
     return STATUS_SUCCESS;
 }
@@ -122,7 +123,12 @@ ValidateMessage(PSecBufferDesc Message, PSecBuffer *Token)
         /* A later write must never change bytes that were checked as another buffer. */
         for (j = 0; j < i; ++j)
         {
-            if (Overlap(Buffer, &Message->pBuffers[j]))
+            PSecBuffer Previous = &Message->pBuffers[j];
+            /* The same read-only header may occur twice in the checksum. */
+            if ((Buffer->BufferType & (SECBUFFER_READONLY | SECBUFFER_READONLY_WITH_CHECKSUM)) &&
+                (Previous->BufferType & (SECBUFFER_READONLY | SECBUFFER_READONLY_WITH_CHECKSUM)))
+                continue;
+            if (Overlap(Buffer, Previous))
                 return SEC_E_INVALID_TOKEN;
         }
     }

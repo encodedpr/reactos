@@ -224,11 +224,11 @@ BuildLm20LogonProfileBuffer(
     _Out_ PULONG ProfileBufferLength)
 {
     PMSV1_0_LM20_LOGON_PROFILE LocalBuffer;
-    NTLM_CLIENT_BUFFER Buffer;
+    NTLM_CLIENT_BUFFER Buffer = {0};
     PBYTE PtrOffset;
     ULONG BufferLength;
     NTSTATUS Status = STATUS_SUCCESS;
-    UNICODE_STRING ComputerNameUCS;
+    UNICODE_STRING ComputerNameUCS = {0};
 
     *ProfileBuffer = NULL;
     *ProfileBufferLength = 0;
@@ -291,9 +291,11 @@ BuildLm20LogonProfileBuffer(
                                TRUE))
     {
         ERR("NtlmStructWriteUCS failed.\n");
-        Status = ERROR_INTERNAL_ERROR;
+        Status = STATUS_INTERNAL_ERROR;
         goto done;
     }
+    /* The client receives its own mapping of the variable-length profile. */
+    LocalBuffer->LogonServer.Buffer = (PWSTR)((PBYTE)Buffer.ClientBaseAddress + sizeof(*LocalBuffer));
     /* not supported */
     RtlInitUnicodeString(&LocalBuffer->UserParameters, NULL);
     /* Build user flags */
@@ -313,6 +315,8 @@ BuildLm20LogonProfileBuffer(
     *ProfileBufferLength = BufferLength;
 done:
     /* On success Buffer.ClientBaseAddress will not be free */
+    if (Buffer.LocalBuffer && Buffer.LocalBuffer != Buffer.ClientBaseAddress)
+        RtlSecureZeroMemory(Buffer.LocalBuffer, BufferLength);
     NtlmFreeClientBuffer(ClientRequest, !NT_SUCCESS(Status), &Buffer);
     NtlmUStrFree(&ComputerNameUCS);
     return Status;
@@ -1468,6 +1472,33 @@ LsaApLogonTerminated(
  */
 static
 NTSTATUS
+MsvpInSubmitBuffer(const VOID *Base, ULONG Size, const VOID *Field, USHORT Length)
+{
+    ULONG_PTR Offset = (ULONG_PTR)Field - (ULONG_PTR)Base;
+
+    if (!Length)
+        return STATUS_SUCCESS;
+    if (!Base || !Field || Offset < sizeof(MSV1_0_LM20_LOGON) ||
+        Offset > Size || Length > Size - Offset)
+        return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN
+MsvpFixupNetworkName(PUNICODE_STRING Name, ULONG_PTR Offset)
+{
+    USHORT i;
+
+    if (!NtlmFixupAndValidateUStr(Name, Offset) ||
+        ((ULONG_PTR)Name->Buffer & (sizeof(WCHAR) - 1)))
+        return FALSE;
+    for (i = 0; i < Name->Length / sizeof(WCHAR); i++)
+        if (!Name->Buffer[i])
+            return FALSE;
+    return TRUE;
+}
+
+static NTSTATUS
 LsaApLogonUserEx2_Network(
     _In_ PLSA_CLIENT_REQUEST ClientRequest,
     _In_ PVOID ProtocolSubmitBuffer,
@@ -1502,17 +1533,44 @@ LsaApLogonUserEx2_Network(
         return STATUS_INVALID_PARAMETER;
     }
 
+    /* Counted strings are absolute client addresses until they have been checked
+     * against the single buffer copied by LSA. */
+    if ((LogonInfo->MessageType != MsV1_0Lm20Logon &&
+         LogonInfo->MessageType != MsV1_0NetworkLogon) ||
+        (LogonInfo->ParameterControl & ~MSV1_0_RETURN_PROFILE_PATH) ||
+        !LogonInfo->UserName.Length ||
+        ((LogonInfo->UserName.Length | LogonInfo->LogonDomainName.Length |
+          LogonInfo->Workstation.Length) & 1))
+        return STATUS_INVALID_PARAMETER;
+
+#define CHECK_SUBMIT_FIELD(Field) \
+    if (!NT_SUCCESS(MsvpInSubmitBuffer(ClientBufferBase, SubmitBufferSize, \
+                                       LogonInfo->Field.Buffer, LogonInfo->Field.Length))) \
+        return STATUS_INVALID_PARAMETER
+    CHECK_SUBMIT_FIELD(LogonDomainName);
+    CHECK_SUBMIT_FIELD(UserName);
+    CHECK_SUBMIT_FIELD(Workstation);
+    CHECK_SUBMIT_FIELD(CaseSensitiveChallengeResponse);
+    CHECK_SUBMIT_FIELD(CaseInsensitiveChallengeResponse);
+#undef CHECK_SUBMIT_FIELD
+
     /* Fix-up pointers in the authentication info */
     PtrOffset = (ULONG_PTR)ProtocolSubmitBuffer - (ULONG_PTR)ClientBufferBase;
 
-    if ((!NtlmFixupAndValidateUStr(&LogonInfo->LogonDomainName, PtrOffset)) ||
-        (!NtlmFixupAndValidateUStr(&LogonInfo->UserName, PtrOffset)) ||
-        (!NtlmFixupAndValidateUStr(&LogonInfo->Workstation, PtrOffset)) ||
+    if ((!MsvpFixupNetworkName(&LogonInfo->LogonDomainName, PtrOffset)) ||
+        (!MsvpFixupNetworkName(&LogonInfo->UserName, PtrOffset)) ||
+        (!MsvpFixupNetworkName(&LogonInfo->Workstation, PtrOffset)) ||
         (!NtlmFixupAStr(&LogonInfo->CaseSensitiveChallengeResponse, PtrOffset)) ||
         (!NtlmFixupAStr(&LogonInfo->CaseInsensitiveChallengeResponse, PtrOffset)))
     {
         return STATUS_INVALID_PARAMETER;
     }
+
+    /* This package validates local accounts only. Never use the service
+     * account special cases or silently reinterpret a foreign domain. */
+    if (LogonInfo->LogonDomainName.Length &&
+        !RtlEqualUnicodeString(&LogonInfo->LogonDomainName, ComputerName, TRUE))
+        return STATUS_LOGON_FAILURE;
 
     LogonPwdData->IsNetwork = TRUE;
     LogonPwdData->LogonInfo = LogonInfo;
@@ -1721,7 +1779,6 @@ LsaApLogonUserEx2(IN PLSA_CLIENT_REQUEST ClientRequest,
 
         TRACE("Domain: %wZ\n", &LogonInfo->LogonDomainName);
         TRACE("User: %wZ\n", &LogonInfo->UserName);
-        TRACE("Password: %wZ\n", &LogonInfo->Password);
 
         // TODO: If LogonType == Service, do some extra work using LogonInfo->Password.
     }
@@ -1752,18 +1809,22 @@ LsaApLogonUserEx2(IN PLSA_CLIENT_REQUEST ClientRequest,
     }
     // TODO: Add other LogonType validity checks.
 
-    Status = SamValidateUser(LogonType,
-                             LogonUserName,
-                             LogonDomain,
-                             &LogonPwdData,
-                             &ComputerName,
-                             &SpecialAccount,
-                             &AccountDomainSid,
-                             &UserHandle,
-                             &UserInfo,
-                             SubStatus);
-    if (!NT_SUCCESS(Status))
-        goto done;
+    /* Network logons were already checked while constructing their profile. */
+    if (LogonType != Network)
+    {
+        Status = SamValidateUser(LogonType,
+                                 LogonUserName,
+                                 LogonDomain,
+                                 &LogonPwdData,
+                                 &ComputerName,
+                                 &SpecialAccount,
+                                 &AccountDomainSid,
+                                 &UserHandle,
+                                 &UserInfo,
+                                 SubStatus);
+        if (!NT_SUCCESS(Status))
+            goto done;
+    }
 
     /* Return logon information */
 
@@ -1956,6 +2017,7 @@ done:
         Status = STATUS_LOGON_FAILURE;
     }
 
+    RtlSecureZeroMemory(&LogonPwdData, sizeof(LogonPwdData));
     TRACE("LsaApLogonUserEx2 done (Status 0x%08lx, SubStatus 0x%08lx)\n", Status, *SubStatus);
 
     return Status;

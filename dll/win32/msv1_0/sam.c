@@ -6,6 +6,7 @@
  */
 
 #include "precomp.h"
+#include "ntlm/exchange.h"
 
 #include "wine/debug.h"
 WINE_DEFAULT_DEBUG_CHANNEL(msv1_0_sam);
@@ -331,7 +332,14 @@ SamValidateNormalUser(
     TRACE("UserName: %wZ\n", &UserInfo->All.UserName);
 
     /* Check the password */
-    if ((UserInfo->All.UserAccountControl & USER_PASSWORD_NOT_REQUIRED) == 0)
+    if (PwdData->IsNetwork)
+    {
+        /* Never apply the password-optional shortcut to a network logon. */
+        Status = NtlmValidateNetwork(PwdData, UserInfo);
+        if (!NT_SUCCESS(Status))
+            goto done;
+    }
+    else if ((UserInfo->All.UserAccountControl & USER_PASSWORD_NOT_REQUIRED) == 0)
     {
         Status = MsvpCheckPassword(PwdData, UserInfo);
         if (!NT_SUCCESS(Status))
@@ -342,7 +350,7 @@ SamValidateNormalUser(
     }
 
     /* Check account restrictions for non-administrator accounts */
-    if (RelativeIds.Element[0] != DOMAIN_USER_RID_ADMIN)
+    if (PwdData->IsNetwork || RelativeIds.Element[0] != DOMAIN_USER_RID_ADMIN)
     {
         /* Check if the account has been disabled */
         if (UserInfo->All.UserAccountControl & USER_ACCOUNT_DISABLED)
