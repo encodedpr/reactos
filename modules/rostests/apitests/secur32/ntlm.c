@@ -159,6 +159,7 @@ typedef enum
     OpeningOnly,
     ExplicitPair,
     NamedTarget,
+    WrongTarget,
     ChangedTarget,
     LocalDefault,
     MissingAccount
@@ -170,6 +171,8 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
 {
     const ULONG ClientFlags = ISC_REQ_CONNECTION | ISC_REQ_INTEGRITY | ISC_REQ_CONFIDENTIALITY;
     const ULONG ServerFlags = ASC_REQ_CONNECTION | ASC_REQ_INTEGRITY | ASC_REQ_CONFIDENTIALITY;
+    WCHAR Target[5 + MAX_COMPUTERNAME_LENGTH + 1] = L"HOST/";
+    DWORD TargetSize = ARRAYSIZE(Target) - 5;
     CredHandle Outbound, Inbound;
     CtxtHandle Client, Server;
     SecBuffer ClientToken = {MaxToken, SECBUFFER_TOKEN, NULL};
@@ -212,9 +215,15 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
     ok_hex(Status, SEC_E_OK);
     if (Status != SEC_E_OK)
         goto FreeOutbound;
+    if (Mode == NamedTarget && !GetComputerNameW(Target + 5, &TargetSize))
+    {
+        ok(0, "Cannot query the local computer name\n");
+        goto FreeInbound;
+    }
     Status = Table->InitializeSecurityContextW(&Outbound, NULL,
                                                 Mode == ChangedTarget ? L"HOST/first.invalid" :
-                                                Mode == NamedTarget ? L"service/localhost" : NULL,
+                                                Mode == WrongTarget ? L"HOST/wrong.invalid" :
+                                                Mode == NamedTarget ? Target : NULL,
                                                 Mode == OpeningOnly ? 0 : ClientFlags, 0,
                                                 SECURITY_NATIVE_DREP, NULL, 0, &Client,
                                                 &ToServer, &Attributes, &Expiry);
@@ -250,10 +259,11 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
     Status = Table->InitializeSecurityContextW(&Outbound, &Client, NULL, ClientFlags, 0,
                                                 SECURITY_NATIVE_DREP, &ToClient, 0, &Client,
                                                 &ToServer, &Attributes, &Expiry);
-    if (Mode == NamedTarget)
+    if (Mode == WrongTarget)
     {
-        /* Omitting the original target must not discard a required binding. */
-        ok_hex(Status, SEC_E_UNSUPPORTED_FUNCTION);
+        /* The original target is still binding on a NULL continuation. */
+        ok_hex(Status, SEC_E_WRONG_PRINCIPAL);
+        ok_int(ClientToken.cbBuffer, 0);
         goto DeleteServer;
     }
     ok_hex(Status, SEC_E_OK);
@@ -702,6 +712,7 @@ START_TEST(ntlm)
             TestExchange(Table, &Identity, Info->cbMaxToken, ExplicitPair);
             TestExtended(Module, Table, &Identity);
             TestExchange(Table, &Identity, Info->cbMaxToken, NamedTarget);
+            TestExchange(Table, &Identity, Info->cbMaxToken, WrongTarget);
             TestExchange(Table, NULL, Info->cbMaxToken, ChangedTarget);
             trace("Local NTLM default pair\n");
             TestExchange(Table, NULL, Info->cbMaxToken, LocalDefault);
