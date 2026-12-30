@@ -25,6 +25,61 @@
 #include <wine/debug.h>
 WINE_DEFAULT_DEBUG_CHANNEL(secur32);
 
+#ifdef __REACTOS__
+/* Negotiate can acquire a credential even when no installed provider is
+ * eligible. Defer that error to context selection without retaining secrets. */
+static const char no_provider;
+
+static BOOL nego_no_provider(PCredHandle cred)
+{
+    return cred && !cred->dwLower && cred->dwUpper == (ULONG_PTR)&no_provider;
+}
+
+static BOOL nego_allows_ntlm(const SEC_WINNT_AUTH_IDENTITY_EXW *id)
+{
+    const SEC_WINNT_AUTH_IDENTITY_EXA *ansi = (const SEC_WINNT_AUTH_IDENTITY_EXA *)id;
+    BOOL wide = id->Flags == SEC_WINNT_AUTH_IDENTITY_UNICODE;
+    BOOL included = FALSE, restricted = FALSE;
+    ULONG i, start, len = id->PackageListLength;
+
+    if (!len)
+        return TRUE;
+    if (!id->PackageList || len > 0xffff)
+        return FALSE;
+    if (!(wide ? id->PackageList[len - 1] : ansi->PackageList[len - 1]))
+        --len;
+    for (i = 0; i < len; ++i)
+    {
+        BOOL exclude = (wide ? id->PackageList[i] : ansi->PackageList[i]) == '!';
+        if (exclude)
+            ++i;
+        else
+            restricted = TRUE;
+        start = i;
+        while (i < len)
+        {
+            WCHAR ch = wide ? id->PackageList[i] : ansi->PackageList[i];
+            if (ch == ',')
+                break;
+            if (ch <= ' ' || ch == '!')
+                return FALSE;
+            ++i;
+        }
+        if (start == i || i + 1 == len)
+            return FALSE;
+        if (i - start == 4 &&
+            !(wide ? _wcsnicmp(id->PackageList + start, L"NTLM", 4) :
+                     _strnicmp((const char *)ansi->PackageList + start, "NTLM", 4)))
+        {
+            if (exclude)
+                return FALSE;
+            included = TRUE;
+        }
+    }
+    return len && (!restricted || included);
+}
+#endif
+
 /***********************************************************************
  *              QueryCredentialsAttributesA
  */
@@ -60,6 +115,33 @@ static SECURITY_STATUS SEC_ENTRY nego_AcquireCredentialsHandleW(
           debugstr_w(pszPrincipal), debugstr_w(pszPackage), fCredentialUse,
           pLogonID, pAuthData, pGetKeyFn, pGetKeyArgument, phCredential, ptsExpiry);
 
+#ifdef __REACTOS__
+    if (pAuthData && ((SEC_WINNT_AUTH_IDENTITY_EXW *)pAuthData)->Version ==
+                     SEC_WINNT_AUTH_IDENTITY_VERSION)
+    {
+        const SEC_WINNT_AUTH_IDENTITY_EXW *id = pAuthData;
+
+        if (id->Flags != SEC_WINNT_AUTH_IDENTITY_ANSI &&
+            id->Flags != SEC_WINNT_AUTH_IDENTITY_UNICODE)
+            return SEC_E_INVALID_TOKEN;
+        if (!nego_allows_ntlm(id))
+        {
+            if (!phCredential)
+                return SEC_E_INVALID_HANDLE;
+            if (pszPrincipal || pLogonID || pGetKeyFn || pGetKeyArgument ||
+                !fCredentialUse || (fCredentialUse & ~SECPKG_CRED_BOTH))
+                return SEC_E_UNSUPPORTED_FUNCTION;
+            phCredential->dwLower = 0;
+            phCredential->dwUpper = (ULONG_PTR)&no_provider;
+            if (ptsExpiry)
+            {
+                ptsExpiry->HighPart = MAXLONG;
+                ptsExpiry->LowPart = 0xffffffff;
+            }
+            return SEC_E_OK;
+        }
+    }
+#endif
     FIXME("forwarding to NTLM\n");
     ret = ntlm_AcquireCredentialsHandleW( pszPrincipal, ntlmW, fCredentialUse,
                                           pLogonID, pAuthData, pGetKeyFn, pGetKeyArgument,
@@ -90,6 +172,16 @@ static SECURITY_STATUS SEC_ENTRY nego_AcquireCredentialsHandleA(
           debugstr_a(pszPrincipal), debugstr_a(pszPackage), fCredentialUse,
           pLogonID, pAuthData, pGetKeyFn, pGetKeyArgument, phCredential, ptsExpiry);
 
+#ifdef __REACTOS__
+    if (pAuthData && ((SEC_WINNT_AUTH_IDENTITY_EXA *)pAuthData)->Version ==
+                     SEC_WINNT_AUTH_IDENTITY_VERSION)
+    {
+        if (pszPrincipal)
+            return SEC_E_UNSUPPORTED_FUNCTION;
+        return nego_AcquireCredentialsHandleW(NULL, NULL, fCredentialUse, pLogonID, pAuthData,
+                                               pGetKeyFn, pGetKeyArgument, phCredential, ptsExpiry);
+    }
+#endif
     if (pszPackage)
     {
         int package_len = MultiByteToWideChar( CP_ACP, 0, pszPackage, -1, NULL, 0 );
@@ -172,6 +264,10 @@ static SECURITY_STATUS SEC_ENTRY nego_InitializeSecurityContextW(
           Reserved1, TargetDataRep, pInput, Reserved1, phNewContext, pOutput,
           pfContextAttr, ptsExpiry);
 
+#ifdef __REACTOS__
+    if (nego_no_provider(phCredential))
+        return SEC_E_SECPKG_NOT_FOUND;
+#endif
     return ntlm_InitializeSecurityContextW( phCredential, phContext, pszTargetName,
                                             fContextReq, Reserved1, TargetDataRep,
                                             pInput, Reserved2, phNewContext,
@@ -221,6 +317,10 @@ static SECURITY_STATUS SEC_ENTRY nego_AcceptSecurityContext(
           pInput, fContextReq, TargetDataRep, phNewContext, pOutput, pfContextAttr,
           ptsExpiry);
 
+#ifdef __REACTOS__
+    if (nego_no_provider(phCredential))
+        return SEC_E_SECPKG_NOT_FOUND;
+#endif
     return ntlm_AcceptSecurityContext( phCredential, phContext, pInput,
                                        fContextReq, TargetDataRep, phNewContext,
                                        pOutput, pfContextAttr, ptsExpiry );
@@ -295,6 +395,7 @@ static SECURITY_STATUS SEC_ENTRY nego_QueryContextAttributesW(
         sizes->cbBlockSize       = 0;
         return SEC_E_OK;
     }
+#ifndef __REACTOS__
     case SECPKG_ATTR_NEGOTIATION_INFO:
     {
         SecPkgContext_NegotiationInfoW *info = (SecPkgContext_NegotiationInfoW *)pBuffer;
@@ -302,6 +403,7 @@ static SECURITY_STATUS SEC_ENTRY nego_QueryContextAttributesW(
         info->NegotiationState = SECPKG_NEGOTIATION_COMPLETE;
         return SEC_E_OK;
     }
+#endif
     default:
         return ntlm_QueryContextAttributesW( phContext, ulAttribute, pBuffer );
     }
@@ -326,6 +428,7 @@ static SECURITY_STATUS SEC_ENTRY nego_QueryContextAttributesA(PCtxtHandle phCont
         sizes->cbBlockSize       = 0;
         return SEC_E_OK;
     }
+#ifndef __REACTOS__
     case SECPKG_ATTR_NEGOTIATION_INFO:
     {
         SecPkgContext_NegotiationInfoA *info = (SecPkgContext_NegotiationInfoA *)pBuffer;
@@ -333,6 +436,7 @@ static SECURITY_STATUS SEC_ENTRY nego_QueryContextAttributesA(PCtxtHandle phCont
         info->NegotiationState = SECPKG_NEGOTIATION_COMPLETE;
         return SEC_E_OK;
     }
+#endif
     default:
         return ntlm_QueryContextAttributesA( phContext, ulAttribute, pBuffer );
     }
@@ -405,6 +509,10 @@ static SECURITY_STATUS SEC_ENTRY nego_FreeCredentialsHandle(PCredHandle phCreden
 {
     TRACE("%p\n", phCredential);
 
+#ifdef __REACTOS__
+    if (nego_no_provider(phCredential))
+        return SEC_E_OK;
+#endif
     return ntlm_FreeCredentialsHandle( phCredential );
 }
 

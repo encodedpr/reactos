@@ -126,7 +126,8 @@ ntlm_AcquireCredentialsHandleW(SEC_WCHAR *Principal, SEC_WCHAR *Package, ULONG U
                                PLUID Logon, PVOID Data, SEC_GET_KEY_FN KeyFn, PVOID Arg,
                                PCredHandle Handle, PTimeStamp Expiry)
 {
-    SEC_WINNT_AUTH_IDENTITY_A *Ansi = Data;
+    const SEC_WINNT_AUTH_IDENTITY_EXA *Extended = Data;
+    SEC_WINNT_AUTH_IDENTITY_A *Ansi;
     SEC_WINNT_AUTH_IDENTITY_W Wide = {0};
     TimeStamp Temp;
     LSA_SEC_HANDLE Id;
@@ -138,6 +139,19 @@ ntlm_AcquireCredentialsHandleW(SEC_WCHAR *Principal, SEC_WCHAR *Package, ULONG U
         return SEC_E_INVALID_HANDLE;
     if (Principal || KeyFn || Arg)
         return SEC_E_UNSUPPORTED_FUNCTION;
+    /* Wine's NTLM acquisition tests cover Length == 0 and sizeof(the base
+     * identity). Version selects the layout. PackageList is for Negotiate. */
+    if (Extended && Extended->Version == SEC_WINNT_AUTH_IDENTITY_VERSION)
+    {
+        C_ASSERT(FIELD_OFFSET(SEC_WINNT_AUTH_IDENTITY_EXA, Flags) ==
+                 FIELD_OFFSET(SEC_WINNT_AUTH_IDENTITY_EXA, User) +
+                 FIELD_OFFSET(SEC_WINNT_AUTH_IDENTITY_A, Flags));
+        C_ASSERT(FIELD_OFFSET(SEC_WINNT_AUTH_IDENTITY_EXW, Flags) ==
+                 FIELD_OFFSET(SEC_WINNT_AUTH_IDENTITY_EXW, User) +
+                 FIELD_OFFSET(SEC_WINNT_AUTH_IDENTITY_W, Flags));
+        Data = (PVOID)&Extended->User;
+    }
+    Ansi = Data;
     if (Ansi && Ansi->Flags == SEC_WINNT_AUTH_IDENTITY_ANSI)
     {
         Wide.Flags = SEC_WINNT_AUTH_IDENTITY_UNICODE;
@@ -225,23 +239,35 @@ QueryCredentialA(PCredHandle Handle, ULONG Attribute, PVOID Buffer)
 SECURITY_STATUS SEC_ENTRY
 ntlm_DeleteSecurityContext(PCtxtHandle Handle)
 {
-    return Lsa && Handle ? Lsa->DeleteContext(Handle->dwLower) : SEC_E_INVALID_HANDLE;
+    SECURITY_STATUS Status;
+
+    if (!Lsa || !User || !Handle)
+        return SEC_E_INVALID_HANDLE;
+    /* An opening context may be deleted before it is mapped. */
+    Status = User->DeleteUserModeContext(Handle->dwLower);
+    if (Status != SEC_E_OK && Status != SEC_E_INVALID_HANDLE)
+        return Status;
+    return Lsa->DeleteContext(Handle->dwLower);
 }
 
 static SECURITY_STATUS
-Dispatch(BOOLEAN Server, PCredHandle Cred, PCtxtHandle Old, ULONG Req, ULONG Rep,
+Dispatch(BOOLEAN Server, BOOLEAN Named, PCredHandle Cred, PCtxtHandle Old, ULONG Req, ULONG Rep,
          PSecBufferDesc Input, PCtxtHandle New, PSecBufferDesc Output,
          PULONG Attr, PTimeStamp Expiry)
 {
     LSA_SEC_HANDLE Credential = Cred ? Cred->dwLower : 0;
     LSA_SEC_HANDLE Context = Old ? Old->dwLower : 0, Id;
-    SecBuffer Data;
+    SecBuffer Data = {0};
     TimeStamp Temp;
-    BOOLEAN Mapped;
+    BOOLEAN Mapped = FALSE;
     SECURITY_STATUS Status;
 
-    if (!Lsa || !New || !Attr)
+    if (!Lsa || !User || !New || !Attr)
         return SEC_E_INVALID_HANDLE;
+    /* The opening token is target-independent. Keep a marker even if the caller
+     * omits the target on continuation, until MSV1_0 implements target binding. */
+    if (Old && (Old->dwUpper || Named))
+        return SEC_E_UNSUPPORTED_FUNCTION;
     if (Server)
         Status = Lsa->AcceptLsaModeContext(Credential, Context, Input, Req, Rep,
                                            &Id, Output, Attr, Expiry ? Expiry : &Temp,
@@ -250,10 +276,23 @@ Dispatch(BOOLEAN Server, PCredHandle Cred, PCtxtHandle Old, ULONG Req, ULONG Rep
         Status = Lsa->InitLsaModeContext(Credential, Context, NULL, Req, Rep, Input,
                                          &Id, Output, Attr, Expiry ? Expiry : &Temp,
                                          &Mapped, &Data);
+    if (Status == SEC_E_OK)
+    {
+        Status = Mapped ? User->InitUserModeContext(Id, &Data) : SEC_E_INTERNAL_ERROR;
+        /* An existing handle remains owned by the caller on a failed continuation. */
+        if (Status != SEC_E_OK && Id != Context)
+            Lsa->DeleteContext(Id);
+    }
+    if (Data.pvBuffer)
+    {
+        /* AllocateLsaHeap uses the process heap. Only the user copy survives. */
+        RtlSecureZeroMemory(Data.pvBuffer, Data.cbBuffer);
+        Release(Data.pvBuffer);
+    }
     if (Status == SEC_E_OK || Status == SEC_I_CONTINUE_NEEDED)
     {
         New->dwLower = Id;
-        New->dwUpper = 0;
+        New->dwUpper = Named;
     }
     return Status;
 }
@@ -264,9 +303,8 @@ ntlm_InitializeSecurityContextW(PCredHandle Cred, PCtxtHandle Old, SEC_WCHAR *Ta
                                 ULONG Reserved2, PCtxtHandle New, PSecBufferDesc Output,
                                 PULONG Attr, PTimeStamp Expiry)
 {
-    if (Target && *Target)
-        return SEC_E_UNSUPPORTED_FUNCTION;
-    return Dispatch(FALSE, Cred, Old, Req, Rep, Input, New, Output, Attr, Expiry);
+    return Dispatch(FALSE, Target && *Target, Cred, Old, Req, Rep, Input, New,
+                    Output, Attr, Expiry);
 }
 
 SECURITY_STATUS SEC_ENTRY
@@ -274,13 +312,13 @@ ntlm_AcceptSecurityContext(PCredHandle Cred, PCtxtHandle Old, PSecBufferDesc Inp
                            ULONG Req, ULONG Rep, PCtxtHandle New, PSecBufferDesc Output,
                            PULONG Attr, PTimeStamp Expiry)
 {
-    return Dispatch(TRUE, Cred, Old, Req, Rep, Input, New, Output, Attr, Expiry);
+    return Dispatch(TRUE, FALSE, Cred, Old, Req, Rep, Input, New, Output, Attr, Expiry);
 }
 
 SECURITY_STATUS SEC_ENTRY
 ntlm_QueryContextAttributesW(PCtxtHandle Context, ULONG Attribute, PVOID Buffer)
 {
-    if (Attribute == SECPKG_ATTR_NEGOTIATION_INFO && Buffer)
+    if ((Attribute == SECPKG_ATTR_NEGOTIATION_INFO || Attribute == SECPKG_ATTR_PACKAGE_INFO) && Buffer)
     {
         SecPkgContext_NegotiationInfoW *Info = Buffer;
         SecPkgContext_Sizes Sizes;
@@ -288,6 +326,8 @@ ntlm_QueryContextAttributesW(PCtxtHandle Context, ULONG Attribute, PVOID Buffer)
 
         if (Status != SEC_E_OK)
             return Status;
+        if (Attribute == SECPKG_ATTR_PACKAGE_INFO)
+            return QuerySecurityPackageInfoW(InfoW.Name, &((PSecPkgContext_PackageInfoW)Buffer)->PackageInfo);
         Info->NegotiationState = SECPKG_NEGOTIATION_COMPLETE;
         return QuerySecurityPackageInfoW(InfoW.Name, &Info->PackageInfo);
     }
@@ -295,10 +335,39 @@ ntlm_QueryContextAttributesW(PCtxtHandle Context, ULONG Attribute, PVOID Buffer)
         User->SpQueryContextAttributes(Context->dwLower, Attribute, Buffer) : SEC_E_INVALID_HANDLE;
 }
 
+static PSTR
+NtlmAsciiName(PWSTR Name)
+{
+    PSTR Result = (PSTR)Name;
+    ULONG i = 0;
+
+    do
+    {
+        Result[i] = (CHAR)Name[i];
+    } while (Result[i++]);
+    return Result;
+}
+
 SECURITY_STATUS SEC_ENTRY
 ntlm_QueryContextAttributesA(PCtxtHandle Context, ULONG Attribute, PVOID Buffer)
 {
-    if (Attribute == SECPKG_ATTR_NEGOTIATION_INFO && Buffer)
+    if (Attribute == SECPKG_ATTR_KEY_INFO && Buffer)
+    {
+        SecPkgContext_KeyInfoW Wide;
+        PSecPkgContext_KeyInfoA Info = Buffer;
+        SECURITY_STATUS Status = ntlm_QueryContextAttributesW(Context, Attribute, &Wide);
+        if (Status != SEC_E_OK)
+            return Status;
+
+        /* Both names are ASCII. Reuse the two caller-owned allocations. */
+        Info->sSignatureAlgorithmName = NtlmAsciiName(Wide.sSignatureAlgorithmName);
+        Info->sEncryptAlgorithmName = NtlmAsciiName(Wide.sEncryptAlgorithmName);
+        Info->KeySize = Wide.KeySize;
+        Info->SignatureAlgorithm = Wide.SignatureAlgorithm;
+        Info->EncryptAlgorithm = Wide.EncryptAlgorithm;
+        return SEC_E_OK;
+    }
+    if ((Attribute == SECPKG_ATTR_NEGOTIATION_INFO || Attribute == SECPKG_ATTR_PACKAGE_INFO) && Buffer)
     {
         SecPkgContext_NegotiationInfoA *Info = Buffer;
         SecPkgContext_Sizes Sizes;
@@ -306,6 +375,8 @@ ntlm_QueryContextAttributesA(PCtxtHandle Context, ULONG Attribute, PVOID Buffer)
 
         if (Status != SEC_E_OK)
             return Status;
+        if (Attribute == SECPKG_ATTR_PACKAGE_INFO)
+            return QuerySecurityPackageInfoA(InfoA.Name, &((PSecPkgContext_PackageInfoA)Buffer)->PackageInfo);
         Info->NegotiationState = SECPKG_NEGOTIATION_COMPLETE;
         return QuerySecurityPackageInfoA(InfoA.Name, &Info->PackageInfo);
     }
@@ -358,9 +429,8 @@ InitializeA(PCredHandle Cred, PCtxtHandle Old, SEC_CHAR *Target, ULONG Req, ULON
             ULONG Rep, PSecBufferDesc Input, ULONG Reserved2, PCtxtHandle New,
             PSecBufferDesc Output, PULONG Attr, PTimeStamp Expiry)
 {
-    if (Target && *Target)
-        return SEC_E_UNSUPPORTED_FUNCTION;
-    return Dispatch(FALSE, Cred, Old, Req, Rep, Input, New, Output, Attr, Expiry);
+    return Dispatch(FALSE, Target && *Target, Cred, Old, Req, Rep, Input, New,
+                    Output, Attr, Expiry);
 }
 
 static const SecurityFunctionTableA TableA =
@@ -443,6 +513,7 @@ SECUR32_initNTLMSP(VOID)
         !LsaTable->SpAcquireCredentialsHandle || !LsaTable->FreeCredentialsHandle ||
         !LsaTable->InitLsaModeContext || !LsaTable->AcceptLsaModeContext ||
         !LsaTable->DeleteContext || !UserTable->InstanceInit ||
+        !UserTable->InitUserModeContext || !UserTable->DeleteUserModeContext ||
         !UserTable->MakeSignature || !UserTable->VerifySignature || !UserTable->SealMessage ||
         !UserTable->UnsealMessage || !UserTable->SpQueryContextAttributes ||
         LsaTable->GetInfo(&InfoW) || LsaTable->Initialize(0, &Params, &Functions))
