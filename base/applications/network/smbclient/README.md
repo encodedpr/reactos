@@ -1,9 +1,18 @@
-# smbclient for ReactOS Router
+# smbclient for ReactOS
 
-Build with `ninja smbclient` in the Router i386 RosBE GCC build directory.
+Build with `ninja smbclient` in the i386 RosBE GCC build directory.
 The build produces `base/applications/network/smbclient/smbclient.exe`.
 It links the vendored libsmb2 library statically. The i386 GCC BootCD installs
 it in `%SystemRoot%\System32`, and LiveCD includes it in the same directory.
+
+## Credits
+
+Samuel Serapion contributed the smbclient shell, its NT1 and SMB2/3 backends,
+and the `smb2_test` integration. The SMB2/3 backend uses libsmb2 7.0.0 by
+Ronnie Sahlberg and contributors. See the [library notices](../../../../sdk/lib/3rdparty/libsmb2/COPYING)
+and the individual source headers for terms and additional credits.
+The library includes the RSA Data Security, Inc. MD4 Message-Digest Algorithm
+and Colin Plumb's MD5 implementation with changes by Ian Jackson.
 
 ## Interactive shell
 
@@ -111,7 +120,7 @@ NT1 requires direct TCP over IPv4, Unicode, extended security and signed
 NTLMv2 sessions. Files must be smaller than 4 GiB. Guest access (`-N`)
 is available only with SMB2/3.
 
-To omit SMB1 entirely, configure the Router build with
+To omit SMB1 entirely, configure the build with
 `-DSMBCLIENT_ENABLE_SMB1=OFF` and rebuild `smbclient`. The NT1 code uses
 private NTLMv2 and MD5 interfaces from libsmb2 7.0.0. Recheck these when
 updating the library. Samba-TNG 0.5-rc1 was a protocol reference only.

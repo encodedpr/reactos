@@ -3,6 +3,7 @@
  * LICENSE:     GPL-2.0-or-later
  * PURPOSE:     Single-session SMB file operations
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
+ * CONTRIBUTOR: Samuel Serapion (2026)
  */
 
 #pragma once

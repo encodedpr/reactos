@@ -3,6 +3,7 @@
  * LICENSE:     GPL-2.0-or-later
  * PURPOSE:     Exercise the libsmb2 client offline or on an isolated guest share
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
+ * CONTRIBUTOR: Samuel Serapion (2026)
  */
 
 #include <winsock2.h>

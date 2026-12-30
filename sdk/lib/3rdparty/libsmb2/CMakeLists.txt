@@ -1,3 +1,4 @@
+# ReactOS build integration for libsmb2 by Samuel Serapion, 2026-12-29.
 add_library(smb2 STATIC
     lib/aes.c
     lib/aes_reference.c

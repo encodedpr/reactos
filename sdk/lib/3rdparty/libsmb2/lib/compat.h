@@ -16,6 +16,8 @@
    along with this program; if not, see <http://www.gnu.org/licenses/>.
 */
 
+/* ReactOS adaptation by Samuel Serapion, 2026-12-29.
+ * Use the select-based poll implementation on NT 5.2. */
 #ifndef _COMPAT_H_
 #define _COMPAT_H_
 
