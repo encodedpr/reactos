@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Device power states, S to D capability map and wake arming
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -409,7 +410,55 @@ UacpiNtWakeInit(
     Wake->Name[sizeof(Name.text)] = ANSI_NULL;
 }
 
-/* Resolve the wake GPE from _PRW once, only the \_GPE index form is handled */
+/* _PRW[0] is a FADT index or a pair of a GPE block reference and a local index. */
+static
+BOOLEAN
+NTAPI
+UacpiNtResolveWakeGpe(
+    _Inout_ PUACPINT_WAKE Wake,
+    _In_ uacpi_object *Event)
+{
+    uacpi_namespace_node *Device = NULL;
+    uacpi_object_array Pair;
+    uacpi_event_info Info;
+    uacpi_u64 Line;
+    uacpi_bool IsDevice;
+    BOOLEAN Named = uacpi_object_get_type(Event) == UACPI_OBJECT_PACKAGE;
+
+    if (Named)
+    {
+        if (uacpi_unlikely_error(uacpi_object_get_package(Event, &Pair)) ||
+            Pair.count != 2 ||
+            uacpi_unlikely_error(uacpi_object_resolve_as_aml_namepath(
+                Pair.objects[0], Wake->Node, &Device)) ||
+            !Device ||
+            uacpi_unlikely_error(uacpi_namespace_node_is(Device, UACPI_OBJECT_DEVICE, &IsDevice)) ||
+            !IsDevice)
+        {
+            return FALSE;
+        }
+
+        if (GlobalAcpiFdo && Device == GlobalAcpiFdo->FadtGpeDevice)
+            Device = NULL;
+
+        Event = Pair.objects[1];
+    }
+
+    if (uacpi_unlikely_error(uacpi_object_get_integer(Event, &Line)) ||
+        Line > (Device ? MAXUSHORT : MAXUCHAR))
+    {
+        return FALSE;
+    }
+
+    /* Never claim WAIT_WAKE for an unregistered block or an out-of-range bit. */
+    if (Named && uacpi_unlikely_error(uacpi_gpe_info(Device, (uacpi_u16)Line, &Info)))
+        return FALSE;
+
+    Wake->GpeDevice = Device;
+    Wake->GpeLine = (uacpi_u16)Line;
+    return TRUE;
+}
+
 static
 BOOLEAN
 NTAPI
@@ -418,7 +467,6 @@ UacpiNtWakeParsePrw(
 {
     uacpi_object_array Package;
     uacpi_object *Object;
-    uacpi_u64 GpeLine = 0;
     ULONG SleepState;
 
     if (Wake->GpeParsed)
@@ -433,19 +481,9 @@ UacpiNtWakeParsePrw(
     if (!Object)
         return FALSE;
 
-    if (uacpi_object_get_type(Package.objects[0]) == UACPI_OBJECT_INTEGER &&
-        uacpi_likely_success(uacpi_object_get_integer(Package.objects[0], &GpeLine)) &&
-        GpeLine <= 0xFF)
-    {
-        Wake->GpeDevice = NULL;
-        Wake->GpeLine = (UCHAR)GpeLine;
-        Wake->GpeValid = TRUE;
-        DPRINT("uACPI-NT: %s wake GPE 0x%02lX\n", Wake->Name, (ULONG)GpeLine);
-    }
-    else
-    {
-        DPRINT1("uACPI-NT: %s _PRW names a GPE block device, wake is not armed\n", Wake->Name);
-    }
+    Wake->GpeValid = UacpiNtResolveWakeGpe(Wake, Package.objects[0]);
+    if (!Wake->GpeValid)
+        DPRINT("uACPI-NT: %s has no usable _PRW GPE\n", Wake->Name);
 
     /* Kept for WAIT_WAKE validation and the _DSW arguments */
     SleepState = UacpiNtPrwSleepState(&Package);

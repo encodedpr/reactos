@@ -67,6 +67,7 @@ typedef struct _UACPINT_FDO
     PDEVICE_OBJECT       PhysicalDeviceObject;
     BOOLEAN              Started;
     BOOLEAN              InterpreterReady;
+    uacpi_namespace_node *FadtGpeDevice;  ///< First ACPI0006 alias for the FADT blocks
     BOOLEAN              SciFound;
     UACPINT_SCI_RESOURCE Sci;
     FAST_MUTEX           ChildLock;
@@ -143,7 +144,7 @@ typedef struct _UACPINT_WAKE
     KSPIN_LOCK               Lock;
     PIRP                     WaitWakeIrp;
     uacpi_namespace_node    *GpeDevice;         ///< NULL means \_GPE
-    UCHAR                    GpeLine;
+    uacpi_u16                GpeLine;
     BOOLEAN                  GpeParsed;
     BOOLEAN                  GpeValid;
     SYSTEM_POWER_STATE       SystemWake;        ///< deepest wake S state from _PRW
@@ -523,6 +524,11 @@ UacpiNtFilterPower(
     _In_ PIRP Irp);
 
 /* resource.c */
+
+VOID
+NTAPI
+UacpiNtInitializeGpeBlocks(
+    _Inout_ PUACPINT_FDO Fdo);
 
 VOID
 NTAPI

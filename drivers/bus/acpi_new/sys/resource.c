@@ -3,9 +3,13 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     _CRS and _PRS to NT resource list conversion
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
+#include <rtlrangelist.h>
+#include <uacpi/acpi.h>
+#include <uacpi/tables.h>
 #include <reshub_downlevel.h>
 #define NDEBUG
 #include <debug.h>
@@ -289,6 +293,9 @@ typedef struct _UACPINT_ADDRESS_WINDOW
     UCHAR     Direction;    ///< UACPI_PRODUCER or UACPI_CONSUMER
     ULONGLONG Start;
     ULONGLONG Length;
+    ULONGLONG Maximum;
+    ULONGLONG Offset;
+    uacpi_resource_address_common *Common;
 } UACPINT_ADDRESS_WINDOW, *PUACPINT_ADDRESS_WINDOW;
 
 static
@@ -305,6 +312,9 @@ UacpiNtGetAddressWindow(
             Window->Direction = Resource->address16.common.direction;
             Window->Start = Resource->address16.minimum;
             Window->Length = Resource->address16.address_length;
+            Window->Maximum = Resource->address16.maximum;
+            Window->Offset = Resource->address16.translation_offset;
+            Window->Common = &Resource->address16.common;
             return TRUE;
 
         case UACPI_RESOURCE_TYPE_ADDRESS32:
@@ -312,6 +322,9 @@ UacpiNtGetAddressWindow(
             Window->Direction = Resource->address32.common.direction;
             Window->Start = Resource->address32.minimum;
             Window->Length = Resource->address32.address_length;
+            Window->Maximum = Resource->address32.maximum;
+            Window->Offset = Resource->address32.translation_offset;
+            Window->Common = &Resource->address32.common;
             return TRUE;
 
         case UACPI_RESOURCE_TYPE_ADDRESS64:
@@ -319,6 +332,9 @@ UacpiNtGetAddressWindow(
             Window->Direction = Resource->address64.common.direction;
             Window->Start = Resource->address64.minimum;
             Window->Length = Resource->address64.address_length;
+            Window->Maximum = Resource->address64.maximum;
+            Window->Offset = Resource->address64.translation_offset;
+            Window->Common = &Resource->address64.common;
             return TRUE;
 
         /* Extended Address Space (0x8B) describes the same window */
@@ -327,6 +343,9 @@ UacpiNtGetAddressWindow(
             Window->Direction = Resource->address64_extended.common.direction;
             Window->Start = Resource->address64_extended.minimum;
             Window->Length = Resource->address64_extended.address_length;
+            Window->Maximum = Resource->address64_extended.maximum;
+            Window->Offset = Resource->address64_extended.translation_offset;
+            Window->Common = &Resource->address64_extended.common;
             return TRUE;
 
         default:
@@ -374,6 +393,250 @@ UacpiNtGetInterrupt(
         return Resource->irq.irqs[Index];
 
     return Resource->extended_irq.irqs[Index];
+}
+
+/* ACPI 6.4 section 9.11: a FADT alias has no resources or local GPE methods. */
+static
+BOOLEAN
+NTAPI
+UacpiNtIsFadtGpeAlias(
+    _In_ uacpi_namespace_node *Node)
+{
+    uacpi_namespace_node *Child = NULL;
+    uacpi_status Status;
+
+    if (UacpiNtNodeHasChild(Node, "_PRS") || UacpiNtNodeHasChild(Node, "_SRS"))
+        return FALSE;
+
+    while ((Status = uacpi_namespace_node_next(Node, &Child)) == UACPI_STATUS_OK)
+    {
+        uacpi_object_name Name = uacpi_namespace_node_name(Child);
+
+        if (Name.text[0] == '_' && strchr("LEW", Name.text[1]) &&
+            isxdigit(Name.text[2]) && isxdigit(Name.text[3]))
+        {
+            return FALSE;
+        }
+    }
+
+    return Status == UACPI_STATUS_NOT_FOUND;
+}
+
+/* Require an untranslated, fixed system register address. */
+static
+BOOLEAN
+NTAPI
+UacpiNtFixedGpeWindow(
+    _In_ uacpi_resource *Resource,
+    _Out_ PUACPINT_ADDRESS_WINDOW Window)
+{
+    uacpi_resource_address_common *Common;
+
+    if (!UacpiNtGetAddressWindow(Resource, Window))
+        return FALSE;
+
+    Common = Window->Common;
+    if (Common->direction != UACPI_CONSUMER || Window->Offset || !Window->Length ||
+        !Common->fixed_min_address || !Common->fixed_max_address ||
+        Window->Maximum < Window->Start || Window->Maximum - Window->Start != Window->Length - 1)
+    {
+        return FALSE;
+    }
+
+    if (Common->type == UACPI_RANGE_IO)
+        return Common->attribute.io.translation == UACPI_IO_MEM_STATIC;
+
+    return Common->type == UACPI_RANGE_MEMORY &&
+           Common->attribute.memory.translation == UACPI_IO_MEM_STATIC &&
+           Common->attribute.memory.write_status == UACPI_WRITABLE;
+}
+
+/* Validate the entire _CRS before uACPI writes to the status and enable registers. */
+static
+BOOLEAN
+NTAPI
+UacpiNtGetGpeRegisters(
+    _In_ uacpi_resources *Resources,
+    _In_ ULONG Sci,
+    _Out_ PUACPINT_ADDRESS_WINDOW Window)
+{
+    uacpi_resource *Resource;
+    ULONGLONG Maximum = MAXULONG;
+    BOOLEAN HaveIrq = FALSE, HaveRange = FALSE;
+    UCHAR Triggering, Sharing;
+
+    for (Resource = Resources->entries;
+         Resource->type != UACPI_RESOURCE_TYPE_END_TAG;
+         Resource = UACPI_NEXT_RESOURCE(Resource))
+    {
+        if (Resource->type == UACPI_RESOURCE_TYPE_IRQ ||
+            Resource->type == UACPI_RESOURCE_TYPE_EXTENDED_IRQ)
+        {
+            /* The NT host connects a single interrupt. Only share its existing SCI. */
+            if (Resource->type == UACPI_RESOURCE_TYPE_EXTENDED_IRQ &&
+                (Resource->extended_irq.direction != UACPI_CONSUMER ||
+                 Resource->extended_irq.source.length))
+            {
+                return FALSE;
+            }
+            if (HaveIrq || UacpiNtGetInterrupts(Resource, &Triggering, &Sharing) != 1 ||
+                UacpiNtGetInterrupt(Resource, 0) != Sci ||
+                Triggering != UACPI_TRIGGERING_LEVEL || Sharing != UACPI_SHARED)
+            {
+                return FALSE;
+            }
+            HaveIrq = TRUE;
+            continue;
+        }
+
+        if (HaveRange)
+            return FALSE;
+
+        switch (Resource->type)
+        {
+            case UACPI_RESOURCE_TYPE_IO:
+                if (Resource->io.minimum != Resource->io.maximum)
+                    return FALSE;
+                Window->WindowType = UACPI_RANGE_IO;
+                Window->Start = Resource->io.minimum;
+                Window->Length = Resource->io.length;
+                break;
+
+            case UACPI_RESOURCE_TYPE_FIXED_IO:
+                Window->WindowType = UACPI_RANGE_IO;
+                Window->Start = Resource->fixed_io.address;
+                Window->Length = Resource->fixed_io.length;
+                break;
+
+            case UACPI_RESOURCE_TYPE_MEMORY32:
+                if (Resource->memory32.write_status != UACPI_WRITABLE ||
+                    Resource->memory32.minimum != Resource->memory32.maximum)
+                    return FALSE;
+                Window->WindowType = UACPI_RANGE_MEMORY;
+                Window->Start = Resource->memory32.minimum;
+                Window->Length = Resource->memory32.length;
+                break;
+
+            case UACPI_RESOURCE_TYPE_FIXED_MEMORY32:
+                if (Resource->fixed_memory32.write_status != UACPI_WRITABLE)
+                    return FALSE;
+                Window->WindowType = UACPI_RANGE_MEMORY;
+                Window->Start = Resource->fixed_memory32.address;
+                Window->Length = Resource->fixed_memory32.length;
+                break;
+
+            default:
+                if (!UacpiNtFixedGpeWindow(Resource, Window))
+                    return FALSE;
+                Maximum = ~(ULONGLONG)0;
+                break;
+        }
+        HaveRange = TRUE;
+    }
+
+    /* Two equal halves, eight GPEs per byte, with 16-bit event indices. */
+    return HaveIrq && HaveRange && Window->Start && Window->Length >= 2 &&
+           !(Window->Length & 1) && Window->Length / 2 <= MAXUSHORT / 8 &&
+           Window->Start <= (Window->WindowType == UACPI_RANGE_IO ? MAXUSHORT : Maximum)
+                            - (Window->Length - 1);
+}
+
+typedef struct _UACPINT_GPE_SCAN
+{
+    PUACPINT_FDO Fdo;
+    ULONG Sci;
+    RTL_RANGE_LIST Ports;
+    RTL_RANGE_LIST Memory;
+} UACPINT_GPE_SCAN, *PUACPINT_GPE_SCAN;
+
+static
+BOOLEAN
+NTAPI
+UacpiNtClaimGpeRange(
+    _Inout_ PUACPINT_GPE_SCAN Scan,
+    _In_ UCHAR Space,
+    _In_ ULONGLONG Start,
+    _In_ ULONGLONG Length)
+{
+    PRTL_RANGE_LIST Ranges = Space == UACPI_ADDRESS_SPACE_SYSTEM_IO ?
+                             &Scan->Ports : &Scan->Memory;
+
+    return NT_SUCCESS(RtlAddRange(Ranges, Start, Start + Length - 1, 0, 0, NULL, NULL));
+}
+
+static
+uacpi_iteration_decision
+UacpiNtInstallGpeBlock(
+    _In_ PVOID Context,
+    _In_ uacpi_namespace_node *Node,
+    _In_ uacpi_u32 Depth)
+{
+    PUACPINT_GPE_SCAN Scan = Context;
+    uacpi_resources *Resources;
+    UACPINT_ADDRESS_WINDOW Window;
+    uacpi_status Status;
+    uacpi_address_space Space;
+
+    UNREFERENCED_PARAMETER(Depth);
+
+    if (!UacpiNtNodeHasChild(Node, "_CRS"))
+    {
+        if (!Scan->Fdo->FadtGpeDevice && UacpiNtIsFadtGpeAlias(Node))
+            Scan->Fdo->FadtGpeDevice = Node;
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    }
+
+    if (uacpi_unlikely_error(uacpi_get_current_resources(Node, &Resources)))
+        return UACPI_ITERATION_DECISION_CONTINUE;
+
+    if (!UacpiNtGetGpeRegisters(Resources, Scan->Sci, &Window))
+    {
+        uacpi_free_resources(Resources);
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    }
+    uacpi_free_resources(Resources);
+
+    Space = Window.WindowType == UACPI_RANGE_IO ? UACPI_ADDRESS_SPACE_SYSTEM_IO :
+                                                UACPI_ADDRESS_SPACE_SYSTEM_MEMORY;
+    if (!UacpiNtClaimGpeRange(Scan, Space, Window.Start, Window.Length))
+        return UACPI_ITERATION_DECISION_CONTINUE;
+
+    Status = uacpi_install_gpe_block(Node, Window.Start, Space,
+                                    (uacpi_u16)(Window.Length / 2), Scan->Sci);
+    if (uacpi_unlikely_error(Status))
+        DPRINT1("uACPI-NT: GPE block %.4s failed: %s\n",
+                uacpi_namespace_node_name(Node).text, uacpi_status_to_string(Status));
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+VOID
+NTAPI
+UacpiNtInitializeGpeBlocks(
+    _Inout_ PUACPINT_FDO Fdo)
+{
+    struct acpi_fadt *Fadt;
+    UACPINT_GPE_SCAN Scan;
+
+    Fdo->FadtGpeDevice = NULL;
+    if (uacpi_unlikely_error(uacpi_table_fadt(&Fadt)) || (Fadt->flags & ACPI_HW_REDUCED_ACPI))
+        return;
+
+    /* uACPI owns installed blocks until reset. Only the overlap check needs this list. */
+    Scan.Fdo = Fdo;
+    Scan.Sci = Fadt->sci_int;
+    RtlInitializeRangeList(&Scan.Ports);
+    RtlInitializeRangeList(&Scan.Memory);
+    if ((!Fadt->x_gpe0_blk.address || !Fadt->gpe0_blk_len ||
+         UacpiNtClaimGpeRange(&Scan, Fadt->x_gpe0_blk.address_space_id,
+                             Fadt->x_gpe0_blk.address, Fadt->gpe0_blk_len)) &&
+        (!Fadt->x_gpe1_blk.address || !Fadt->gpe1_blk_len ||
+         UacpiNtClaimGpeRange(&Scan, Fadt->x_gpe1_blk.address_space_id,
+                             Fadt->x_gpe1_blk.address, Fadt->gpe1_blk_len)))
+    {
+        uacpi_find_devices("ACPI0006", UacpiNtInstallGpeBlock, &Scan);
+    }
+    RtlFreeRangeList(&Scan.Memory);
+    RtlFreeRangeList(&Scan.Ports);
 }
 
 /* One _CRS entry to zero or more CM descriptors, only counts without Descriptor */

@@ -1,0 +1,171 @@
+/*
+ * PROJECT:     ReactOS kernel mode tests
+ * LICENSE:     SPDX-License-Identifier: GPL-2.0-or-later
+ * PURPOSE:     AcpiGpe fixture for a disposable i440fx guest with SCI on IRQ 9
+ * COPYRIGHT:   Copyright 2026 Samuel Serapion
+ *
+ * Compile with iasl AcpiGpe.asl and add -acpitable file=AcpiGpe.aml to QEMU.
+ * Reserve I/O 0x506-0x509 for test-only register pairs. For a write trace,
+ * attach one isa-debugcon per byte with readback=0. Only 0x507 should get
+ * an enable write of 0x08. Never load this table on physical hardware.
+ */
+DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
+{
+    Scope (\_SB)
+    {
+        Device (GPEB)
+        {
+            Name (_HID, "ACPI0006")
+            Name (_UID, 0)
+            Name (_CRS, ResourceTemplate ()
+            {
+                FixedIO (0x0506, 2)
+                IRQ (Level, ActiveLow, Shared) { 9 }
+            })
+        }
+
+        Device (FAL0)
+        {
+            Name (_HID, "ACPI0006")
+            Name (_UID, 1)
+        }
+
+        Device (GIRQ)
+        {
+            Name (_HID, "ACPI0006")
+            Name (_UID, 2)
+            Name (_CRS, ResourceTemplate ()
+            {
+                FixedIO (0x0508, 2)
+                IRQ (Level, ActiveLow, Shared) { 5 }
+            })
+        }
+
+        Device (FAL1)
+        {
+            Name (_HID, "ACPI0006")
+            Name (_UID, 3)
+        }
+
+        Device (GOVR)
+        {
+            Name (_HID, "ACPI0006")
+            Name (_UID, 4)
+            Name (_CRS, ResourceTemplate ()
+            {
+                FixedIO (0x0506, 2)
+                IRQ (Level, ActiveLow, Shared) { 9 }
+            })
+        }
+
+        // Named GPE on the SCI
+        Device (KMB0)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPE0")
+            Name (_PRW, Package () { Package () { \_SB.GPEB, 3 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // First resource-less block aliases the FADT
+        Device (KMB1)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPE1")
+            Name (_PRW, Package () { Package () { \_SB.FAL0, 6 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // Ordinary FADT GPE
+        Device (KMB2)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPE2")
+            Name (_PRW, Package () { 7, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // Beyond the eight events in the block
+        Device (KMB3)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPE3")
+            Name (_PRW, Package () { Package () { \_SB.GPEB, 8 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // Different interrupt
+        Device (KMB4)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPE4")
+            Name (_PRW, Package () { Package () { \_SB.GIRQ, 3 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // Second resource-less device
+        Device (KMB5)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPE5")
+            Name (_PRW, Package () { Package () { \_SB.FAL1, 4 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // Invalid block reference
+        Device (KMB6)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPE6")
+            Name (_PRW, Package () { Package () { One, 3 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // Missing line number
+        Device (KMB7)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPE7")
+            Name (_PRW, Package () { Package () { \_SB.GPEB }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // FADT alias outside the guest's register range
+        Device (KMB8)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPE8")
+            Name (_PRW, Package () { Package () { \_SB.FAL0, 254 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // Second block describing registers already owned by GPEB
+        Device (KMB9)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPE9")
+            Name (_PRW, Package () { Package () { \_SB.GOVR, 2 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+    }
+}

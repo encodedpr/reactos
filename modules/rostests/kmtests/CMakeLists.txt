@@ -46,6 +46,7 @@ list(APPEND KMTEST_DRV_SOURCE
     kmtest_drv/testlist.c
     kmtest_drv/vm_detect.c
 
+    acpi/AcpiGpe.c
     example/Example.c
     example/KernelType.c
     hal/HalSystemInfo.c

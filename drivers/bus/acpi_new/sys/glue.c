@@ -7,9 +7,7 @@
 
 #include <uacpint.h>
 #include <uacpi/notify.h>
-#include <uacpi/tables.h>
-#include <uacpi/registers.h>
-#include <uacpi/acpi.h>
+#include <uacpi/internal/event.h>
 #define NDEBUG
 #include <debug.h>
 
@@ -51,61 +49,6 @@ UacpiNtInstallEventHandlers(
     UacpiNtFixedButtonInit(Fdo);
 }
 
-/* Status bits of the fixed events, written back to clear them */
-#define UACPINT_PM1_STATUS_BITS (ACPI_PM1_STS_TMR_STS_MASK | \
-                                 ACPI_PM1_STS_BM_STS_MASK | \
-                                 ACPI_PM1_STS_GBL_STS_MASK | \
-                                 ACPI_PM1_STS_PWRBTN_STS_MASK | \
-                                 ACPI_PM1_STS_SLPBTN_STS_MASK | \
-                                 ACPI_PM1_STS_RTC_STS_MASK | \
-                                 ACPI_PM1_STS_PCIEXP_WAKE_STS_MASK | \
-                                 ACPI_PM1_STS_WAKE_STS_MASK)
-
-/* Clears one FADT GPE block, half of the block is status and each byte covers 8 GPEs */
-static
-VOID
-NTAPI
-UacpiNtClearGpeBlock(
-    _In_ BOOLEAN Present,
-    _In_ UCHAR BlockLength,
-    _In_ ULONG Base)
-{
-    ULONG Count;
-    ULONG Index;
-
-    if (!Present || BlockLength < 2)
-        return;
-
-    Count = (BlockLength / 2) * 8;
-    for (Index = 0; Index < Count; Index++)
-        uacpi_clear_gpe(NULL, (uacpi_u16)(Base + Index));
-}
-
-uacpi_status
-NTAPI
-UacpiNtClearAllEvents(VOID)
-{
-    struct acpi_fadt *Fadt;
-    uacpi_status UacpiStatus;
-
-    UacpiStatus = uacpi_table_fadt(&Fadt);
-    if (uacpi_unlikely_error(UacpiStatus) || !Fadt)
-        return UacpiStatus;
-
-    /* Hardware reduced platforms have no fixed events or FADT GPE blocks */
-    if (Fadt->flags & ACPI_HW_REDUCED_ACPI)
-        return UACPI_STATUS_OK;
-
-    UacpiStatus = uacpi_write_register(UACPI_REGISTER_PM1_STS, UACPINT_PM1_STATUS_BITS);
-    if (uacpi_unlikely_error(UacpiStatus))
-        return UacpiStatus;
-
-    UacpiNtClearGpeBlock(Fadt->x_gpe0_blk.address || Fadt->gpe0_blk, Fadt->gpe0_blk_len, 0);
-    UacpiNtClearGpeBlock(Fadt->x_gpe1_blk.address || Fadt->gpe1_blk, Fadt->gpe1_blk_len,
-                         Fadt->gpe1_base);
-    return UACPI_STATUS_OK;
-}
-
 /* Masks every GPE and clears pending events so a level SCI cannot storm */
 static
 VOID
@@ -118,7 +61,7 @@ UacpiNtQuiesceEvents(VOID)
     if (uacpi_unlikely_error(UacpiStatus))
         DPRINT1("uACPI-NT: disabling GPEs failed: %s\n", uacpi_status_to_string(UacpiStatus));
 
-    UacpiStatus = UacpiNtClearAllEvents();
+    UacpiStatus = uacpi_clear_all_events();
     if (uacpi_unlikely_error(UacpiStatus))
         DPRINT1("uACPI-NT: clearing events failed: %s\n", uacpi_status_to_string(UacpiStatus));
 }
@@ -189,6 +132,8 @@ UacpiNtBringUpInterpreter(
 
     /* Handlers go in first, a GPE firing during install can deadlock */
     UacpiNtInstallEventHandlers(Fdo);
+    /* Install SCI-sharing blocks before uACPI enables their runtime methods. */
+    UacpiNtInitializeGpeBlocks(Fdo);
 
     /*
      * Wake GPEs are marked per device on WAIT_WAKE, not here. A failure only costs the
@@ -219,6 +164,7 @@ UacpiNtTearDownInterpreter(
     UacpiNtMsiDiagDisarm();
     UacpiNtUnregisterFirmwareTables(Fdo->Shared.Self->DriverObject);
     Fdo->InterpreterReady = FALSE;
+    Fdo->FadtGpeDevice = NULL;
 
     if (GlobalAcpiFdo == Fdo)
         GlobalAcpiFdo = NULL;
