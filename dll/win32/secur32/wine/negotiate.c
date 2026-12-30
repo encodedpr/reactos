@@ -447,6 +447,9 @@ static SECURITY_STATUS SEC_ENTRY nego_QueryContextAttributesA(PCtxtHandle phCont
  */
 static SECURITY_STATUS SEC_ENTRY nego_ImpersonateSecurityContext(PCtxtHandle phContext)
 {
+#ifdef __REACTOS__
+    return ntlm_ImpersonateSecurityContext(phContext);
+#else
     SECURITY_STATUS ret;
 
     TRACE("%p\n", phContext);
@@ -459,6 +462,7 @@ static SECURITY_STATUS SEC_ENTRY nego_ImpersonateSecurityContext(PCtxtHandle phC
         ret = SEC_E_INVALID_HANDLE;
     }
     return ret;
+#endif
 }
 
 /***********************************************************************
@@ -466,6 +470,9 @@ static SECURITY_STATUS SEC_ENTRY nego_ImpersonateSecurityContext(PCtxtHandle phC
  */
 static SECURITY_STATUS SEC_ENTRY nego_RevertSecurityContext(PCtxtHandle phContext)
 {
+#ifdef __REACTOS__
+    return ntlm_RevertSecurityContext(phContext);
+#else
     SECURITY_STATUS ret;
 
     TRACE("%p\n", phContext);
@@ -478,6 +485,7 @@ static SECURITY_STATUS SEC_ENTRY nego_RevertSecurityContext(PCtxtHandle phContex
         ret = SEC_E_INVALID_HANDLE;
     }
     return ret;
+#endif
 }
 
 /***********************************************************************
@@ -563,7 +571,11 @@ static const SecurityFunctionTableA negoTableA = {
     NULL,   /* ImportSecurityContextA */
     NULL,   /* AddCredentialsA */
     NULL,   /* Reserved8 */
+#ifdef __REACTOS__
+    ntlm_QuerySecurityContextToken,
+#else
     NULL,   /* QuerySecurityContextToken */
+#endif
     nego_EncryptMessage,                /* EncryptMessage */
     nego_DecryptMessage,                /* DecryptMessage */
     NULL,   /* SetContextAttributesA */
@@ -594,7 +606,11 @@ static const SecurityFunctionTableW negoTableW = {
     NULL,   /* ImportSecurityContextW */
     NULL,   /* AddCredentialsW */
     NULL,   /* Reserved8 */
+#ifdef __REACTOS__
+    ntlm_QuerySecurityContextToken,
+#else
     NULL,   /* QuerySecurityContextToken */
+#endif
     nego_EncryptMessage,                /* EncryptMessage */
     nego_DecryptMessage,                /* DecryptMessage */
     NULL,   /* SetContextAttributesW */

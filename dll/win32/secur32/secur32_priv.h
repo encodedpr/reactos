@@ -58,6 +58,13 @@ void SECUR32_addPackages(SecureProvider *provider, ULONG toAdd,
 
 #include "wine/wine_supp.h"
 
+#ifdef __REACTOS__
+SECURITY_STATUS SEC_ENTRY ntlm_QuerySecurityContextToken(PCtxtHandle, PHANDLE);
+SECURITY_STATUS SEC_ENTRY ntlm_ImpersonateSecurityContext(PCtxtHandle);
+SECURITY_STATUS SEC_ENTRY ntlm_RevertSecurityContext(PCtxtHandle);
+VOID SECUR32_ntlmThreadDetach(VOID);
+#endif
+
 /* Tries to find the package named packageName.  If it finds it, implicitly
  * loads the package if it isn't already loaded.
  */

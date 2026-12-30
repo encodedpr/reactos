@@ -20,6 +20,17 @@ static SecPkgInfoA InfoA;
 SecPkgInfoW *ntlm_package_infoW = &InfoW;
 SecPkgInfoA *ntlm_package_infoA = &InfoA;
 
+typedef struct _NTLM_IMPERSONATION
+{
+    LIST_ENTRY Entry;
+    LSA_SEC_HANDLE Id;
+    HANDLE Previous;
+} NTLM_IMPERSONATION, *PNTLM_IMPERSONATION;
+
+static DWORD ImpersonationSlot = TLS_OUT_OF_INDEXES;
+static RTL_CRITICAL_SECTION ImpersonationLock;
+static LIST_ENTRY Impersonations;
+
 static PVOID NTAPI
 Allocate(ULONG Size)
 {
@@ -237,17 +248,131 @@ QueryCredentialA(PCredHandle Handle, ULONG Attribute, PVOID Buffer)
 }
 
 SECURITY_STATUS SEC_ENTRY
+ntlm_QuerySecurityContextToken(PCtxtHandle Context, PHANDLE Token)
+{
+    if (!Token)
+        return SEC_E_INVALID_HANDLE;
+    *Token = NULL;
+    if (!User || !Context || !Context->dwLower)
+        return SEC_E_INVALID_HANDLE;
+    /* The user package validates the owner and returns a caller-owned handle. */
+    return User->GetContextToken(Context->dwLower, Token);
+}
+
+static VOID
+ReleaseImpersonation(PNTLM_IMPERSONATION State)
+{
+    if (State->Previous)
+        CloseHandle(State->Previous);
+    Release(State);
+}
+
+VOID
+SECUR32_ntlmThreadDetach(VOID)
+{
+    PNTLM_IMPERSONATION State;
+
+    if (ImpersonationSlot == TLS_OUT_OF_INDEXES)
+        return;
+    State = TlsGetValue(ImpersonationSlot);
+    if (!State)
+        return;
+    TlsSetValue(ImpersonationSlot, NULL);
+    RtlEnterCriticalSection(&ImpersonationLock);
+    RemoveEntryList(&State->Entry);
+    RtlLeaveCriticalSection(&ImpersonationLock);
+    ReleaseImpersonation(State);
+}
+
+SECURITY_STATUS SEC_ENTRY
+ntlm_ImpersonateSecurityContext(PCtxtHandle Context)
+{
+    PNTLM_IMPERSONATION State;
+    SECURITY_STATUS Status;
+    HANDLE Token;
+
+    if (!User || !Context || !Context->dwLower)
+        return SEC_E_INVALID_HANDLE;
+    if (ImpersonationSlot == TLS_OUT_OF_INDEXES)
+        return SEC_E_INSUFFICIENT_MEMORY;
+    if (TlsGetValue(ImpersonationSlot))
+        return SEC_E_OUT_OF_SEQUENCE;
+
+    State = Allocate(sizeof(*State));
+    if (!State)
+        return SEC_E_INSUFFICIENT_MEMORY;
+    State->Id = Context->dwLower;
+    State->Previous = NULL;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_IMPERSONATE, TRUE, &State->Previous) &&
+        GetLastError() != ERROR_NO_TOKEN)
+    {
+        Release(State);
+        return SEC_E_NO_IMPERSONATION;
+    }
+    /* Allocate TLS and reserve the context before changing the effective caller. */
+    if (!TlsSetValue(ImpersonationSlot, State))
+    {
+        ReleaseImpersonation(State);
+        return SEC_E_INSUFFICIENT_MEMORY;
+    }
+    RtlEnterCriticalSection(&ImpersonationLock);
+    InsertTailList(&Impersonations, &State->Entry);
+    RtlLeaveCriticalSection(&ImpersonationLock);
+
+    Status = ntlm_QuerySecurityContextToken(Context, &Token);
+    if (Status == SEC_E_OK)
+    {
+        if (!Token || !SetThreadToken(NULL, Token))
+            Status = SEC_E_NO_IMPERSONATION;
+        if (Token)
+            CloseHandle(Token);
+    }
+    if (Status != SEC_E_OK)
+        SECUR32_ntlmThreadDetach();
+    return Status;
+}
+
+SECURITY_STATUS SEC_ENTRY
+ntlm_RevertSecurityContext(PCtxtHandle Context)
+{
+    PNTLM_IMPERSONATION State;
+
+    if (!Context || ImpersonationSlot == TLS_OUT_OF_INDEXES)
+        return SEC_E_INVALID_HANDLE;
+    State = TlsGetValue(ImpersonationSlot);
+    if (!State || State->Id != Context->dwLower)
+        return SEC_E_INVALID_HANDLE;
+    /* A failed restoration must leave the saved handle available for retry. */
+    if (!SetThreadToken(NULL, State->Previous))
+        return SEC_E_NO_IMPERSONATION;
+    SECUR32_ntlmThreadDetach();
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS SEC_ENTRY
 ntlm_DeleteSecurityContext(PCtxtHandle Handle)
 {
+    PLIST_ENTRY Entry;
     SECURITY_STATUS Status;
 
     if (!Lsa || !User || !Handle)
         return SEC_E_INVALID_HANDLE;
+    /* Another thread may still need this handle to restore its caller. */
+    RtlEnterCriticalSection(&ImpersonationLock);
+    for (Entry = Impersonations.Flink; Entry != &Impersonations; Entry = Entry->Flink)
+    {
+        if (CONTAINING_RECORD(Entry, NTLM_IMPERSONATION, Entry)->Id == Handle->dwLower)
+        {
+            RtlLeaveCriticalSection(&ImpersonationLock);
+            return SEC_E_OUT_OF_SEQUENCE;
+        }
+    }
     /* An opening context may be deleted before it is mapped. */
     Status = User->DeleteUserModeContext(Handle->dwLower);
-    if (Status != SEC_E_OK && Status != SEC_E_INVALID_HANDLE)
-        return Status;
-    return Lsa->DeleteContext(Handle->dwLower);
+    if (Status == SEC_E_OK || Status == SEC_E_INVALID_HANDLE)
+        Status = Lsa->DeleteContext(Handle->dwLower);
+    RtlLeaveCriticalSection(&ImpersonationLock);
+    return Status;
 }
 
 static SECURITY_STATUS
@@ -443,6 +568,9 @@ static const SecurityFunctionTableA TableA =
     .AcceptSecurityContext = ntlm_AcceptSecurityContext,
     .DeleteSecurityContext = ntlm_DeleteSecurityContext,
     .QueryContextAttributesA = ntlm_QueryContextAttributesA,
+    .ImpersonateSecurityContext = ntlm_ImpersonateSecurityContext,
+    .RevertSecurityContext = ntlm_RevertSecurityContext,
+    .QuerySecurityContextToken = ntlm_QuerySecurityContextToken,
     .MakeSignature = ntlm_MakeSignature,
     .VerifySignature = ntlm_VerifySignature,
     .EncryptMessage = ntlm_EncryptMessage,
@@ -459,6 +587,9 @@ static const SecurityFunctionTableW TableW =
     .AcceptSecurityContext = ntlm_AcceptSecurityContext,
     .DeleteSecurityContext = ntlm_DeleteSecurityContext,
     .QueryContextAttributesW = ntlm_QueryContextAttributesW,
+    .ImpersonateSecurityContext = ntlm_ImpersonateSecurityContext,
+    .RevertSecurityContext = ntlm_RevertSecurityContext,
+    .QuerySecurityContextToken = ntlm_QuerySecurityContextToken,
     .MakeSignature = ntlm_MakeSignature,
     .VerifySignature = ntlm_VerifySignature,
     .EncryptMessage = ntlm_EncryptMessage,
@@ -469,7 +600,24 @@ VOID
 SECUR32_shutdownNTLM(VOID)
 {
     if (Lsa)
+    {
+        /* Provider dispatch has stopped. Release any abandoned thread records. */
+        if (ImpersonationSlot != TLS_OUT_OF_INDEXES)
+        {
+            PNTLM_IMPERSONATION State = TlsGetValue(ImpersonationSlot);
+            if (State)
+                SetThreadToken(NULL, State->Previous);
+            TlsFree(ImpersonationSlot);
+            ImpersonationSlot = TLS_OUT_OF_INDEXES;
+        }
+        while (!IsListEmpty(&Impersonations))
+        {
+            PLIST_ENTRY Entry = RemoveHeadList(&Impersonations);
+            ReleaseImpersonation(CONTAINING_RECORD(Entry, NTLM_IMPERSONATION, Entry));
+        }
+        RtlDeleteCriticalSection(&ImpersonationLock);
         Lsa->Shutdown();
+    }
     Lsa = NULL;
     User = NULL;
 }
@@ -514,6 +662,7 @@ SECUR32_initNTLMSP(VOID)
         !LsaTable->InitLsaModeContext || !LsaTable->AcceptLsaModeContext ||
         !LsaTable->DeleteContext || !UserTable->InstanceInit ||
         !UserTable->InitUserModeContext || !UserTable->DeleteUserModeContext ||
+        !UserTable->GetContextToken ||
         !UserTable->MakeSignature || !UserTable->VerifySignature || !UserTable->SealMessage ||
         !UserTable->UnsealMessage || !UserTable->SpQueryContextAttributes ||
         LsaTable->GetInfo(&InfoW) || LsaTable->Initialize(0, &Params, &Functions))
@@ -522,9 +671,16 @@ SECUR32_initNTLMSP(VOID)
     if (UserTable->InstanceInit(SECPKG_INTERFACE_VERSION, &DllFunctions, NULL))
         goto Shutdown;
 
+    if (!NT_SUCCESS(RtlInitializeCriticalSection(&ImpersonationLock)))
+        goto Shutdown;
+    InitializeListHead(&Impersonations);
     Provider = SECUR32_addProvider(&TableA, &TableW, NULL);
     if (!Provider)
+    {
+        RtlDeleteCriticalSection(&ImpersonationLock);
         goto Shutdown;
+    }
+    ImpersonationSlot = TlsAlloc();
     Provider->lib = Library;
     Lsa = LsaTable;
     User = UserTable;

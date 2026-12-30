@@ -40,6 +40,12 @@ DllMain(HINSTANCE hInstance,
             LsapInitLsaPort();
             break;
 
+#ifdef __REACTOS__
+        case DLL_THREAD_DETACH:
+            SECUR32_ntlmThreadDetach();
+            break;
+#endif
+
         case DLL_PROCESS_DETACH:
 #ifdef __REACTOS__
             SECUR32_freeProviders();
