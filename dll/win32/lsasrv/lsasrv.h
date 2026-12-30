@@ -486,7 +486,14 @@ LsapSetLogonSessionData(
     _In_ ULONG LogonType,
     _In_ PUNICODE_STRING UserName,
     _In_ PUNICODE_STRING LogonDomain,
-    _In_ PSID Sid);
+    _In_ PSID Sid,
+    _In_ PANSI_STRING AuthenticationPackage);
+
+NTSTATUS
+LsapGetCallerName(
+    _In_ HANDLE ClientProcessHandle,
+    _In_ PLUID LogonId,
+    _Out_ PUNICODE_STRING Name);
 
 NTSTATUS
 LsapEnumLogonSessions(IN OUT PLSA_API_MSG RequestMsg);

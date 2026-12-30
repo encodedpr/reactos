@@ -7,6 +7,7 @@
  */
 
 #include "lsasrv.h"
+#include "resources.h"
 
 typedef struct _LSAP_LOGON_SESSION
 {
@@ -30,13 +31,51 @@ typedef struct _LSAP_LOGON_SESSION
 LIST_ENTRY SessionListHead;
 ULONG SessionCount;
 
+/* SRM creates these logon sessions before LSASS starts. Their display
+ * metadata neither supplies credentials nor requests another SRM logon. */
+static LSAP_LOGON_SESSION SystemSession =
+{
+    .LogonId = SYSTEM_LUID,
+    .LogonType = Service,
+    .AuthenticationPackage = RTL_CONSTANT_STRING(L"Negotiate")
+};
+
+static LSAP_LOGON_SESSION AnonymousSession =
+{
+    .LogonId = ANONYMOUS_LOGON_LUID,
+    .LogonType = Network,
+    .AuthenticationPackage = RTL_CONSTANT_STRING(L"NTLM")
+};
+
 /* FUNCTIONS ***************************************************************/
 
 VOID
 LsapInitLogonSessions(VOID)
 {
+    static SID AnonymousSid;
+    SID_IDENTIFIER_AUTHORITY Authority = { SECURITY_NT_AUTHORITY };
+    static WCHAR Domain[80] = L"NT AUTHORITY";
+    static WCHAR SystemName[80] = L"SYSTEM";
+    static WCHAR AnonymousName[80] = L"ANONYMOUS LOGON";
+    HINSTANCE Instance = GetModuleHandleW(L"lsasrv.dll");
+
     InitializeListHead(&SessionListHead);
-    SessionCount = 0;
+    LsapLoadString(Instance, IDS_NT_AUTHORITY, Domain, ARRAYSIZE(Domain));
+    LsapLoadString(Instance, IDS_LOCAL_SYSTEM_RID, SystemName, ARRAYSIZE(SystemName));
+    LsapLoadString(Instance, IDS_ANONYMOUS_LOGON_RID, AnonymousName, ARRAYSIZE(AnonymousName));
+
+    SystemSession.Sid = LsapLocalSystemSid;
+    RtlInitUnicodeString(&SystemSession.UserName, SystemName);
+    RtlInitUnicodeString(&SystemSession.LogonDomain, Domain);
+    InsertTailList(&SessionListHead, &SystemSession.Entry);
+
+    RtlInitializeSid(&AnonymousSid, &Authority, 1);
+    AnonymousSid.SubAuthority[0] = SECURITY_ANONYMOUS_LOGON_RID;
+    AnonymousSession.Sid = &AnonymousSid;
+    RtlInitUnicodeString(&AnonymousSession.UserName, AnonymousName);
+    RtlInitUnicodeString(&AnonymousSession.LogonDomain, Domain);
+    InsertTailList(&SessionListHead, &AnonymousSession.Entry);
+    SessionCount = 2;
 }
 
 
@@ -64,12 +103,65 @@ LsapGetLogonSession(IN PLUID LogonId)
 
 
 NTSTATUS
+LsapGetCallerName(
+    _In_ HANDLE ClientProcessHandle,
+    _In_ PLUID LogonId,
+    _Out_ PUNICODE_STRING Name)
+{
+    PLSAP_LOGON_SESSION Session;
+    TOKEN_STATISTICS Statistics;
+    HANDLE Token;
+    ULONG Length;
+    NTSTATUS Status;
+
+    RtlInitEmptyUnicodeString(Name, NULL, 0);
+    if (!LogonId->LowPart && !LogonId->HighPart)
+        return STATUS_NO_SUCH_LOGON_SESSION;
+
+    /* Never use the client-supplied LUID as proof of session ownership. */
+    Status = NtOpenProcessToken(ClientProcessHandle, TOKEN_QUERY, &Token);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtQueryInformationToken(Token, TokenStatistics, &Statistics,
+                                     sizeof(Statistics), &Length);
+    NtClose(Token);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (!RtlEqualLuid(LogonId, &Statistics.AuthenticationId))
+        return STATUS_NO_SUCH_LOGON_SESSION;
+
+    Session = LsapGetLogonSession(LogonId);
+    if (!Session || !Session->UserName.Length)
+        return STATUS_NO_SUCH_LOGON_SESSION;
+
+    Length = Session->UserName.Length + sizeof(WCHAR);
+    if (Session->LogonDomain.Length)
+        Length += Session->LogonDomain.Length + sizeof(WCHAR);
+    if (Length > MAXUSHORT)
+        return STATUS_NAME_TOO_LONG;
+
+    Name->Buffer = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, Length);
+    if (!Name->Buffer)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Name->MaximumLength = (USHORT)Length;
+    if (Session->LogonDomain.Length)
+    {
+        RtlAppendUnicodeStringToString(Name, &Session->LogonDomain);
+        RtlAppendUnicodeToString(Name, L"\\");
+    }
+    RtlAppendUnicodeStringToString(Name, &Session->UserName);
+    return STATUS_SUCCESS;
+}
+
+
+NTSTATUS
 LsapSetLogonSessionData(
     _In_ PLUID LogonId,
     _In_ ULONG LogonType,
     _In_ PUNICODE_STRING UserName,
     _In_ PUNICODE_STRING LogonDomain,
-    _In_ PSID Sid)
+    _In_ PSID Sid,
+    _In_ PANSI_STRING AuthenticationPackage)
 {
     NTSTATUS Status;
     PLSAP_LOGON_SESSION Session;
@@ -81,76 +173,41 @@ LsapSetLogonSessionData(
     if (Session == NULL)
         return STATUS_NO_SUCH_LOGON_SESSION;
 
-    TRACE("LogonType %lu\n", LogonType);
+    if (Session == &SystemSession || Session == &AnonymousSession)
+        return STATUS_BAD_LOGON_SESSION_STATE;
+
+    if (!UserName || !UserName->Length || !LogonDomain || !Sid || !RtlValidSid(Sid) ||
+        !AuthenticationPackage || !AuthenticationPackage->Buffer ||
+        !AuthenticationPackage->Length ||
+        AuthenticationPackage->Length > AuthenticationPackage->MaximumLength ||
+        !NT_SUCCESS(RtlValidateUnicodeString(0, UserName)) ||
+        !NT_SUCCESS(RtlValidateUnicodeString(0, LogonDomain)) ||
+        UserName->Length > MAXUSHORT - sizeof(WCHAR) ||
+        LogonDomain->Length > MAXUSHORT - sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
+
+    /* LsapLogonUser deletes the session on failure, including partial metadata.
+     * Copy only counted data from the package, never unused buffer capacity. */
     Session->LogonType = LogonType;
-
-    Status = RtlValidateUnicodeString(0, UserName);
+    Status = RtlDuplicateUnicodeString(RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE,
+                                       UserName, &Session->UserName);
     if (!NT_SUCCESS(Status))
-        return STATUS_INVALID_PARAMETER;
+        return Status;
 
-    /* UserName is mandatory and cannot be an empty string */
-    TRACE("UserName %wZ\n", UserName);
-    Session->UserName.Buffer = RtlAllocateHeap(RtlGetProcessHeap(),
-                                               HEAP_ZERO_MEMORY,
-                                               UserName->MaximumLength);
-    if (Session->UserName.Buffer == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    Session->UserName.Length = UserName->Length;
-    Session->UserName.MaximumLength = UserName->MaximumLength;
-    RtlCopyMemory(Session->UserName.Buffer, UserName->Buffer, UserName->MaximumLength);
-
-    Status = RtlValidateUnicodeString(0, LogonDomain);
+    Status = RtlDuplicateUnicodeString(RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE,
+                                       LogonDomain, &Session->LogonDomain);
     if (!NT_SUCCESS(Status))
-    {
-        /* Cleanup and fail */
-        if (Session->UserName.Buffer != NULL)
-            RtlFreeHeap(RtlGetProcessHeap(), 0, Session->UserName.Buffer);
-
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    /* LogonDomain is optional and can be an empty string */
-    TRACE("LogonDomain %wZ\n", LogonDomain);
-    if (LogonDomain->Length)
-    {
-        Session->LogonDomain.Buffer = RtlAllocateHeap(RtlGetProcessHeap(),
-                                                      HEAP_ZERO_MEMORY,
-                                                      LogonDomain->MaximumLength);
-        if (Session->LogonDomain.Buffer == NULL)
-        {
-            /* Cleanup and fail */
-            if (Session->UserName.Buffer != NULL)
-                RtlFreeHeap(RtlGetProcessHeap(), 0, Session->UserName.Buffer);
-
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        Session->LogonDomain.Length = LogonDomain->Length;
-        Session->LogonDomain.MaximumLength = LogonDomain->MaximumLength;
-        RtlCopyMemory(Session->LogonDomain.Buffer, LogonDomain->Buffer, LogonDomain->MaximumLength);
-    }
-    else
-    {
-        RtlInitEmptyUnicodeString(&Session->LogonDomain, NULL, 0);
-    }
+        return Status;
 
     Length = RtlLengthSid(Sid);
-    Session->Sid = RtlAllocateHeap(RtlGetProcessHeap(), HEAP_ZERO_MEMORY, Length);
-    if (Session->Sid == NULL)
-    {
-        /* Cleanup and fail */
-        if (Session->LogonDomain.Buffer != NULL)
-            RtlFreeHeap(RtlGetProcessHeap(), 0, Session->LogonDomain.Buffer);
-        if (Session->UserName.Buffer != NULL)
-            RtlFreeHeap(RtlGetProcessHeap(), 0, Session->UserName.Buffer);
-
+    Session->Sid = RtlAllocateHeap(RtlGetProcessHeap(), 0, Length);
+    if (!Session->Sid)
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
 
     RtlCopyMemory(Session->Sid, Sid, Length);
 
-    return STATUS_SUCCESS;
+    return RtlAnsiStringToUnicodeString(&Session->AuthenticationPackage,
+                                         AuthenticationPackage, TRUE);
 }
 
 
@@ -210,6 +267,9 @@ LsapDeleteLogonSession(IN PLUID LogonId)
     if (Session == NULL)
         return STATUS_NO_SUCH_LOGON_SESSION;
 
+    if (Session == &SystemSession || Session == &AnonymousSession)
+        return STATUS_BAD_LOGON_SESSION_STATE;
+
     TRACE("LsapDeleteLogonSession(0x%08lx%08lx)\n",
           LogonId->HighPart, LogonId->LowPart);
 
@@ -229,14 +289,9 @@ LsapDeleteLogonSession(IN PLUID LogonId)
     if (Session->Sid != NULL)
         RtlFreeHeap(RtlGetProcessHeap(), 0, Session->Sid);
 
-    if (Session->UserName.Buffer != NULL)
-        RtlFreeHeap(RtlGetProcessHeap(), 0, Session->UserName.Buffer);
-
-    if (Session->LogonDomain.Buffer != NULL)
-        RtlFreeHeap(RtlGetProcessHeap(), 0, Session->LogonDomain.Buffer);
-
-    if (Session->AuthenticationPackage.Buffer != NULL)
-        RtlFreeHeap(RtlGetProcessHeap(), 0, Session->AuthenticationPackage.Buffer);
+    RtlFreeUnicodeString(&Session->UserName);
+    RtlFreeUnicodeString(&Session->LogonDomain);
+    RtlFreeUnicodeString(&Session->AuthenticationPackage);
 
     if (Session->LogonServer.Buffer != NULL)
         RtlFreeHeap(RtlGetProcessHeap(), 0, Session->LogonServer.Buffer);
