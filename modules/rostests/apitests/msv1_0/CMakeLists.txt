@@ -1,0 +1,5 @@
+add_executable(msv1_0_apitest initialize.c testlist.c)
+target_link_libraries(msv1_0_apitest wine ${PSEH_LIB})
+set_module_type(msv1_0_apitest win32cui)
+add_importlibs(msv1_0_apitest msvcrt kernel32 ntdll)
+add_rostests_file(TARGET msv1_0_apitest)
