@@ -75,6 +75,21 @@ smbclient -U routerqa ls 10.0.2.2 routertest incoming
 - Exit codes are 0 for success, 1 for connection or operation failure, and
   2 for invalid arguments or password input. `--help` prints the syntax.
 
+## Require SMB3 encryption
+
+Use `-e` or `--encrypt` with a named account. This applies to share enumeration,
+one-shot commands and the entire interactive session. The first example offers
+SMB 3.0, 3.0.2 and 3.1.1. The second requires 3.1.1.
+
+```bat
+smbclient -e -U routerqa shares 10.0.2.2
+smbclient --encrypt -U routerqa -m 3.1.1 shell 10.0.2.2 routertest
+```
+
+The client requires encryption after session setup and fails if the server
+cannot provide it. It rejects `-N`, SMB1 and SMB2.1 with this option. Without
+the option, libsmb2 can still encrypt when the server or share requires it.
+
 ## Windows Server 2003 on an isolated network
 
 Use `-m NT1` or `-m 1.0` explicitly for SMB1. The client never falls back to
@@ -110,6 +125,11 @@ names. Verify the directory listing and compare the source and upload hashes
 on the server. Repeating either transfer with the same destination should
 fail. Check that a guest connection fails and Samba logs the named account
 for the successful transfers.
+
+For the encrypted case, require encryption on the test share and use the
+two commands above. Verify the server's encryption policy and check for
+SMB3 transform headers in both directions. A dialect of 3.1.1 alone does
+not demonstrate encryption.
 
 On an isolated Windows Server 2003 fixture, create a short share name such
 as `routertest`. Run `shares` with both `-m NT1` and `-m 1.0` using the same
