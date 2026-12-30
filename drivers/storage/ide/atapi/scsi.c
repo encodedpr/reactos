@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     SCSI I/O queue and requests handling
  * COPYRIGHT:   Copyright 2026 Dmitry Borisov <di.sean@protonmail.com>
+ *              Copyright 2026 Samuel Serapión Vega
  */
 
 /* INCLUDES *******************************************************************/
@@ -228,7 +229,7 @@ AtaReqReleaseResources(
 
         DmaOperations->PutScatterGatherList(DmaAdapter,
                                             Request->SgList,
-                                            !!(Request->Flags & REQUEST_FLAG_DATA_IN));
+                                            !!(Request->Flags & REQUEST_FLAG_DATA_OUT));
     }
     else if (Request->Flags & REQUEST_FLAG_HAS_RESERVED_MAPPING)
     {
@@ -620,7 +621,7 @@ AtaReqGetScatterGatherList(
                                                  Request->DataTransferLength,
                                                  AtaReqPreparePrdTable,
                                                  Request,
-                                                 !!(Request->Flags & REQUEST_FLAG_DATA_IN));
+                                                 !!(Request->Flags & REQUEST_FLAG_DATA_OUT));
     if (NT_SUCCESS(Status))
         return TRUE;
 
