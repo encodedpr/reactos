@@ -40,7 +40,7 @@ NTSTATUS
 NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, PSecBuffer Out);
 
 NTSTATUS
-NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In);
+NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, PHANDLE PeerToken);
 
 NTSTATUS
 NtlmLocalAuthenticate(PNTLM_EXCHANGE Client, PNTLM_EXCHANGE Server, PSecBuffer Out);

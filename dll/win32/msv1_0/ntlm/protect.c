@@ -205,13 +205,29 @@ NtlmProtectMessage(
     NTSTATUS Status;
     ULONG i;
 
-    if (!(State->Flags & NTLMSSP_NEGOTIATE_SIGN) ||
-        (Seal && !(State->Flags & NTLMSSP_NEGOTIATE_SEAL)))
+    if (Seal && !(State->Flags & NTLMSSP_NEGOTIATE_SEAL))
         return SEC_E_UNSUPPORTED_FUNCTION;
 
     Status = ValidateMessage(Message, &Token);
     if (!NT_SUCCESS(Status))
         return Status;
+
+    /* ALWAYS_SIGN alone is framing for contexts with no integrity service.
+     * A negotiated SIGN or SEAL must never use this marker. */
+    if (!(State->Flags & NTLMSSP_NEGOTIATE_SIGN))
+    {
+        static const NTLM_SIGNATURE Marker = {1, {0}, 0};
+        if (Seal || (State->Flags & NTLMSSP_NEGOTIATE_SEAL) ||
+            !(State->Flags & NTLMSSP_NEGOTIATE_ALWAYS_SIGN))
+            return SEC_E_UNSUPPORTED_FUNCTION;
+        if (Verify)
+            return Token->cbBuffer == sizeof(Marker) &&
+                   RtlEqualMemory(Token->pvBuffer, &Marker, sizeof(Marker))
+                   ? STATUS_SUCCESS : SEC_E_MESSAGE_ALTERED;
+        RtlCopyMemory(Token->pvBuffer, &Marker, sizeof(Marker));
+        Token->cbBuffer = sizeof(Marker);
+        return STATUS_SUCCESS;
+    }
 
     /* [MS-NLMP] 3.4.4.2 signs plaintext in descriptor order. */
     ComputeSignature(Direction, Message, Verify && Seal, &Expected);

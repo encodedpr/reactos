@@ -19,6 +19,9 @@ NTSTATUS
 NtlmUserMessage(LSA_SEC_HANDLE Context, BOOLEAN Verify, BOOLEAN Seal, PSecBufferDesc Message);
 
 NTSTATUS
+NtlmQueryToken(LSA_SEC_HANDLE Context, PHANDLE Token);
+
+NTSTATUS
 NtlmContextSizes(LSA_SEC_HANDLE Context, PSecPkgContext_Sizes Sizes);
 
 NTSTATUS

@@ -58,6 +58,46 @@ GetLogonByLogonId(
 }
 
 
+/* LSASS owns the default logon lifetime. Confirm the AP's established identity
+ * without retaining any caller buffers or passwords. The SRM creates SYSTEM
+ * during boot, before LsaApLogonUserEx2 can create an ordinary list entry. */
+NTSTATUS NTAPI
+SpAcceptCredentials(SECURITY_LOGON_TYPE Type, PUNICODE_STRING Name,
+                    PSECPKG_PRIMARY_CRED Primary, PSECPKG_SUPPLEMENTAL_CRED Supplemental)
+{
+    static const LUID System = SYSTEM_LUID;
+    PLOGON_LIST_ENTRY Entry;
+    NTSTATUS Status = STATUS_NO_SUCH_LOGON_SESSION;
+
+    if (!Primary || !Name || !Name->Length || !Name->Buffer ||
+        (!Primary->LogonId.HighPart && !Primary->LogonId.LowPart) ||
+        !NT_SUCCESS(RtlValidateUnicodeString(0, Name)) ||
+        !NT_SUCCESS(RtlValidateUnicodeString(0, &Primary->DownlevelName)) ||
+        !NT_SUCCESS(RtlValidateUnicodeString(0, &Primary->DomainName)))
+        return STATUS_INVALID_PARAMETER;
+    if (!PackageInitialized)
+        return STATUS_NO_SUCH_LOGON_SESSION;
+    if (Supplemental || Primary->Password.Length || Primary->OldPassword.Length ||
+        (Type != Interactive && Type != Service && Type != Batch))
+        return STATUS_NOT_SUPPORTED;
+    if (!Primary->UserSid || !RtlValidSid(Primary->UserSid) ||
+        !RtlEqualUnicodeString(Name, &Primary->DownlevelName, TRUE))
+        return STATUS_INVALID_PARAMETER;
+    if (RtlEqualLuid(&Primary->LogonId, &System))
+        return Type == Service && IsWellKnownSid(Primary->UserSid, WinLocalSystemSid) ?
+               STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+
+    RtlAcquireResourceShared(&LogonListResource, TRUE);
+    Entry = GetLogonByLogonId(&Primary->LogonId);
+    if (Entry && Entry->LogonType == Type &&
+        RtlEqualUnicodeString(Name, &Entry->UserName, TRUE) &&
+        RtlEqualUnicodeString(&Primary->DomainName, &Entry->LogonDomainName, TRUE))
+        Status = STATUS_SUCCESS;
+    RtlReleaseResource(&LogonListResource);
+    return Status;
+}
+
+
 static
 NTSTATUS
 BuildInteractiveProfileBuffer(IN PLSA_CLIENT_REQUEST ClientRequest,

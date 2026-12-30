@@ -17,10 +17,13 @@
 #define NEGOTIATE_SEAL          0x00000020
 #define TARGET_TYPE_SERVER      0x00020000
 #define NEGOTIATE_TARGET_INFO   0x00800000
+#define NEGOTIATE_VERSION       0x02000000
 #define NEGOTIATE_KEY_EXCH      0x40000000
-/* Unicode, NTLM, extended session security, version and 128-bit protection. */
-#define REQUIRED_FLAGS          0x22080201
+/* Unicode, NTLM, extended session security and 128-bit protection. */
+#define SECURITY_FLAGS          0x20080201
+#define REQUIRED_FLAGS          (SECURITY_FLAGS | NEGOTIATE_VERSION)
 #define OPTIONAL_FLAGS          (NEGOTIATE_SIGN | NEGOTIATE_SEAL | 0x80008004)
+#define CHALLENGE_BASE          48
 #define CHALLENGE_HEADER        56
 #define AUTH_HEADER             88
 #define MAX_TOKEN               1904
@@ -223,8 +226,7 @@ NtlmChallenge(PNTLM_EXCHANGE State, PSecBuffer In, PSecBuffer Out, ULONG Require
     return STATUS_SUCCESS;
 }
 
-/* Require timestamped target information. This profile always authenticates the
- * entire negotiation and has no fallback to an older response format. */
+/* Only the explicit client may supply its own timestamp. */
 static NTSTATUS
 CheckTargetInfo(const BYTE *Info, ULONG Size, const BYTE **Time, ULONG *FlagsOffset)
 {
@@ -243,7 +245,7 @@ CheckTargetInfo(const BYTE *Info, ULONG Size, const BYTE **Time, ULONG *FlagsOff
         switch (Type)
         {
             case 0:
-                if (Length || Offset != Size || !Computer || !Domain || !*Time)
+                if (Length || Offset != Size || !Computer || !Domain)
                     return SEC_E_INVALID_TOKEN;
                 return STATUS_SUCCESS;
 
@@ -321,23 +323,26 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
 {
     const BYTE *Challenge, *Info, *Time;
     BYTE Nonce[8], *Auth, *Nt, *Blob, *Pairs;
-    ULONG Flags, FlagsOffset, Offset, Size;
-    USHORT InfoLength, NtLength;
+    ULONG Flags, FlagsOffset, Offset, Size, Header;
+    USHORT InfoLength, NtLength, LmLength;
+    FILETIME Timestamp;
     NTSTATUS Status;
 
     if (!Id || !Id->UserLength)
         return SEC_E_NO_CREDENTIALS;
     if (!State->NegotiateLength || State->NegotiateLength > sizeof(State->Negotiate) ||
-        !CheckMessage(In, 2, CHALLENGE_HEADER, sizeof(State->Challenge)))
+        !CheckMessage(In, 2, CHALLENGE_BASE, sizeof(State->Challenge)))
         return SEC_E_INVALID_TOKEN;
     Challenge = In->pvBuffer;
     Flags = Read32(Challenge + 20);
-    if ((Flags & REQUIRED_FLAGS) != REQUIRED_FLAGS || !(Flags & NEGOTIATE_TARGET_INFO) ||
+    if ((Flags & SECURITY_FLAGS) != SECURITY_FLAGS || !(Flags & NEGOTIATE_TARGET_INFO) ||
         (Flags & NEGOTIATE_KEY_EXCH) ||
         ((Flags ^ State->Flags) & (NEGOTIATE_SIGN | NEGOTIATE_SEAL)))
         return SEC_E_UNSUPPORTED_FUNCTION;
-    if (!CheckField(Challenge + 12, CHALLENGE_HEADER, In->cbBuffer) ||
-        !CheckField(Challenge + 40, CHALLENGE_HEADER, In->cbBuffer))
+    /* Older peers put the payload at byte 48 when VERSION is absent. */
+    Header = (Flags & NEGOTIATE_VERSION) ? CHALLENGE_HEADER : CHALLENGE_BASE;
+    if (!CheckField(Challenge + 12, Header, In->cbBuffer) ||
+        !CheckField(Challenge + 40, Header, In->cbBuffer))
         return SEC_E_INVALID_TOKEN;
     InfoLength = Read16(Challenge + 40);
     if (!InfoLength)
@@ -347,9 +352,17 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
     if (Status != STATUS_SUCCESS)
         return Status;
 
+    /* [MS-NLMP] 3.1.5.1.2 uses client time if the server omitted MsvAvTimestamp.
+     * Keep the transcript MIC and never send an LM proof. */
+    LmLength = Time ? 24 : 0;
+    if (Time)
+        RtlCopyMemory(&Timestamp, Time, sizeof(Timestamp));
+    else
+        GetSystemTimeAsFileTime(&Timestamp);
+
     /* 16-byte proof, 28-byte client header, AV pairs and four reserved bytes. */
     NtLength = (USHORT)(48 + InfoLength + (FlagsOffset ? 0 : 8));
-    Size = AUTH_HEADER + Id->DomainLength + Id->UserLength + 24 + NtLength;
+    Size = AUTH_HEADER + Id->DomainLength + Id->UserLength + LmLength + NtLength;
     if (!Out || !Out->pvBuffer || Size > MAX_TOKEN || Out->cbBuffer < Size)
         return SEC_E_BUFFER_TOO_SMALL;
     if (!RtlGenRandom(Nonce, sizeof(Nonce)))
@@ -358,14 +371,14 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
     /* Input and output may refer to the same application buffer. */
     RtlCopyMemory(State->Challenge, Challenge, In->cbBuffer);
     State->ChallengeLength = In->cbBuffer;
-    Time = State->Challenge + (Time - Challenge);
     Info = State->Challenge + (Info - Challenge);
     Auth = Out->pvBuffer;
     RtlZeroMemory(Auth, Size);
     RtlCopyMemory(Auth, "NTLMSSP", 8);
     Write32(Auth + 8, 3);
     Write32(Auth + 60, Flags);
-    SetVersion(Auth + 64);
+    if (Flags & NEGOTIATE_VERSION)
+        SetVersion(Auth + 64);
     Offset = AUTH_HEADER;
     SetField(Auth + 28, Offset, Id->DomainLength);
     RtlCopyMemory(Auth + Offset, Id->Domain, Id->DomainLength);
@@ -375,15 +388,15 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
     Offset += Id->UserLength;
     SetField(Auth + 44, Offset, 0);
     /* A timestamped challenge requires a zero LM response. */
-    SetField(Auth + 12, Offset, 24);
-    Offset += 24;
+    SetField(Auth + 12, Offset, LmLength);
+    Offset += LmLength;
     SetField(Auth + 20, Offset, NtLength);
     SetField(Auth + 52, Size, 0);
 
     Nt = Auth + Offset;
     Blob = Nt + 16;
     Blob[0] = Blob[1] = 1;
-    RtlCopyMemory(Blob + 8, Time, sizeof(FILETIME));
+    RtlCopyMemory(Blob + 8, &Timestamp, sizeof(Timestamp));
     RtlCopyMemory(Blob + 16, Nonce, sizeof(Nonce));
     Pairs = Blob + 28;
     RtlCopyMemory(Pairs, Info, InfoLength);
@@ -496,7 +509,7 @@ NtlmValidateNetwork(PLSA_SAM_PWD_DATA Data, PSAMPR_USER_INFO_BUFFER Account)
 /* Use the normal LSA network logon path, including account restrictions.
  * The caller still verifies the MIC before publishing an SSPI context. */
 static NTSTATUS
-ValidateWithLsa(const NTLM_EXCHANGE *State, const BYTE *Auth, BYTE *Key)
+ValidateWithLsa(const NTLM_EXCHANGE *State, const BYTE *Auth, BYTE *Key, PHANDLE PeerToken)
 {
     struct
     {
@@ -550,6 +563,8 @@ ValidateWithLsa(const NTLM_EXCHANGE *State, const BYTE *Auth, BYTE *Key)
         Profile->MessageType == MsV1_0Lm20LogonProfile)
     {
         RtlCopyMemory(Key, Profile->UserSessionKey, MSV1_0_USER_SESSION_KEY_LENGTH);
+        *PeerToken = Token;
+        Token = NULL;
         Status = STATUS_SUCCESS;
     }
     else
@@ -565,8 +580,9 @@ ValidateWithLsa(const NTLM_EXCHANGE *State, const BYTE *Auth, BYTE *Key)
 }
 
 NTSTATUS
-NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In)
+NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, PHANDLE PeerToken)
 {
+    HANDLE Token = NULL;
     const BYTE *Auth, *Response, *Blob, *Info, *Time;
     ULONG Offset, Size, FlagsOffset;
     BYTE Proof[16], Key[16], Mic[16];
@@ -608,6 +624,8 @@ NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In)
     Status = CheckTargetInfo(Info, Size, &Time, &FlagsOffset);
     if (Status != STATUS_SUCCESS)
         return Status;
+    if (!Time)
+        return SEC_E_INVALID_TOKEN;
 
     /* Match the issued target attributes and timestamp before accepting the MIC. */
     if (!FlagsOffset || Read32(Info + FlagsOffset) != AV_MIC ||
@@ -628,7 +646,7 @@ NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In)
     }
     else
     {
-        Status = ValidateWithLsa(State, Auth, Key);
+        Status = ValidateWithLsa(State, Auth, Key, &Token);
         if (!NT_SUCCESS(Status))
             return Status;
     }
@@ -637,8 +655,12 @@ NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In)
     if (EqualDigest(Mic, Auth + 72))
     {
         RtlCopyMemory(State->Key, Key, sizeof(Key));
+        *PeerToken = Token;
+        Token = NULL;
         Status = STATUS_SUCCESS;
     }
+    if (Token)
+        NtClose(Token);
     RtlSecureZeroMemory(Key, sizeof(Key));
     RtlSecureZeroMemory(Proof, sizeof(Proof));
     RtlSecureZeroMemory(Mic, sizeof(Mic));

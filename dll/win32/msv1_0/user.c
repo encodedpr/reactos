@@ -49,11 +49,8 @@ UsrSpVerifySignature(
     _In_ ULONG MessageSeqNo,
     _In_ PULONG pfQOP)
 {
-    NTSTATUS Status = NtlmUserMessage(phContext, TRUE, FALSE, pMessage);
-
-    if (NT_SUCCESS(Status) && pfQOP)
-        *pfQOP = 0;
-    return Status;
+    /* The NTLM provider leaves the optional QOP output untouched. */
+    return NtlmUserMessage(phContext, TRUE, FALSE, pMessage);
 }
 
 NTSTATUS
@@ -87,9 +84,7 @@ UsrSpGetContextToken(
     _In_ LSA_SEC_HANDLE ContextHandle,
     _Inout_ PHANDLE ImpersonationToken)
 {
-    TRACE("UsrSpGetContextToken(0x%p 0x%p)\n",
-          ContextHandle, ImpersonationToken);
-    return STATUS_NOT_IMPLEMENTED;
+    return NtlmQueryToken(ContextHandle, ImpersonationToken);
 }
 
 NTSTATUS
