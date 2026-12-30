@@ -11,6 +11,9 @@
  */
 
 #include <advapi32.h>
+#if defined(_M_IX86) || defined(_M_X64)
+#include <intrin.h>
+#endif
 #include <ntsecapi.h>
 #include <ksecioctl.h>
 #include <md4.h>
@@ -595,51 +598,50 @@ BOOL WINAPI SystemFunction035(LPCSTR lpszDllFilePath)
  *  dwLen    [I] Number of random bytes to fetch.
  *
  * RETURNS
- *  Always TRUE in my tests
+ *  TRUE if the entire request was satisfied, FALSE otherwise.
  */
 BOOLEAN
 WINAPI
 SystemFunction036(PVOID pbBuffer, ULONG dwLen)
 {
-    ////////////////////////////////////////////////////////////////
-    //////////////////// B I G   W A R N I N G  !!! ////////////////
-    // This function will output numbers based on the tick count. //
-    // It will NOT OUTPUT CRYPTOGRAPHIC-SAFE RANDOM NUMBERS !!!    //
-    ////////////////////////////////////////////////////////////////
-
-    DWORD dwSeed;
-    PBYTE pBuffer;
-    ULONG uPseudoRandom;
-    LARGE_INTEGER time;
-    static ULONG uCounter = 17;
-
-    if(!pbBuffer || !dwLen)
-    {
-        /* This function always returns TRUE, even if invalid parameters were passed. (verified under WinXP SP2) */
+    if (!dwLen)
         return TRUE;
+    if (!pbBuffer)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
 
-    /* Get the first seed from the performance counter */
-    QueryPerformanceCounter(&time);
-    dwSeed = time.LowPart ^ time.HighPart ^ RtlUlongByteSwap(uCounter++);
-
-    /* We will access the buffer bytewise */
-    pBuffer = (PBYTE)pbBuffer;
-
-    do
+    /* Both CryptoAPI and BCrypt call back here. KsecDD still uses RtlRandomEx. */
+#if defined(_M_IX86) || defined(_M_X64)
+    if (IsProcessorFeaturePresent(PF_RDRAND_INSTRUCTION_AVAILABLE))
     {
-        /* Use the pseudo random number generator RtlRandom, which outputs a 4-byte value and a new seed */
-        uPseudoRandom = RtlRandom(&dwSeed);
+        ULONG Offset = 0;
+        unsigned int Word;
 
-        do
+        while (Offset < dwLen)
         {
-            /* Get each byte from the pseudo random number and store it in the buffer */
-            *pBuffer = (BYTE)(uPseudoRandom >> 8 * (dwLen % 3) & 0xFF);
-            ++pBuffer;
-        } while(--dwLen % 3);
-    } while(dwLen);
+            ULONG Size = min(sizeof(Word), dwLen - Offset);
+            ULONG Retries = 10;
 
-    return TRUE;
+            /* Intel DRNG guide, section 5.2.1. Only the status indicates success. */
+            while (!_rdrand32_step(&Word))
+            {
+                if (!Retries--)
+                {
+                    RtlSecureZeroMemory(pbBuffer, Offset);
+                    SetLastError(NTE_FAIL);
+                    return FALSE;
+                }
+            }
+            RtlCopyMemory((PBYTE)pbBuffer + Offset, &Word, Size);
+            Offset += Size;
+        }
+        return TRUE;
+    }
+#endif
+    SetLastError(NTE_FAIL);
+    return FALSE;
 }
 
 HANDLE KsecDeviceHandle;
