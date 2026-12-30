@@ -24,6 +24,7 @@ typedef struct
     int (*Connect)(char *Host, const char *Share, const char *User, const char *Domain,
                    int Dialect);
     BOOL (*Disconnect)(void);
+    BOOL (*ListShares)(void);
     BOOL (*Path)(enum SMB_ACTION Action, const char *Path, const char *Destination);
     BOOL (*Open)(const char *Path, BOOL Upload, uint64_t *Size);
     int (*Read)(BYTE *Buffer, DWORD Count, uint64_t Offset);
@@ -36,4 +37,3 @@ extern const SMB_BACKEND Smb2;
 extern const SMB_BACKEND Smb1;
 #endif
 BOOL ReadPassword(char *Password);
-int ListShares(void);

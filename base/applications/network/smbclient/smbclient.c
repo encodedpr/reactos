@@ -20,10 +20,10 @@ Usage(int Result)
     puts("Usage: smbclient (-U USER [-W DOMAIN] | -N) [-m VERSION] COMMAND");
     puts("  Default: SMB2/3. Use -m 2.1 or -m 3.1.1 to require that version.");
 #ifdef WITH_SMB1
-    puts("  -m NT1 or -m 1.0 selects signed SMB1 explicitly. Use -U for file commands.");
+    puts("  -m NT1 or -m 1.0 selects signed SMB1. Use -U for shares and file commands.");
     puts("  -m NT1 negotiate SERVER   (no credentials)");
 #endif
-    puts("  shares SERVER   (SMB2/3 only)");
+    puts("  shares SERVER");
     puts("  shell SERVER SHARE");
     puts("  ls SERVER SHARE [DIRECTORY]");
     puts("  get SERVER SHARE REMOTE LOCAL");
@@ -469,7 +469,7 @@ int main(int argc, char **argv)
     Probe = Legacy && !strcmp(Command, "negotiate") && argc == 2;
     if (Probe ? (User || Guest || Domain) : (User ? Guest : (!Guest || Domain || Legacy)))
         return Usage(2);
-    Shares = !Legacy && !strcmp(Command, "shares") && argc == 2;
+    Shares = !strcmp(Command, "shares") && argc == 2;
     RunShell = !strcmp(Command, "shell") && argc == 3;
     List = !strcmp(Command, "ls") && (argc == 3 || argc == 4);
     Get = !strcmp(Command, "get") && argc == 5;
@@ -490,7 +490,7 @@ int main(int argc, char **argv)
     if (!Result && !Probe)
     {
         if (Shares)
-            Result = ListShares();
+            Result = !Backend->ListShares();
         else if (RunShell)
             Result = Shell();
         else

@@ -311,6 +311,80 @@ ConnectTree(const char *Host, const char *Share)
     return TRUE;
 }
 
+/* RAP NetShareEnum level 1, as used by Samba-TNG's cli_RNetShareEnum. */
+static BOOL
+ListShares(void)
+{
+    static const char Descriptors[] = "WrLeh\0B13BWz";
+    const WORD Capacity = 32768;
+    DWORD Params, Data, Bytes, Count, Index;
+    WORD Status;
+
+    Begin(0x25, 14); /* SMB_COM_TRANSACTION on IPC$ */
+    Put16(37, 8);
+    Put16(39, Capacity);
+    if (!Name("\\PIPE\\LANMAN"))
+        return FALSE;
+    Params = Length;
+    Put16(Params, 0); /* NetShareEnum */
+    memcpy(Packet + Params + 2, Descriptors, sizeof(Descriptors));
+    Length += 2 + sizeof(Descriptors);
+    Put16(Length, 1);
+    Put16(Length + 2, Capacity);
+    Length += 4;
+    Put16(33, (WORD)(Length - Params));
+    Put16(51, Get16(33));
+    Put16(53, (WORD)Params);
+    Put16(57, (WORD)Length);
+    if (!Exchange(10, 0))
+        return FALSE;
+
+    Params = Get16(41);
+    Data = Get16(47);
+    Bytes = Get16(45);
+    /* Only consume a complete transaction. Never print a partial share list. */
+    if (Packet[32] != 10 || Get16(33) != Get16(39) || Get16(35) != Bytes ||
+        Get16(43) || Get16(49) || Params < 55 || Get16(39) < 2 ||
+        Params + Get16(39) > Length || Bytes > Capacity ||
+        (Bytes && (Data < Params + Get16(39) || Data + Bytes > Length)))
+        goto Invalid;
+    Status = Get16(Params);
+    if (Status)
+    {
+        fprintf(stderr, "RAP NetShareEnum returned %u.\n", Status);
+        return FALSE;
+    }
+    if (Get16(39) != 8)
+        goto Invalid;
+    Count = Get16(Params + 4);
+    if (Count != Get16(Params + 6) || Count > Bytes / 20)
+        goto Invalid;
+
+    /* Each 20-byte record starts with a 13-byte, NUL-terminated OEM name. */
+    for (Index = 0; Index < Count; Index++)
+    {
+        const BYTE *Name = Packet + Data + Index * 20;
+        if (!*Name || !memchr(Name, 0, 13))
+            goto Invalid;
+    }
+    for (Index = 0; Index < Count; Index++)
+    {
+        WCHAR Wide[13];
+        char Text[13 * 4];
+        const char *Name = (const char *)Packet + Data + Index * 20;
+
+        if (!MultiByteToWideChar(CP_OEMCP, 0, Name, -1, Wide, ARRAYSIZE(Wide)) ||
+            !WideCharToMultiByte(CP_UTF8, 0, Wide, -1, Text, sizeof(Text), NULL, NULL))
+            goto Invalid;
+        puts(Text);
+    }
+    return TRUE;
+
+Invalid:
+    fputs("Invalid or incomplete RAP share list.\n", stderr);
+    return FALSE;
+}
+
 /* FIND_FIRST2 / FIND_NEXT2, SMB_FIND_FILE_BOTH_DIRECTORY_INFO. */
 static BOOL
 List(const char *Directory)
@@ -569,4 +643,4 @@ Write(const BYTE *Buffer, DWORD Count, uint64_t Offset)
     return Get16(37);
 }
 
-const SMB_BACKEND Smb1 = {Connect, Disconnect, PathAction, Open, Read, Write, Close};
+const SMB_BACKEND Smb1 = {Connect, Disconnect, ListShares, PathAction, Open, Read, Write, Close};

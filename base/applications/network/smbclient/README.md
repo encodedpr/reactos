@@ -64,7 +64,7 @@ smbclient -U routerqa ls 10.0.2.2 routertest incoming
 - Use `-N` instead of `-U USER` only for a server that permits guest access.
 - Omit `-m` for SMB2/3 negotiation only. Add `-m 2.1` or `-m 3.1.1` before the
   command to require that dialect. Signing does not encrypt file contents.
-- `shares` uses SRVSVC on IPC$. Server policy can restrict this separately
+- `shares` uses SRVSVC on IPC$ for SMB2/3. Server policy can restrict this separately
   from access to a known share. Use share-relative remote paths with forward
   slashes. Quote arguments containing spaces. Local paths use Win32 ANSI APIs.
   Prefer ASCII for command arguments since libsmb2 expects UTF-8.
@@ -82,14 +82,19 @@ SMB1. The first command below checks negotiation without credentials.
 
 ```bat
 smbclient -m NT1 negotiate 10.0.2.3
+smbclient -m NT1 -U labuser shares 10.0.2.3
 smbclient -m NT1 -U labuser shell 10.0.2.3 routertest
 smbclient -m 1.0 -U labuser ls 10.0.2.3 routertest
 ```
 
-Use a known share with the same shell and one-shot file commands as above.
+The NT1 `shares` command uses RAP NetShareEnum on IPC$ and prints one name
+per line. RAP can omit names longer than 12 OEM bytes. If a server disables
+RAP or a share is missing, use its known name with `shell` or `ls`. Incomplete
+or fragmented RAP replies fail the command.
+
 NT1 requires direct TCP over IPv4, Unicode, extended security and signed
-NTLMv2 sessions. Files must be smaller than 4 GiB. Guest access (`-N`) and
-share enumeration (`shares`) are available only with SMB2/3.
+NTLMv2 sessions. Files must be smaller than 4 GiB. Guest access (`-N`)
+is available only with SMB2/3.
 
 To omit SMB1 entirely, configure the Router build with
 `-DSMBCLIENT_ENABLE_SMB1=OFF` and rebuild `smbclient`. The NT1 code uses
@@ -105,3 +110,9 @@ names. Verify the directory listing and compare the source and upload hashes
 on the server. Repeating either transfer with the same destination should
 fail. Check that a guest connection fails and Samba logs the named account
 for the successful transfers.
+
+On an isolated Windows Server 2003 fixture, create a short share name such
+as `routertest`. Run `shares` with both `-m NT1` and `-m 1.0` using the same
+account. Check for one signed session and one line matching `routertest`
+per invocation, then run `ls` against that name. Both guest mode and a
+missing username must be rejected for NT1 enumeration.

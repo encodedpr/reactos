@@ -28,16 +28,16 @@ Success(int Status)
     return !Status;
 }
 
-int
+static BOOL
 ListShares(void)
 {
     struct smb2_share_enum_reply *Reply;
     uint32_t Index;
-    int Result = 1;
+    BOOL Ok = FALSE;
 
     Reply = smb2_share_enum_sync(Context, SMB2_SHARE_INFO_0);
     if (!Reply)
-        return !Success(1);
+        return Success(1);
 
     if (Reply->level == SMB2_SHARE_INFO_0 && (!Reply->entries_read || Reply->share_info.info_0))
     {
@@ -48,10 +48,10 @@ ListShares(void)
                 break;
             puts(Name);
         }
-        Result = Index != Reply->entries_read;
+        Ok = Index == Reply->entries_read;
     }
     smb2_free_data(Context, Reply);
-    return Result;
+    return Ok;
 }
 
 static int
@@ -199,4 +199,4 @@ Close(BOOL Upload)
     return Success(smb2_close(Context, File)) && Ok;
 }
 
-const SMB_BACKEND Smb2 = {Connect, Disconnect, PathAction, Open, Read, Write, Close};
+const SMB_BACKEND Smb2 = {Connect, Disconnect, ListShares, PathAction, Open, Read, Write, Close};
