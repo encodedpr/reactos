@@ -37,7 +37,12 @@ NTSTATUS
 NtlmChallenge(PNTLM_EXCHANGE State, PSecBuffer In, PSecBuffer Out, ULONG RequiredFlags);
 
 NTSTATUS
-NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, PSecBuffer Out);
+NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, PSecBuffer Out,
+                 PCUNICODE_STRING Target);
+
+NTSTATUS
+NtlmDefaultAuthenticate(PLUID Id, PNTLM_EXCHANGE State, PUNICODE_STRING Target,
+                        PSecBuffer In, PSecBuffer Out);
 
 NTSTATUS
 NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, PHANDLE PeerToken);

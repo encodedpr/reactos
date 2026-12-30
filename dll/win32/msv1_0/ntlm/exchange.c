@@ -318,8 +318,52 @@ ComputeMic(const NTLM_EXCHANGE *State, const BYTE *Key, const BYTE *Auth,
     RtlSecureZeroMemory(&Hmac, sizeof(Hmac));
 }
 
+/* CheckTargetInfo has already validated the AV lengths. Only a computer
+ * name can match a requested service host. This is not mutual authentication. */
+static BOOLEAN
+MatchTarget(PCUNICODE_STRING Target, const BYTE *Info, ULONG Size)
+{
+    UNICODE_STRING Host = *Target, Name;
+    WCHAR Buffer[512];
+    ULONG Offset = 0, i;
+
+    for (i = 0; i < Target->Length / sizeof(WCHAR); ++i)
+    {
+        if (!Target->Buffer[i])
+            return FALSE;
+        if (Target->Buffer[i] == L'/')
+        {
+            if (i == 0 || Host.Buffer != Target->Buffer)
+                return FALSE;
+            Host.Buffer += i + 1;
+            Host.Length -= (i + 1) * sizeof(WCHAR);
+        }
+    }
+    if (!Host.Length)
+        return FALSE;
+    while (Size - Offset >= 4)
+    {
+        USHORT Type = Read16(Info + Offset);
+        USHORT Length = Read16(Info + Offset + 2);
+        Offset += 4;
+        if (Length > Size - Offset)
+            return FALSE;
+        if ((Type == AV_COMPUTER || Type == 3) && Length == Host.Length && Length <= sizeof(Buffer))
+        {
+            RtlCopyMemory(Buffer, Info + Offset, Length);
+            Name.Buffer = Buffer;
+            Name.Length = Name.MaximumLength = Length;
+            if (RtlEqualUnicodeString(&Host, &Name, TRUE))
+                return TRUE;
+        }
+        Offset += Length;
+    }
+    return FALSE;
+}
+
 NTSTATUS
-NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, PSecBuffer Out)
+NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, PSecBuffer Out,
+                 PCUNICODE_STRING Target)
 {
     const BYTE *Challenge, *Info, *Time;
     BYTE Nonce[8], *Auth, *Nt, *Blob, *Pairs;
@@ -351,6 +395,9 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
     Status = CheckTargetInfo(Info, InfoLength, &Time, &FlagsOffset);
     if (Status != STATUS_SUCCESS)
         return Status;
+
+    if (Target && (!Time || !MatchTarget(Target, Info, InfoLength)))
+        return SEC_E_WRONG_PRINCIPAL;
 
     /* [MS-NLMP] 3.1.5.1.2 uses client time if the server omitted MsvAvTimestamp.
      * Keep the transcript MIC and never send an LM proof. */
@@ -519,28 +566,15 @@ ValidateWithLsa(const NTLM_EXCHANGE *State, const BYTE *Auth, BYTE *Key, PHANDLE
     } Request = {0};
     PMSV1_0_LM20_LOGON Logon = &Request.Logon;
     PMSV1_0_LM20_LOGON_PROFILE Profile = NULL;
-    LSA_STRING Name, Origin;
-    TOKEN_SOURCE Source = { "NTLM" };
-    QUOTA_LIMITS Quotas;
-    ULONG Package, Size = 0;
-    LUID LogonId;
-    HANDLE Lsa, Token = NULL;
+    ULONG Size = 0;
+    HANDLE Token = NULL;
     NTSTATUS Status, SubStatus;
 
     if (!Read16(Auth + 36) || (Read16(Auth + 36) & 1) || (Read16(Auth + 28) & 1) ||
         Read16(Auth + 36) >= sizeof(Request.User) || Read16(Auth + 28) >= sizeof(Request.Domain))
         return SEC_E_INVALID_TOKEN;
-    Status = LsaConnectUntrusted(&Lsa);
-    if (!NT_SUCCESS(Status))
+    if (!LsaFunctions || !LsaFunctions->CallPackageEx)
         return SEC_E_NO_AUTHENTICATING_AUTHORITY;
-    RtlInitAnsiString(&Name, MSV1_0_PACKAGE_NAME);
-    RtlInitAnsiString(&Origin, "NTLM");
-    Status = LsaLookupAuthenticationPackage(Lsa, &Name, &Package);
-    if (!NT_SUCCESS(Status) || !AllocateLocallyUniqueId(&Source.SourceIdentifier))
-    {
-        LsaDeregisterLogonProcess(Lsa);
-        return SEC_E_NO_AUTHENTICATING_AUTHORITY;
-    }
     Logon->MessageType = MsV1_0NetworkLogon;
     Logon->ParameterControl = MSV1_0_RETURN_PROFILE_PATH;
     Logon->UserName.Buffer = Request.User;
@@ -555,10 +589,9 @@ ValidateWithLsa(const NTLM_EXCHANGE *State, const BYTE *Auth, BYTE *Key, PHANDLE
     Logon->CaseSensitiveChallengeResponse.Length = Read16(Auth + 20);
     Logon->CaseSensitiveChallengeResponse.MaximumLength = Read16(Auth + 20);
     RtlCopyMemory(Request.Response, Auth + Read32(Auth + 24), Read16(Auth + 20));
-    Status = LsaLogonUser(Lsa, &Origin, Network, Package, &Request, sizeof(Request), NULL,
-                          &Source, (PVOID *)&Profile, &Size, &LogonId, &Token, &Quotas, &SubStatus);
+    Status = LsaFunctions->CallPackageEx(NULL, &Request, &Token, sizeof(Request),
+                                         (PVOID *)&Profile, &Size, &SubStatus);
     RtlSecureZeroMemory(&Request, sizeof(Request));
-    LsaDeregisterLogonProcess(Lsa);
     if (NT_SUCCESS(Status) && Token && Profile && Size >= sizeof(*Profile) &&
         Profile->MessageType == MsV1_0Lm20LogonProfile)
     {

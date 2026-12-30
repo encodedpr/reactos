@@ -101,7 +101,8 @@ UsrSpQueryContextAttributes(
     if (ContextAttribute == SECPKG_ATTR_KEY_INFO && Buffer)
     {
         PSecPkgContext_KeyInfoW Info = Buffer;
-        NTSTATUS Status = NtlmValidateMappedContext(ContextHandle);
+        NTSTATUS Status = LsaFunctions ? NtlmValidateMappedContext(ContextHandle) :
+                                       NtlmCheckUserContext(ContextHandle);
         if (!NT_SUCCESS(Status))
             return Status;
 

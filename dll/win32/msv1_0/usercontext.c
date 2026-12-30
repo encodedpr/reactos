@@ -63,9 +63,29 @@ NtlmShutdownUserContexts(VOID)
 static NTSTATUS
 GetOwner(LSA_SEC_HANDLE Id, PSECPKG_CLIENT_INFO Owner)
 {
-    if (!Id || !UsrFunctions || !LsaFunctions)
+    HANDLE Token;
+    TOKEN_STATISTICS Statistics;
+    ULONG Size;
+    NTSTATUS Status;
+
+    if (!Id || !UsrFunctions)
         return SEC_E_INVALID_HANDLE;
-    return LsaFunctions->GetClientInfo(Owner);
+    if (LsaFunctions)
+        return LsaFunctions->GetClientInfo(Owner);
+
+    /* A mapped client has no LSA table. Capture the effective caller locally. */
+    Status = NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, TRUE, &Token);
+    if (Status == STATUS_NO_TOKEN)
+        Status = NtOpenProcessToken(NtCurrentProcess(), TOKEN_QUERY, &Token);
+    if (!NT_SUCCESS(Status))
+        return SEC_E_INVALID_HANDLE;
+    Status = NtQueryInformationToken(Token, TokenStatistics, &Statistics, sizeof(Statistics), &Size);
+    NtClose(Token);
+    if (!NT_SUCCESS(Status))
+        return SEC_E_INVALID_HANDLE;
+    Owner->ProcessID = GetCurrentProcessId();
+    Owner->LogonId = Statistics.AuthenticationId;
+    return STATUS_SUCCESS;
 }
 
 /* An ID is unique even across logons. Check ownership for every use and release. */
@@ -101,9 +121,12 @@ UsrSpInitUserModeContext(
     Status = GetOwner(ContextHandle, &Owner);
     if (!NT_SUCCESS(Status))
         return Status;
-    Status = NtlmValidateMappedContext(ContextHandle);
-    if (!NT_SUCCESS(Status))
-        return Status;
+    if (LsaFunctions)
+    {
+        Status = NtlmValidateMappedContext(ContextHandle);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
 
     Item = UsrFunctions->AllocateHeap(sizeof(*Item));
     if (!Item)
@@ -121,6 +144,19 @@ UsrSpInitUserModeContext(
     RtlLeaveCriticalSection(&UserLock);
     if (!NT_SUCCESS(Status))
         DestroyUserContext(Item);
+    return Status;
+}
+
+NTSTATUS
+NtlmCheckUserContext(LSA_SEC_HANDLE Context)
+{
+    SECPKG_CLIENT_INFO Owner;
+    NTSTATUS Status = GetOwner(Context, &Owner);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    RtlEnterCriticalSection(&UserLock);
+    Status = FindUserContext(Context, &Owner) ? STATUS_SUCCESS : SEC_E_INVALID_HANDLE;
+    RtlLeaveCriticalSection(&UserLock);
     return Status;
 }
 

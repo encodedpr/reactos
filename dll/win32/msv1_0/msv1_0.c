@@ -9,6 +9,7 @@
 /* INCLUDES ****************************************************************/
 
 #include "precomp.h"
+#include "ntlm/exchange.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msv1_0);
 
@@ -21,6 +22,8 @@ typedef struct _LOGON_LIST_ENTRY
     UNICODE_STRING LogonDomainName;
     UNICODE_STRING LogonServer;
     SECURITY_LOGON_TYPE LogonType;
+    NTLM_IDENTITY Outbound;
+    BOOLEAN Accepted;
 } LOGON_LIST_ENTRY, *PLOGON_LIST_ENTRY;
 
 /* GLOBALS *****************************************************************/
@@ -87,16 +90,38 @@ SpAcceptCredentials(SECURITY_LOGON_TYPE Type, PUNICODE_STRING Name,
         return Type == Service && IsWellKnownSid(Primary->UserSid, WinLocalSystemSid) ?
                STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 
-    RtlAcquireResourceShared(&LogonListResource, TRUE);
+    RtlAcquireResourceExclusive(&LogonListResource, TRUE);
     Entry = GetLogonByLogonId(&Primary->LogonId);
     if (Entry && Entry->LogonType == Type &&
         RtlEqualUnicodeString(Name, &Entry->UserName, TRUE) &&
         RtlEqualUnicodeString(&Primary->DomainName, &Entry->LogonDomainName, TRUE))
+    {
+        Entry->Accepted = TRUE;
         Status = STATUS_SUCCESS;
+    }
     RtlReleaseResource(&LogonListResource);
     return Status;
 }
 
+
+/* Use the authenticated logon's credential only inside the package. The
+ * per-connection mapping never contains the reusable outbound identity. */
+NTSTATUS
+NtlmDefaultAuthenticate(PLUID Id, PNTLM_EXCHANGE State, PUNICODE_STRING Target,
+                        PSecBuffer In, PSecBuffer Out)
+{
+    NTSTATUS Status = SEC_E_NO_CREDENTIALS;
+    PLOGON_LIST_ENTRY Entry;
+
+    if (!PackageInitialized)
+        return Status;
+    RtlAcquireResourceShared(&LogonListResource, TRUE);
+    Entry = GetLogonByLogonId(Id);
+    if (Entry && Entry->Accepted && Entry->Outbound.UserLength)
+        Status = NtlmAuthenticate(State, &Entry->Outbound, In, Out, Target);
+    RtlReleaseResource(&LogonListResource);
+    return Status;
+}
 
 static
 NTSTATUS
@@ -1485,14 +1510,14 @@ LsaApLogonTerminated(
 
     TRACE("LsaApLogonTerminated()\n");
 
-    /* Remove the given logon entry from the list */
+    RtlAcquireResourceExclusive(&LogonListResource, TRUE);
     LogonEntry = GetLogonByLogonId(LogonId);
-    if (LogonEntry != NULL)
-    {
-        RtlAcquireResourceExclusive(&LogonListResource, TRUE);
+    if (LogonEntry)
         RemoveEntryList(&LogonEntry->ListEntry);
-        RtlReleaseResource(&LogonListResource);
-
+    RtlReleaseResource(&LogonListResource);
+    if (LogonEntry)
+    {
+        RtlSecureZeroMemory(&LogonEntry->Outbound, sizeof(LogonEntry->Outbound));
         if (LogonEntry->UserName.Buffer)
             RtlFreeHeap(RtlGetProcessHeap(), 0, LogonEntry->UserName.Buffer);
 
@@ -1916,6 +1941,22 @@ LsaApLogonUserEx2(IN PLSA_CLIENT_REQUEST ClientRequest,
         }
 
         LogonEntry->LogonType = LogonType;
+
+        /* Only a successful local account logon can supply outbound defaults.
+         * Use the same NTLMv2 identity setup as explicit credentials. */
+        if (!SpecialAccount && LogonType != Network && ErasePassword && ErasePassword->Length)
+        {
+            SEC_WINNT_AUTH_IDENTITY_W Input = {0};
+            Input.Flags = SEC_WINNT_AUTH_IDENTITY_UNICODE;
+            Input.User = LogonUserName->Buffer;
+            Input.UserLength = LogonUserName->Length / sizeof(WCHAR);
+            Input.Domain = LogonDomain->Buffer;
+            Input.DomainLength = LogonDomain->Length / sizeof(WCHAR);
+            Input.Password = ErasePassword->Buffer;
+            Input.PasswordLength = ErasePassword->Length / sizeof(WCHAR);
+            if (!NT_SUCCESS(NtlmSetIdentity(&LogonEntry->Outbound, &Input)))
+                RtlSecureZeroMemory(&LogonEntry->Outbound, sizeof(LogonEntry->Outbound));
+        }
 
         RtlAcquireResourceExclusive(&LogonListResource, TRUE);
         InsertTailList(&LogonListHead, &LogonEntry->ListEntry);

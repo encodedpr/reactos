@@ -26,3 +26,6 @@ NtlmContextSizes(LSA_SEC_HANDLE Context, PSecPkgContext_Sizes Sizes);
 
 NTSTATUS
 NtlmUserSessionKey(LSA_SEC_HANDLE Context, PSecPkgContext_SessionKey Result);
+
+NTSTATUS
+NtlmCheckUserContext(LSA_SEC_HANDLE Context);

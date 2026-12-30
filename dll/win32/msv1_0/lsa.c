@@ -9,7 +9,6 @@
 #include "ntlm/exchange.h"
 #include "ntlm/protect.h"
 #include "ntlm/context.h"
-#include <subsys/lsass/ntlmlocal.h>
 
 #include "wine/debug.h"
 WINE_DEFAULT_DEBUG_CHANNEL(msv1_0);
@@ -27,7 +26,10 @@ typedef struct _NTLM_HANDLE
     BOOLEAN Established;
     BOOLEAN Default;
     BOOLEAN Local;
-    HANDLE Port;
+    HANDLE LocalOwner;
+    DWORD Started;
+    USHORT TargetLength;
+    WCHAR Target[512];
     HANDLE Token;
     ULONG Use;
     ULONG Requirements;
@@ -97,149 +99,11 @@ SpInitialize(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-LocalPort(PHANDLE Port)
-{
-    LSA_STRING Name;
-    ULONG Id;
-    NTSTATUS Status;
-
-    *Port = NULL;
-    Status = LsaConnectUntrusted(Port);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    RtlInitAnsiString(&Name, LSAP_LOCAL_NAME);
-    Status = LsaLookupAuthenticationPackage(*Port, &Name, &Id);
-    if (!NT_SUCCESS(Status) || Id != LSAP_LOCAL_ID)
-    {
-        LsaDeregisterLogonProcess(*Port);
-        *Port = NULL;
-        return NT_SUCCESS(Status) ? STATUS_INVALID_PARAMETER : Status;
-    }
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-LocalCall(HANDLE Port, ULONG Operation, PNTLM_EXCHANGE Exchange, PSecBuffer Auth, PHANDLE Token)
-{
-    LSAP_LOCAL_REQUEST Request = {0};
-    LSAP_LOCAL_REPLY *Reply = NULL;
-    ULONG Length = 0;
-    NTSTATUS Status, Protocol = STATUS_UNSUCCESSFUL;
-
-    if (Exchange->NegotiateLength > sizeof(Request.Negotiate) ||
-        Exchange->ChallengeLength > sizeof(Request.Challenge))
-        return SEC_E_INVALID_TOKEN;
-    Request.Operation = Operation;
-    Request.NegotiateLength = Exchange->NegotiateLength;
-    Request.ChallengeLength = Exchange->ChallengeLength;
-    RtlCopyMemory(Request.Negotiate, Exchange->Negotiate, Request.NegotiateLength);
-    RtlCopyMemory(Request.Challenge, Exchange->Challenge, Request.ChallengeLength);
-    if (Auth)
-    {
-        if (Auth->cbBuffer != sizeof(Request.Authenticate))
-            return SEC_E_INVALID_TOKEN;
-        RtlCopyMemory(Request.Authenticate, Auth->pvBuffer, sizeof(Request.Authenticate));
-    }
-    if (Operation == LocalJoin)
-        RtlCopyMemory(Request.ContextKey, Exchange->Key, sizeof(Request.ContextKey));
-    Status = LsaCallAuthenticationPackage(Port, LSAP_LOCAL_ID, &Request, sizeof(Request),
-                                           (PVOID *)&Reply, &Length, &Protocol);
-    RtlSecureZeroMemory(&Request, sizeof(Request));
-    if (NT_SUCCESS(Status))
-        Status = Protocol;
-    if (NT_SUCCESS(Status) && Operation == LocalFinish)
-    {
-        if (Reply && Length == sizeof(*Reply) && Reply->ClientToken)
-        {
-            RtlCopyMemory(Exchange->Key, Reply->ContextKey, sizeof(Exchange->Key));
-            *Token = Reply->ClientToken;
-        }
-        else
-            Status = SEC_E_INVALID_TOKEN;
-    }
-    if (Reply)
-    {
-        RtlSecureZeroMemory(Reply, Length);
-        LsaFreeReturnBuffer(Reply);
-    }
-    return Status;
-}
-
-static VOID
-CloseOffer(PNTLM_HANDLE Item)
-{
-    if (Item->Port)
-    {
-        LocalCall(Item->Port, LocalCancel, &Item->Exchange, NULL, NULL);
-        LsaDeregisterLogonProcess(Item->Port);
-        Item->Port = NULL;
-    }
-}
-
-static VOID
-StartOffer(PNTLM_HANDLE Item)
-{
-    if (NT_SUCCESS(LocalPort(&Item->Port)) &&
-        !NT_SUCCESS(LocalCall(Item->Port, LocalOffer, &Item->Exchange, NULL, NULL)))
-    {
-        LsaDeregisterLogonProcess(Item->Port);
-        Item->Port = NULL;
-    }
-}
-
-static NTSTATUS
-JoinOffer(HANDLE Port, PNTLM_HANDLE Item, PSecBuffer In, PSecBuffer Out)
-{
-    NTLM_EXCHANGE Peer = {0};
-    NTSTATUS Status;
-    const ULONG Services = NTLMSSP_NEGOTIATE_SIGN | NTLMSSP_NEGOTIATE_SEAL;
-
-    if (In->cbBuffer < 56 || In->cbBuffer > sizeof(Peer.Challenge))
-        return SEC_E_INVALID_TOKEN;
-    RtlCopyMemory(&Peer.Flags, (BYTE *)In->pvBuffer + 20, sizeof(Peer.Flags));
-    if ((Peer.Flags ^ Item->Exchange.Flags) & Services)
-        return SEC_E_LOGON_DENIED;
-    Peer.NegotiateLength = Item->Exchange.NegotiateLength;
-    RtlCopyMemory(Peer.Negotiate, Item->Exchange.Negotiate, Peer.NegotiateLength);
-    Peer.ChallengeLength = In->cbBuffer;
-    RtlCopyMemory(Peer.Challenge, In->pvBuffer, In->cbBuffer);
-
-    Status = NtlmLocalAuthenticate(&Item->Exchange, &Peer, Out);
-    if (NT_SUCCESS(Status) && !NT_SUCCESS(LocalCall(Port, LocalJoin, &Peer, Out, NULL)))
-    {
-        RtlSecureZeroMemory(Out->pvBuffer, Out->cbBuffer);
-        RtlSecureZeroMemory(Item->Exchange.Key, sizeof(Item->Exchange.Key));
-        Status = SEC_E_NO_CREDENTIALS;
-    }
-    RtlSecureZeroMemory(&Peer, sizeof(Peer));
-    return Status;
-}
-
-static NTSTATUS
-FinishOffer(PNTLM_HANDLE Item, PSecBuffer In)
-{
-    NTSTATUS Status;
-
-    Status = LocalCall(Item->Port, LocalFinish, &Item->Exchange, In, &Item->Token);
-    LsaDeregisterLogonProcess(Item->Port);
-    Item->Port = NULL;
-    if (!NT_SUCCESS(Status))
-        return SEC_E_LOGON_DENIED;
-    Status = NtlmLocalAccept(&Item->Exchange, In);
-    if (!NT_SUCCESS(Status))
-    {
-        NtClose(Item->Token);
-        Item->Token = NULL;
-        RtlSecureZeroMemory(Item->Exchange.Key, sizeof(Item->Exchange.Key));
-    }
-    return Status;
-}
-
 static VOID
 DestroyHandle(PNTLM_HANDLE Item)
 {
-    CloseOffer(Item);
+    if (Item->LocalOwner)
+        NtClose(Item->LocalOwner);
     if (Item->Token)
         NtClose(Item->Token);
     RtlSecureZeroMemory(Item, sizeof(*Item));
@@ -599,34 +463,30 @@ GetToken(PSecBufferDesc Buffers, BOOLEAN Input, PSecBuffer *Token)
     return STATUS_SUCCESS;
 }
 
-/* Wine also matches a pending local challenge. The caller's effective LUID
- * must own both endpoints and have an active LSA session. No wire message
- * alone can authorize a local call. */
+/* Both endpoints are now in LSASS. Use the live inbound context and
+ * equivalent effective tokens instead of a separate local offer cache. */
 static NTSTATUS
 LocalAuthenticate(PNTLM_HANDLE Item, PSecBuffer In, PSecBuffer Out)
 {
-    static const LUID Anonymous = ANONYMOUS_LOGON_LUID;
-    PSECURITY_LOGON_SESSION_DATA Session = NULL;
     PLIST_ENTRY Entry;
+    HANDLE Token;
     NTSTATUS Status;
+    BOOLEAN Equal;
+    OBJECT_ATTRIBUTES Attributes;
+    SECURITY_QUALITY_OF_SERVICE Qos = {sizeof(Qos), SecurityImpersonation,
+                                       SECURITY_STATIC_TRACKING, TRUE};
 
-    HANDLE Port;
-    Status = LocalPort(&Port);
-    if (NT_SUCCESS(Status))
-    {
-        Status = JoinOffer(Port, Item, In, Out);
-        LsaDeregisterLogonProcess(Port);
-        return Status;
-    }
-    /* Private pairs hosted on Windows do not have the ReactOS port extension. */
-    if (Status != STATUS_NO_SUCH_PACKAGE || RtlEqualLuid(&Item->LogonId, &Anonymous))
+    if (!LsaFunctions->OpenTokenByLogonId)
         return SEC_E_NO_CREDENTIALS;
     for (Entry = Handles.Flink; Entry != &Handles; Entry = Entry->Flink)
     {
         PNTLM_HANDLE Peer = CONTAINING_RECORD(Entry, NTLM_HANDLE, Entry);
 
         if (!Peer->IsContext || !Peer->Default || Peer->Established || Peer->Local ||
-            Peer->Use != SECPKG_CRED_INBOUND || Peer->ProcessId != Item->ProcessId ||
+            Peer->Use != SECPKG_CRED_INBOUND || !Peer->LocalOwner ||
+            (DWORD)(GetTickCount() - Peer->Started) >= 30000 ||
+            ((Peer->Exchange.Flags ^ Item->Exchange.Flags) &
+             (NTLMSSP_NEGOTIATE_SIGN | NTLMSSP_NEGOTIATE_SEAL)) ||
             !RtlEqualLuid(&Peer->LogonId, &Item->LogonId) ||
             Peer->Exchange.ChallengeLength != In->cbBuffer ||
             !RtlEqualMemory(Peer->Exchange.Challenge, In->pvBuffer, In->cbBuffer) ||
@@ -635,24 +495,37 @@ LocalAuthenticate(PNTLM_HANDLE Item, PSecBuffer In, PSecBuffer Out)
                             Item->Exchange.NegotiateLength))
             continue;
 
-        Status = LsaGetLogonSessionData(&Item->LogonId, &Session);
-        if (!NT_SUCCESS(Status) || !Session)
-            return SEC_E_NO_CREDENTIALS;
-        Status = RtlEqualLuid(&Session->LogonId, &Item->LogonId) && Session->Sid ?
-                 STATUS_SUCCESS : SEC_E_NO_CREDENTIALS;
-        LsaFreeReturnBuffer(Session);
+        Status = LsaFunctions->OpenTokenByLogonId(&Item->LogonId, &Token);
         if (!NT_SUCCESS(Status))
-            return Status;
+            return SEC_E_NO_CREDENTIALS;
+        Status = NtCompareTokens(Token, Peer->LocalOwner, &Equal);
+        if (NT_SUCCESS(Status) && Equal)
+        {
+            InitializeObjectAttributes(&Attributes, NULL, 0, NULL, NULL);
+            Attributes.SecurityQualityOfService = &Qos;
+            Status = NtDuplicateToken(Token, TOKEN_QUERY | TOKEN_IMPERSONATE, &Attributes,
+                                      TRUE, TokenImpersonation, &Peer->Token);
+        }
+        else
+            Status = SEC_E_NO_CREDENTIALS;
+        NtClose(Token);
+        if (!NT_SUCCESS(Status))
+            return SEC_E_NO_CREDENTIALS;
         Status = NtlmLocalAuthenticate(&Item->Exchange, &Peer->Exchange, Out);
         if (NT_SUCCESS(Status))
             Peer->Local = TRUE;
+        else
+        {
+            NtClose(Peer->Token);
+            Peer->Token = NULL;
+        }
         return Status;
     }
     return SEC_E_NO_CREDENTIALS;
 }
 
 static NTSTATUS
-AdvanceContext(BOOLEAN Server, LSA_SEC_HANDLE Cred, LSA_SEC_HANDLE Context,
+AdvanceContext(BOOLEAN Server, PUNICODE_STRING Target, LSA_SEC_HANDLE Cred, LSA_SEC_HANDLE Context,
                ULONG Requirements, PSecBufferDesc Input, PLSA_SEC_HANDLE NewContext,
                PSecBufferDesc Output, PULONG Attributes, PTimeStamp Expiry,
                PBOOLEAN Mapped, PSecBuffer Data)
@@ -668,6 +541,9 @@ AdvanceContext(BOOLEAN Server, LSA_SEC_HANDLE Cred, LSA_SEC_HANDLE Context,
 
     if (!LsaFunctions)
         return SEC_E_INVALID_HANDLE;
+    if (Target && (!NT_SUCCESS(RtlValidateUnicodeString(0, Target)) ||
+                   Target->Length >= sizeof(Item->Target)))
+        return SEC_E_INVALID_TOKEN;
     if (!NewContext || !Attributes || !Expiry || !Mapped || !Data)
         return STATUS_INVALID_PARAMETER;
     /* Optional features not granted by NTLM must not be echoed as granted. */
@@ -723,6 +599,11 @@ AdvanceContext(BOOLEAN Server, LSA_SEC_HANDLE Cred, LSA_SEC_HANDLE Context,
         Item->Requirements = Requirements;
         Item->Credential = Cred;
         Item->Default = Source->Default;
+        if (Target && Target->Length)
+        {
+            Item->TargetLength = Target->Length;
+            RtlCopyMemory(Item->Target, Target->Buffer, Target->Length);
+        }
         Item->Identity = Source->Identity;
         if (Server)
             Status = NtlmChallenge(&Item->Exchange, In, Out, Flags);
@@ -735,8 +616,11 @@ AdvanceContext(BOOLEAN Server, LSA_SEC_HANDLE Cred, LSA_SEC_HANDLE Context,
             DestroyHandle(Item);
             goto Done;
         }
-        if (Server && Item->Default)
-            StartOffer(Item);
+        if (Server && Item->Default && LsaFunctions->OpenTokenByLogonId)
+        {
+            Item->Started = GetTickCount();
+            LsaFunctions->OpenTokenByLogonId(&Item->LogonId, &Item->LocalOwner);
+        }
         Status = SEC_I_CONTINUE_NEEDED;
     }
     else
@@ -753,6 +637,18 @@ AdvanceContext(BOOLEAN Server, LSA_SEC_HANDLE Cred, LSA_SEC_HANDLE Context,
             goto Done;
         }
 
+        if (Target && Target->Length &&
+            (Target->Length != Item->TargetLength ||
+             !RtlEqualMemory(Item->Target, Target->Buffer, Target->Length)))
+        {
+            Status = SEC_E_WRONG_PRINCIPAL;
+            goto Done;
+        }
+        if (!Item->Default && Item->TargetLength)
+        {
+            Status = SEC_E_UNSUPPORTED_FUNCTION;
+            goto Done;
+        }
         Packed = LsaFunctions->AllocateLsaHeap(sizeof(*Packed));
         if (!Packed)
         {
@@ -760,19 +656,21 @@ AdvanceContext(BOOLEAN Server, LSA_SEC_HANDLE Cred, LSA_SEC_HANDLE Context,
             goto Done;
         }
         if (Server && Item->Local)
-            Status = NtlmLocalAccept(&Item->Exchange, In);
-        else if (Server && Item->Port && In->cbBuffer == sizeof(((LSAP_LOCAL_REQUEST *)0)->Authenticate))
-            Status = FinishOffer(Item, In);
+            Status = (DWORD)(GetTickCount() - Item->Started) < 30000 ?
+                     NtlmLocalAccept(&Item->Exchange, In) : SEC_E_LOGON_DENIED;
         else if (Server)
-        {
-            CloseOffer(Item);
             Status = NtlmAccept(&Item->Exchange, Item->Default ? NULL : &Item->Identity,
                                 In, &Item->Token);
+        else if (Item->Default && Item->TargetLength)
+        {
+            UNICODE_STRING Name = {Item->TargetLength, Item->TargetLength, Item->Target};
+            Status = Client.Restricted ? SEC_E_NO_CREDENTIALS :
+                     NtlmDefaultAuthenticate(&Item->LogonId, &Item->Exchange, &Name, In, Out);
         }
         else if (Item->Default)
             Status = LocalAuthenticate(Item, In, Out);
         else
-            Status = NtlmAuthenticate(&Item->Exchange, &Item->Identity, In, Out);
+            Status = NtlmAuthenticate(&Item->Exchange, &Item->Identity, In, Out, NULL);
         if (!NT_SUCCESS(Status))
         {
             /* A rejected challenge produced no response token. */
@@ -781,6 +679,11 @@ AdvanceContext(BOOLEAN Server, LSA_SEC_HANDLE Cred, LSA_SEC_HANDLE Context,
             goto Done;
         }
 
+        if (Item->LocalOwner)
+        {
+            NtClose(Item->LocalOwner);
+            Item->LocalOwner = NULL;
+        }
         Flags = Item->Exchange.Flags;
         Status = NtlmInitializeProtection(Packed, Item->Exchange.Key, Server, Flags);
         RtlSecureZeroMemory(&Item->Exchange, sizeof(Item->Exchange));
@@ -851,9 +754,7 @@ LsaSpInitLsaModeContext(
     _Out_ PBOOLEAN MappedContext,
     _Out_ PSecBuffer ContextData)
 {
-    if (TargetName && TargetName->Length)
-        return SEC_E_UNSUPPORTED_FUNCTION;
-    return AdvanceContext(FALSE, CredentialHandle, ContextHandle, ContextRequirements,
+    return AdvanceContext(FALSE, TargetName, CredentialHandle, ContextHandle, ContextRequirements,
                           InputBuffers, NewContextHandle, OutputBuffers, ContextAttributes,
                           ExpirationTime, MappedContext, ContextData);
 }
@@ -873,7 +774,7 @@ LsaSpAcceptLsaModeContext(
     _Out_ PBOOLEAN MappedContext,
     _Out_ PSecBuffer ContextData)
 {
-    return AdvanceContext(TRUE, CredentialHandle, ContextHandle, ContextRequirements,
+    return AdvanceContext(TRUE, NULL, CredentialHandle, ContextHandle, ContextRequirements,
                           InputBuffer, NewContextHandle, OutputBuffer, ContextAttributes,
                           ExpirationTime, MappedContext, ContextData);
 }
