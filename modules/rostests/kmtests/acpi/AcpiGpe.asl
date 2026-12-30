@@ -5,14 +5,15 @@
  * COPYRIGHT:   Copyright 2026 Samuel Serapion
  *
  * Compile with iasl AcpiGpe.asl and add -acpitable file=AcpiGpe.aml to QEMU.
- * Reserve I/O 0x506-0x509 for test-only register pairs. For a write trace,
- * attach one isa-debugcon per byte with readback=0. Only 0x507 should get
- * an enable write of 0x08. Never load this table on physical hardware.
+ * Reserve I/O 0x506-0x50B for test-only register pairs. For a write trace,
+ * attach one isa-debugcon per byte with readback=0. IRQ 5 must be free.
+ * Expect 0x08 at 0x507, 0x509 and 0x50B. Never load this table on physical hardware.
  */
 DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
 {
     Scope (\_SB)
     {
+        // QEMU i440fx overrides the SCI to active-high, level-triggered in the MADT.
         Device (GPEB)
         {
             Name (_HID, "ACPI0006")
@@ -20,7 +21,7 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (_CRS, ResourceTemplate ()
             {
                 FixedIO (0x0506, 2)
-                IRQ (Level, ActiveLow, Shared) { 9 }
+                IRQ (Level, ActiveHigh, Shared) { 9 }
             })
         }
 
@@ -37,7 +38,7 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (_CRS, ResourceTemplate ()
             {
                 FixedIO (0x0508, 2)
-                IRQ (Level, ActiveLow, Shared) { 5 }
+                IRQ (Level, ActiveHigh, Shared) { 5 }
             })
         }
 
@@ -54,7 +55,53 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (_CRS, ResourceTemplate ()
             {
                 FixedIO (0x0506, 2)
+                IRQ (Level, ActiveHigh, Shared) { 9 }
+            })
+        }
+
+        // IRQ 5 follows the active-high example in ACPI 6.6 section 9.9.
+        // The first three claims must fail before touching the last pair.
+        Device (GBSC)
+        {
+            Name (_HID, "ACPI0006")
+            Name (_UID, 5)
+            Name (_CRS, ResourceTemplate ()
+            {
+                FixedIO (0x050A, 2)
                 IRQ (Level, ActiveLow, Shared) { 9 }
+            })
+        }
+
+        Device (GBEX)
+        {
+            Name (_HID, "ACPI0006")
+            Name (_UID, 6)
+            Name (_CRS, ResourceTemplate ()
+            {
+                FixedIO (0x050A, 2)
+                IRQ (Level, ActiveHigh, Exclusive) { 5 }
+            })
+        }
+
+        Device (GBLO)
+        {
+            Name (_HID, "ACPI0006")
+            Name (_UID, 7)
+            Name (_CRS, ResourceTemplate ()
+            {
+                FixedIO (0x050A, 2)
+                IRQ (Level, ActiveLow, Shared) { 5 }
+            })
+        }
+
+        Device (GSHR)
+        {
+            Name (_HID, "ACPI0006")
+            Name (_UID, 8)
+            Name (_CRS, ResourceTemplate ()
+            {
+                FixedIO (0x050A, 2)
+                IRQ (Level, ActiveHigh, Shared) { 5 }
             })
         }
 
@@ -163,6 +210,46 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (_HID, "PNP0C0E")
             Name (_UID, "KMGPE9")
             Name (_PRW, Package () { Package () { \_SB.GOVR, 2 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        Device (KMI0)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMIRQ0")
+            Name (_PRW, Package () { Package () { \_SB.GBSC, 3 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        Device (KMI1)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMIRQ1")
+            Name (_PRW, Package () { Package () { \_SB.GBEX, 3 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        Device (KMI2)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMIRQ2")
+            Name (_PRW, Package () { Package () { \_SB.GBLO, 3 }, 3 })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        Device (KMI3)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMIRQ3")
+            Name (_PRW, Package () { Package () { \_SB.GSHR, 3 }, 3 })
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
             Method (KMST, 0) { Return (ARMD) }

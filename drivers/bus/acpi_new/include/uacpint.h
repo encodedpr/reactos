@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     uACPI-NT main header
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #pragma once
@@ -19,6 +20,8 @@
 #include <uacpi/status.h>
 #include <uacpi/types.h>
 
+/* Shared bound for the IRQ routing tables and dedicated GPE lines. */
+#define UACPINT_MAX_GSIV 256
 #define UACPINT_POOL_TAG    'IpcA'
 
 #define UACPINT_STA_PRESENT      0x00000001u
@@ -400,11 +403,6 @@ NTAPI
 UacpiNtTearDownInterpreter(
     _In_ PUACPINT_FDO Fdo);
 
-/* Public API version of uACPI's internal uacpi_clear_all_events */
-uacpi_status
-NTAPI
-UacpiNtClearAllEvents(VOID);
-
 /* fwtable.c */
 
 VOID
@@ -524,6 +522,23 @@ UacpiNtFilterPower(
     _In_ PIRP Irp);
 
 /* resource.c */
+
+/* The first block owns the dedicated interrupt until namespace reset. */
+typedef struct _UACPINT_GPE_LINE
+{
+    uacpi_namespace_node *Owner;
+    BOOLEAN Shared;
+    BOOLEAN ActiveHigh;
+} UACPINT_GPE_LINE, *PUACPINT_GPE_LINE;
+
+extern UACPINT_GPE_LINE UacpiNtGpeLines[UACPINT_MAX_GSIV];
+
+BOOLEAN
+NTAPI
+UacpiNtIrqLibGpeCompatible(
+    _In_ ULONG Gsiv,
+    _In_ ULONG Sci,
+    _In_ PUACPINT_GPE_LINE Line);
 
 VOID
 NTAPI

@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     GSIV to IDT vector allocation for the APIC and PIC models
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -26,7 +27,6 @@
 #endif
 
 #define UACPINT_MAX_PROCESSORS          256
-#define UACPINT_MAX_GSIV                256
 #define UACPINT_MAX_MESSAGE_RUNS        128
 #define UACPINT_MAX_IDT_VECTOR          0xFF
 #define UACPINT_ISA_IRQ_COUNT           16
@@ -174,6 +174,7 @@ static PVOID UacpiNtProcessorChangeHandle;
 /* APIC model GSIV state, a zero vector means unassigned */
 static ULONG UacpiNtGsivVector[UACPINT_MAX_GSIV];
 static ULONG UacpiNtGsivLevel[UACPINT_MAX_GSIV / 32];
+UACPINT_GPE_LINE UacpiNtGpeLines[UACPINT_MAX_GSIV];
 static ULONG UacpiNtGsivForcedEdge[UACPINT_MAX_GSIV / 32];
 static ULONG UacpiNtGsivForcedHigh[UACPINT_MAX_GSIV / 32];
 static ULONG UacpiNtGsivForcedLow[UACPINT_MAX_GSIV / 32];
@@ -454,10 +455,11 @@ NTAPI
 UacpiNtGsivIsLevel(
     _In_ ULONG Gsiv)
 {
-    return Gsiv < UACPINT_MAX_GSIV && UacpiNtTestBit(UacpiNtGsivLevel, Gsiv);
+    return Gsiv < UACPINT_MAX_GSIV &&
+           (UacpiNtGpeLines[Gsiv].Owner || UacpiNtTestBit(UacpiNtGsivLevel, Gsiv));
 }
 
-/* A MADT polarity wins, otherwise level lines are active low and edge lines active high */
+/* Explicit MADT polarity takes precedence over the block and trigger defaults. */
 static
 BOOLEAN
 NTAPI
@@ -471,9 +473,33 @@ UacpiNtGsivIsActiveLow(
 
         if (UacpiNtTestBit(UacpiNtGsivForcedLow, Gsiv))
             return TRUE;
+
+        if (UacpiNtGpeLines[Gsiv].Owner)
+            return !UacpiNtGpeLines[Gsiv].ActiveHigh;
     }
 
     return UacpiNtGsivIsLevel(Gsiv);
+}
+
+/* uACPI reuses the first handler without another host callback on a shared GSI. */
+BOOLEAN
+NTAPI
+UacpiNtIrqLibGpeCompatible(
+    _In_ ULONG Gsiv,
+    _In_ ULONG Sci,
+    _In_ PUACPINT_GPE_LINE Line)
+{
+    if (Gsiv >= UACPINT_MAX_GSIV || UacpiNtIrqLibGsivForcedEdge(Gsiv))
+        return FALSE;
+
+    if (Gsiv == Sci || UacpiNtGpeLines[Gsiv].Owner)
+    {
+        return Line->Shared && (Gsiv == Sci || UacpiNtGpeLines[Gsiv].Shared) &&
+               Line->ActiveHigh != UacpiNtGsivIsActiveLow(Gsiv);
+    }
+
+    return !UacpiNtTestBit(Line->ActiveHigh ? UacpiNtGsivForcedLow : UacpiNtGsivForcedHigh,
+                           Gsiv);
 }
 
 static

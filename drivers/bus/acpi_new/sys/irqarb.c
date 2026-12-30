@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Interrupt (GSIV) arbiter and PCI interrupt routing
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -840,6 +841,13 @@ UacpiNtLinkMayJoinLine(
     RTL_RANGE_LIST_ITERATOR Iterator;
     PRTL_RANGE_LIST List;
     PRTL_RANGE Range;
+
+    /* PCI INTx can only join a shared, active-low block. */
+    if (Gsiv < UACPINT_MAX_GSIV && UacpiNtGpeLines[Gsiv].Owner &&
+        (!UacpiNtGpeLines[Gsiv].Shared || UacpiNtGpeLines[Gsiv].ActiveHigh))
+    {
+        return FALSE;
+    }
 
     List = UacpiNtIrqArbiter.PossibleAllocation;
     if (!List)
@@ -1939,47 +1947,6 @@ UacpiNtNotePlacedTriggering(
     }
 }
 
-static
-BOOLEAN
-NTAPI
-UacpiNtIrqFindSuitableRange(
-    _In_ PARBITER_INSTANCE Arbiter,
-    _Inout_ PARBITER_ALLOCATION_STATE State)
-{
-    ULONG Gsiv;
-
-    if (!ArbiterLibFindSuitableRange(Arbiter, State))
-        return FALSE;
-
-    if (State->Start >= UACPINT_MSI_GSIV_BASE)
-        return TRUE;
-
-    /*
-     * A routed device only fits on its routed line, which replaces the library
-     * pick. That line must be free or carry only shared level triggered users.
-     */
-    if (UACPINT_WS_PRT(State->WorkSpace) >= UACPINT_WS_PRT_BIAS)
-    {
-        Gsiv = UACPINT_WS_PRT(State->WorkSpace) - UACPINT_WS_PRT_BIAS;
-        if (Gsiv < State->CurrentMinimum || Gsiv > State->CurrentMaximum)
-            return FALSE;
-
-        if (!UacpiNtLinkMayJoinLine(Gsiv))
-        {
-            DPRINT("uACPI-NT: PDO %p cannot take routed GSIV %u, the line is not shareable\n",
-                   State->Entry ? State->Entry->PhysicalDeviceObject : NULL,
-                   Gsiv);
-            return FALSE;
-        }
-
-        State->Start = Gsiv;
-        State->End = Gsiv;
-    }
-
-    UacpiNtNotePlacedTriggering(State);
-    return TRUE;
-}
-
 /**
  * @brief Whether the PCI driver owns a PDO whose interrupt is an INTx pin.
  *
@@ -2025,6 +1992,100 @@ UacpiNtIrqIsPciDevice(
 
     /* ProgIf bits 0 and 2 put the primary and secondary channel in native mode */
     return ((ClassDword >> 8) & 0x05) != 0;
+}
+
+/* The host connects dedicated lines before their block PDOs are enumerated. */
+static
+BOOLEAN
+NTAPI
+UacpiNtGpeLineAvailable(
+    _In_ PARBITER_ALLOCATION_STATE State)
+{
+    PUACPINT_GPE_LINE Line;
+    PIO_RESOURCE_DESCRIPTOR Descriptor;
+    PDEVICE_OBJECT Pdo;
+    PUACPINT_PDO Owner;
+
+    if (State->Start >= UACPINT_MAX_GSIV)
+        return TRUE;
+
+    Line = &UacpiNtGpeLines[State->Start];
+    if (!Line->Owner)
+        return TRUE;
+
+    Descriptor = State->CurrentAlternative->Descriptor;
+    if (!Descriptor || (Descriptor->Flags & CM_RESOURCE_INTERRUPT_LATCHED))
+        return FALSE;
+
+    Pdo = State->Entry ? State->Entry->PhysicalDeviceObject : NULL;
+    if (Line->Shared)
+    {
+        /* A PCI INTx request may have no _PRT route. */
+        return Descriptor->ShareDisposition == CmResourceShareShared &&
+               (!Line->ActiveHigh || (Pdo && !UacpiNtIrqIsPciDevice(Pdo)));
+    }
+
+    if (!Pdo || Pdo->DriverObject != GlobalAcpiDriverObj)
+        return FALSE;
+
+    Owner = Pdo->DeviceExtension;
+    return Owner->Shared.Type == UacpiNtDevObjPdo && Owner->Node == Line->Owner;
+}
+
+static
+BOOLEAN
+NTAPI
+UacpiNtIrqFindSuitableRange(
+    _In_ PARBITER_INSTANCE Arbiter,
+    _Inout_ PARBITER_ALLOCATION_STATE State)
+{
+    ULONG Gsiv;
+
+    if (!ArbiterLibFindSuitableRange(Arbiter, State))
+        return FALSE;
+
+    if (State->Start >= UACPINT_MSI_GSIV_BASE)
+        return TRUE;
+
+    /*
+     * A routed device only fits on its routed line, which replaces the library
+     * pick. That line must be free or carry only shared level triggered users.
+     */
+    if (UACPINT_WS_PRT(State->WorkSpace) >= UACPINT_WS_PRT_BIAS)
+    {
+        Gsiv = UACPINT_WS_PRT(State->WorkSpace) - UACPINT_WS_PRT_BIAS;
+        if (Gsiv < State->CurrentMinimum || Gsiv > State->CurrentMaximum)
+            return FALSE;
+
+        if (!UacpiNtLinkMayJoinLine(Gsiv))
+        {
+            DPRINT("uACPI-NT: PDO %p cannot take routed GSIV %u, the line is not shareable\n",
+                   State->Entry ? State->Entry->PhysicalDeviceObject : NULL,
+                   Gsiv);
+            return FALSE;
+        }
+
+        State->Start = Gsiv;
+        State->End = Gsiv;
+    }
+
+    /* ArbiterLib searches downwards. Only an unrouted request can move. */
+    while (!UacpiNtGpeLineAvailable(State))
+    {
+        if (UACPINT_WS_PRT(State->WorkSpace) >= UACPINT_WS_PRT_BIAS ||
+            (State->CurrentAlternative->Flags & ARBITER_ALTERNATIVE_FLAG_FIXED) ||
+            State->Start <= State->CurrentMinimum || State->Start > State->CurrentMaximum)
+        {
+            return FALSE;
+        }
+
+        State->CurrentMaximum = State->Start - 1;
+        if (!ArbiterLibFindSuitableRange(Arbiter, State))
+            return FALSE;
+    }
+
+    UacpiNtNotePlacedTriggering(State);
+    return TRUE;
 }
 
 /*
@@ -2355,7 +2416,6 @@ UacpiNtIrqArbiterInitialize(
                     RTL_RANGE_LIST_ADD_SHARED,
                     NULL,
                     Fdo->Shared.Self);
-        UacpiNtIrqLibNoteLevelGsiv(SciGsiv);
         UacpiNtIrqSciGsiv = SciGsiv;
     }
 

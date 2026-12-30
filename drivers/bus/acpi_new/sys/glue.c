@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     uACPI interpreter bring up and teardown
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -11,7 +12,7 @@
 #define NDEBUG
 #include <debug.h>
 
-/* Runs at DISPATCH_LEVEL from the SCI DPC or at PASSIVE_LEVEL from a work item */
+/* The NT host dispatches namespace notifications on a PASSIVE_LEVEL worker. */
 static
 uacpi_status
 UacpiNtGlobalNotify(
@@ -132,7 +133,7 @@ UacpiNtBringUpInterpreter(
 
     /* Handlers go in first, a GPE firing during install can deadlock */
     UacpiNtInstallEventHandlers(Fdo);
-    /* Install SCI-sharing blocks before uACPI enables their runtime methods. */
+    /* Install named GPE blocks before uACPI enables their runtime methods. */
     UacpiNtInitializeGpeBlocks(Fdo);
 
     /*
@@ -169,6 +170,7 @@ UacpiNtTearDownInterpreter(
     if (GlobalAcpiFdo == Fdo)
         GlobalAcpiFdo = NULL;
 
-    /* Disconnects the SCI and drains pending work before the namespace is freed */
+    /* Disconnect the SCI and dedicated GPE interrupts before freeing the namespace. */
     uacpi_state_reset();
+    RtlZeroMemory(UacpiNtGpeLines, sizeof(UacpiNtGpeLines));
 }
