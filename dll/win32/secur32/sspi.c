@@ -562,7 +562,6 @@ static void SECUR32_initializeProviders(void)
 
     /* Now load the built-in providers (in Wine, this is done before the registry loading) */
 #ifdef __REACTOS__
-/// FIXME: Interim Wine code until we get Samuel's rewrite!
     /* First load built-in providers */
     SECUR32_initNTLMSP();
     SECUR32_initKerberosSP();
@@ -650,7 +649,10 @@ SecurePackage *SECUR32_findPackageA(PCSTR packageName)
     TRACE("\n");
     EnterCriticalSection(&cs);
 
-#ifndef __REACTOS__
+#ifdef __REACTOS__
+    extern void SECUR32_shutdownNTLM(void);
+    SECUR32_shutdownNTLM();
+#else
     SECUR32_deinitSchannelSP();
 #endif
 

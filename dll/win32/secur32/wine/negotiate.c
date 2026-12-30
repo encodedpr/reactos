@@ -64,11 +64,13 @@ static SECURITY_STATUS SEC_ENTRY nego_AcquireCredentialsHandleW(
     ret = ntlm_AcquireCredentialsHandleW( pszPrincipal, ntlmW, fCredentialUse,
                                           pLogonID, pAuthData, pGetKeyFn, pGetKeyArgument,
                                           phCredential, ptsExpiry );
+#ifndef __REACTOS__
     if (ret == SEC_E_OK)
     {
         NtlmCredentials *cred = (NtlmCredentials *)phCredential->dwLower;
         cred->no_cached_credentials = (pAuthData == NULL);
     }
+#endif
     return ret;
 }
 

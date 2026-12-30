@@ -6,6 +6,7 @@ spec2def(secur32.dll secur32.spec ADD_IMPORTLIB)
 list(APPEND SOURCE
     dllmain.c
     lsalpc.c
+    ntlm.c
     sspi.c
     stubs.c
     thunks.c
@@ -15,7 +16,6 @@ list(APPEND SOURCE
     wine/hmac_md5.c
     wine/kerberos.c
     wine/negotiate.c
-    wine/ntlm.c
     wine/util.c
     precomp.h)
 
