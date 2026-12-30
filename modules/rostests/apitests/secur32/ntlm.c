@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS Secur32 API Tests
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Exercise the NTLM package through the public Unicode SSPI table
+ * PURPOSE:     Exercise the NTLM package through the public SSPI tables
  * COPYRIGHT:   See project history for authorship
  */
 
@@ -9,6 +9,80 @@
 #define SECURITY_WIN32
 #include <security.h>
 #include <rpc.h>
+
+static VOID
+TestExtended(HMODULE Module, PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Id)
+{
+    UCHAR User[] = "FixtureUser", Domain[] = "EXAMPLE", Password[] = "FixtureOnly";
+    SEC_WINNT_AUTH_IDENTITY_EXA Ansi =
+    {
+        SEC_WINNT_AUTH_IDENTITY_VERSION, sizeof(Ansi),
+        User, ARRAYSIZE(User) - 1, Domain, ARRAYSIZE(Domain) - 1,
+        Password, ARRAYSIZE(Password) - 1, SEC_WINNT_AUTH_IDENTITY_ANSI, NULL, 0
+    };
+    SEC_WINNT_AUTH_IDENTITY_EXW Wide =
+    {
+        SEC_WINNT_AUTH_IDENTITY_VERSION, sizeof(Wide),
+        Id->User, Id->UserLength, Id->Domain, Id->DomainLength,
+        Id->Password, Id->PasswordLength, SEC_WINNT_AUTH_IDENTITY_UNICODE, NULL, 0
+    };
+    INIT_SECURITY_INTERFACE_A InitA;
+    PSecurityFunctionTableA TableA;
+    SECURITY_STATUS Status;
+    CredHandle Cred;
+    ULONG i;
+    WCHAR *Lists[] = { L"!NTLM", L"nosuch" };
+
+    InitA = (INIT_SECURITY_INTERFACE_A)GetProcAddress(Module, "InitSecurityInterfaceA");
+    TableA = InitA ? InitA() : NULL;
+    ok(TableA && TableA->AcquireCredentialsHandleA, "Missing ANSI credential entry\n");
+    if (TableA && TableA->AcquireCredentialsHandleA)
+    {
+        Status = TableA->AcquireCredentialsHandleA(NULL, "NTLM", SECPKG_CRED_OUTBOUND,
+                                                   NULL, &Ansi, NULL, NULL, &Cred, NULL);
+        ok_hex(Status, SEC_E_OK);
+        if (Status == SEC_E_OK)
+            ok_hex(Table->FreeCredentialsHandle(&Cred), SEC_E_OK);
+    }
+
+    /* The version selects the extended layout even with a legacy length. */
+    for (i = 0; i < 3; ++i)
+    {
+        Wide.Length = i == 0 ? sizeof(Wide) : (i == 1 ? sizeof(*Id) : 0);
+        Status = Table->AcquireCredentialsHandleW(NULL, L"NTLM", SECPKG_CRED_OUTBOUND,
+                                                  NULL, &Wide, NULL, NULL, &Cred, NULL);
+        ok_hex(Status, SEC_E_OK);
+        if (Status == SEC_E_OK)
+            ok_hex(Table->FreeCredentialsHandle(&Cred), SEC_E_OK);
+    }
+
+    Wide.Length = sizeof(Wide);
+    for (i = 0; i < ARRAYSIZE(Lists); ++i)
+    {
+        BYTE Token[4096] = {0};
+        SecBuffer Part = {sizeof(Token), SECBUFFER_TOKEN, Token};
+        SecBufferDesc Output = {SECBUFFER_VERSION, 1, &Part};
+        CtxtHandle Context;
+        ULONG Attr;
+        TimeStamp Expiry;
+
+        Wide.PackageList = Lists[i];
+        Wide.PackageListLength = lstrlenW(Lists[i]);
+        Status = Table->AcquireCredentialsHandleW(NULL, L"Negotiate", SECPKG_CRED_OUTBOUND,
+                                                  NULL, &Wide, NULL, NULL, &Cred, NULL);
+        ok_hex(Status, SEC_E_OK);
+        if (Status != SEC_E_OK)
+            continue;
+        Status = Table->InitializeSecurityContextW(&Cred, NULL, NULL, 0, 0,
+                                                    SECURITY_NATIVE_DREP, NULL, 0,
+                                                    &Context, &Output, &Attr, &Expiry);
+        ok_hex(Status, SEC_E_SECPKG_NOT_FOUND);
+        ok(!Token[0], "Excluded provider emitted a token\n");
+        if (Status >= 0)
+            Table->DeleteSecurityContext(&Context);
+        ok_hex(Table->FreeCredentialsHandle(&Cred), SEC_E_OK);
+    }
+}
 
 static VOID
 TestMessages(PSecurityFunctionTableW Table, PCtxtHandle Sender, PCtxtHandle Receiver)
@@ -59,15 +133,39 @@ TestMessages(PSecurityFunctionTableW Table, PCtxtHandle Sender, PCtxtHandle Rece
     ok_hex(Status, SEC_E_MESSAGE_ALTERED);
     ok(!memcmp(Ciphertext, Text, sizeof(Text)), "Failed decryption changed the buffers\n");
     Text[8] ^= 1;
+    Quality = 0xdeadbeef;
     Status = Table->DecryptMessage(Receiver, &Message, 1, &Quality);
     ok_hex(Status, SEC_E_OK);
+    ok_hex(Quality, 0xdeadbeef);
     if (Status == SEC_E_OK)
         ok(!memcmp(Text, "two data buffers", sizeof(Text)), "Plaintext did not round trip\n");
+
+    /* Only read-only ranges can be repeated. A rejected overlap must not
+     * consume the sequence number for the following message. */
+    Parts[2] = Parts[1];
+    ok_hex(Table->EncryptMessage(Sender, 0, &Message, 2), SEC_E_INVALID_TOKEN);
+    Parts[1].BufferType = Parts[2].BufferType = SECBUFFER_DATA | SECBUFFER_READONLY_WITH_CHECKSUM;
+    Status = Table->EncryptMessage(Sender, 0, &Message, 2);
+    ok_hex(Status, SEC_E_OK);
+    if (Status == SEC_E_OK)
+    {
+        ok(!memcmp(Text, "two data buffers", sizeof(Text)), "Changed read-only data\n");
+        ok_hex(Table->DecryptMessage(Receiver, &Message, 2, &Quality), SEC_E_OK);
+    }
 }
+
+typedef enum
+{
+    OpeningOnly,
+    ExplicitPair,
+    NamedTarget,
+    LocalDefault,
+    MissingAccount
+} EXCHANGE_MODE;
 
 static VOID
 TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
-             ULONG MaxToken)
+             ULONG MaxToken, EXCHANGE_MODE Mode)
 {
     const ULONG ClientFlags = ISC_REQ_CONNECTION | ISC_REQ_INTEGRITY | ISC_REQ_CONFIDENTIALITY;
     const ULONG ServerFlags = ASC_REQ_CONNECTION | ASC_REQ_INTEGRITY | ASC_REQ_CONFIDENTIALITY;
@@ -94,7 +192,7 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
     ok_hex(Status, SEC_E_OK);
     if (Status != SEC_E_OK)
         goto Cleanup;
-    if (Identity)
+    if (Mode == ExplicitPair)
     {
         SecPkgCredentials_NamesW Names = {0};
 
@@ -108,12 +206,14 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
         }
     }
     Status = Table->AcquireCredentialsHandleW(NULL, L"NTLM", SECPKG_CRED_INBOUND, NULL,
-                                               Identity, NULL, NULL, &Inbound, &Expiry);
+                                               Mode == MissingAccount ? NULL : Identity,
+                                               NULL, NULL, &Inbound, &Expiry);
     ok_hex(Status, SEC_E_OK);
     if (Status != SEC_E_OK)
         goto FreeOutbound;
-    Status = Table->InitializeSecurityContextW(&Outbound, NULL, NULL,
-                                                Identity ? ClientFlags : 0, 0,
+    Status = Table->InitializeSecurityContextW(&Outbound, NULL,
+                                                Mode == NamedTarget ? L"service/localhost" : NULL,
+                                                Mode == OpeningOnly ? 0 : ClientFlags, 0,
                                                 SECURITY_NATIVE_DREP, NULL, 0, &Client,
                                                 &ToServer, &Attributes, &Expiry);
     ok_hex(Status, SEC_I_CONTINUE_NEEDED);
@@ -121,8 +221,8 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
         goto FreeInbound;
     ok(ClientToken.cbBuffer > 0 && ClientToken.cbBuffer <= MaxToken, "Invalid first token\n");
 
-    /* Never continue with the interactive user's default identity. */
-    if (!Identity || !ClientToken.cbBuffer || ClientToken.cbBuffer > MaxToken)
+    /* The installed Windows provider only exercises the opening call. */
+    if (Mode == OpeningOnly || !ClientToken.cbBuffer || ClientToken.cbBuffer > MaxToken)
         goto DeleteClient;
 
     Status = Table->AcceptSecurityContext(&Inbound, NULL, &ToServer, ServerFlags,
@@ -139,6 +239,12 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
     Status = Table->InitializeSecurityContextW(&Outbound, &Client, NULL, ClientFlags, 0,
                                                 SECURITY_NATIVE_DREP, &ToClient, 0, &Client,
                                                 &ToServer, &Attributes, &Expiry);
+    if (Mode == NamedTarget)
+    {
+        /* Omitting the original target must not discard a required binding. */
+        ok_hex(Status, SEC_E_UNSUPPORTED_FUNCTION);
+        goto DeleteServer;
+    }
     ok_hex(Status, SEC_E_OK);
     if (Status != SEC_E_OK)
         goto DeleteServer;
@@ -149,22 +255,51 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
     if (!ClientToken.cbBuffer || ClientToken.cbBuffer > MaxToken)
         goto DeleteServer;
 
-    /* Reject a changed final message before establishing the server context. */
+    if (Mode == ExplicitPair)
+    {
+        /* Reject a changed final message before establishing the server context. */
+        ServerToken.cbBuffer = MaxToken;
+        Storage[ClientToken.cbBuffer - 1] ^= 1;
+        Status = Table->AcceptSecurityContext(&Inbound, &Server, &ToServer, ServerFlags,
+                                              SECURITY_NATIVE_DREP, &Server, &ToClient,
+                                              &Attributes, &Expiry);
+        ok_hex(Status, SEC_E_LOGON_DENIED);
+        Storage[ClientToken.cbBuffer - 1] ^= 1;
+    }
     ServerToken.cbBuffer = MaxToken;
-    Storage[ClientToken.cbBuffer - 1] ^= 1;
     Status = Table->AcceptSecurityContext(&Inbound, &Server, &ToServer, ServerFlags,
                                           SECURITY_NATIVE_DREP, &Server, &ToClient,
                                           &Attributes, &Expiry);
-    ok_hex(Status, SEC_E_LOGON_DENIED);
-    Storage[ClientToken.cbBuffer - 1] ^= 1;
-    ServerToken.cbBuffer = MaxToken;
-    Status = Table->AcceptSecurityContext(&Inbound, &Server, &ToServer, ServerFlags,
-                                          SECURITY_NATIVE_DREP, &Server, &ToClient,
-                                          &Attributes, &Expiry);
+    if (Mode == MissingAccount)
+    {
+        ok_hex(Status, SEC_E_LOGON_DENIED);
+        goto DeleteServer;
+    }
     ok_hex(Status, SEC_E_OK);
     if (Status == SEC_E_OK)
     {
         SecPkgContext_NegotiationInfoW Info = {0};
+        SecPkgContext_KeyInfoW Key = {0};
+        SecPkgContext_SessionKey Session = {0};
+
+        Status = Table->QueryContextAttributesW(&Server, SECPKG_ATTR_KEY_INFO, &Key);
+        ok_hex(Status, SEC_E_OK);
+        if (Status == SEC_E_OK)
+        {
+            ok(Key.KeySize == 128 && !lstrcmpW(Key.sSignatureAlgorithmName, L"HMAC-MD5") &&
+               !lstrcmpW(Key.sEncryptAlgorithmName, L"RSADSI RC4"), "Wrong key info\n");
+            ok_hex(Table->FreeContextBuffer(Key.sSignatureAlgorithmName), SEC_E_OK);
+            ok_hex(Table->FreeContextBuffer(Key.sEncryptAlgorithmName), SEC_E_OK);
+        }
+        Status = Table->QueryContextAttributesW(&Server, SECPKG_ATTR_SESSION_KEY, &Session);
+        ok_hex(Status, SEC_E_OK);
+        ok(Session.SessionKey != NULL, "Missing session buffer\n");
+        if (Status == SEC_E_OK && Session.SessionKey)
+        {
+            ok_int(Session.SessionKeyLength, 16);
+            SecureZeroMemory(Session.SessionKey, Session.SessionKeyLength);
+            ok_hex(Table->FreeContextBuffer(Session.SessionKey), SEC_E_OK);
+        }
 
         Status = Table->QueryContextAttributesW(&Server, SECPKG_ATTR_NEGOTIATION_INFO, &Info);
         ok_hex(Status, SEC_E_OK);
@@ -183,7 +318,7 @@ TestExchange(PSecurityFunctionTableW Table, PSEC_WINNT_AUTH_IDENTITY_W Identity,
 
 DeleteServer:
     ok_hex(Table->DeleteSecurityContext(&Server), SEC_E_OK);
-    if (Identity)
+    if (Mode == ExplicitPair)
     {
         Status = Table->AcceptSecurityContext(&Inbound, &Server, &ToServer, ServerFlags,
                                                SECURITY_NATIVE_DREP, &Server, &ToClient,
@@ -193,7 +328,7 @@ DeleteServer:
     }
 DeleteClient:
     ok_hex(Table->DeleteSecurityContext(&Client), SEC_E_OK);
-    if (Identity)
+    if (Mode == ExplicitPair)
     {
         Status = Table->InitializeSecurityContextW(&Outbound, &Client, NULL, ClientFlags, 0,
                                                    SECURITY_NATIVE_DREP, &ToClient, 0, &Client,
@@ -202,7 +337,7 @@ DeleteClient:
     }
 FreeInbound:
     ok_hex(Table->FreeCredentialsHandle(&Inbound), SEC_E_OK);
-    if (Identity)
+    if (Mode == ExplicitPair)
         ok_hex(Table->FreeCredentialsHandle(&Inbound), SEC_E_INVALID_HANDLE);
 FreeOutbound:
     ok_hex(Table->FreeCredentialsHandle(&Outbound), SEC_E_OK);
@@ -258,11 +393,28 @@ START_TEST(ntlm)
     if (Info->cbMaxToken && Info->cbMaxToken <= 65536)
     {
         trace("Default NTLM opening call\n");
-        TestExchange(Table, NULL, Info->cbMaxToken);
+        TestExchange(Table, NULL, Info->cbMaxToken, OpeningOnly);
         if (is_reactos())
         {
+            WCHAR Computer[MAX_COMPUTERNAME_LENGTH + 1];
+            WCHAR Missing[] = L"RosAbsentFixture07";
+            DWORD Size = ARRAYSIZE(Computer);
+
             trace("Paired synthetic NTLM exchange\n");
-            TestExchange(Table, &Identity, Info->cbMaxToken);
+            TestExchange(Table, &Identity, Info->cbMaxToken, ExplicitPair);
+            TestExtended(Module, Table, &Identity);
+            TestExchange(Table, &Identity, Info->cbMaxToken, NamedTarget);
+            trace("Local NTLM default pair\n");
+            TestExchange(Table, NULL, Info->cbMaxToken, LocalDefault);
+            if (is_reactos() && GetComputerNameW(Computer, &Size))
+            {
+                Identity.User = Missing;
+                Identity.UserLength = ARRAYSIZE(Missing) - 1;
+                Identity.Domain = Computer;
+                Identity.DomainLength = Size;
+                trace("Local NTLM absent account\n");
+                TestExchange(Table, &Identity, Info->cbMaxToken, MissingAccount);
+            }
         }
         else
             skip("Synthetic pairing requires the ReactOS provider\n");
