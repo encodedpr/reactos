@@ -400,6 +400,11 @@ NTAPI
 UacpiNtTearDownInterpreter(
     _In_ PUACPINT_FDO Fdo);
 
+/* Public API version of uACPI's internal uacpi_clear_all_events */
+uacpi_status
+NTAPI
+UacpiNtClearAllEvents(VOID);
+
 /* fwtable.c */
 
 VOID
@@ -411,6 +416,12 @@ VOID
 NTAPI
 UacpiNtUnregisterFirmwareTables(
     _In_ PDRIVER_OBJECT DriverObject);
+
+/* tablereg.c */
+
+VOID
+NTAPI
+UacpiNtMirrorTablesToRegistry(VOID);
 
 /* enum.c */
 
@@ -437,12 +448,16 @@ UacpiNtBuildChildPdosForNode(
     _In_ PUACPINT_FDO Fdo,
     _In_opt_ uacpi_namespace_node *Parent);
 
+BOOLEAN
+NTAPI
+UacpiNtIsRootScope(
+    _In_opt_ uacpi_namespace_node *Node);
+
 NTSTATUS
 NTAPI
 UacpiNtMergeChildRelations(
     _In_ PUACPINT_FDO Fdo,
     _In_opt_ uacpi_namespace_node *Parent,
-    _In_opt_ uacpi_namespace_node *SecondParent,
     _In_ PIRP Irp);
 
 BOOLEAN

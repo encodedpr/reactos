@@ -58,7 +58,8 @@
 
 #define FMIFS_IMPORT_DLL
 
-#define LABEL_INPUT_LENGTH (11 + 1)
+/* The maximum volume label length is 32 characters */
+#define MAX_LABEL_LENGTH 32
 
 // Globals
 BOOL    Error = FALSE;
@@ -149,12 +150,12 @@ static int ParseCommandLine(int argc, WCHAR *argv[])
     {
         switch (argv[i][0])
         {
-            case L'-': case L'/':
-
+            case L'/': case L'-':
+            {
                 if (!_wcsnicmp(&argv[i][1], L"FS:", 3))
                 {
                     if (gotFormat) return -1;
-                    FileSystem = &argv[i][4];
+                    FileSystem = _wcsupr(&argv[i][4]); // Uppercase in place.
                     gotFormat = TRUE;
                 }
                 else if (!_wcsnicmp(&argv[i][1], L"A:", 2))
@@ -195,6 +196,7 @@ static int ParseCommandLine(int argc, WCHAR *argv[])
                     return i;
                 }
                 break;
+            }
 
             default:
             {
@@ -246,7 +248,7 @@ FormatExCallback(
             status = (PBOOLEAN)Argument;
             if (*status == FALSE)
             {
-                ConResPuts(StdOut, STRING_FORMAT_FAIL);
+                ConResPuts(StdErr, STRING_FORMAT_FAIL);
                 Error = TRUE;
             }
             break;
@@ -265,7 +267,7 @@ FormatExCallback(
         case UNKNOWND:
         case STRUCTUREPROGRESS:
         case CLUSTERSIZETOOSMALL:
-            ConResPuts(StdOut, STRING_NO_SUPPORT);
+            ConResPuts(StdErr, STRING_NO_SUPPORT);
             return FALSE;
     }
     return TRUE;
@@ -358,14 +360,13 @@ int wmain(int argc, WCHAR *argv[])
     DEVICE_INFORMATION DeviceInformation;
     FMIFS_MEDIA_FLAG media = FMIFS_HARDDISK;
     DWORD driveType;
-    WCHAR fileSystem[1024];
-    WCHAR volumeName[1024];
+    WCHAR volumeName[80];
+    WCHAR fileSystem[MAX_PATH+1];
+    WCHAR szSize[128];
     WCHAR input[1024];
     DWORD serialNumber;
     ULARGE_INTEGER totalNumberOfBytes, totalNumberOfFreeBytes;
     DWORD dwError;
-    PCWSTR pszMsg;
-    INT Len;
 
     /* Initialize the Console Standard Streams */
     ConInitStdStreams();
@@ -427,7 +428,7 @@ int wmain(int argc, WCHAR *argv[])
 
         case DRIVE_REMOTE:
         case DRIVE_CDROM:
-            ConResPuts(StdOut, STRING_NO_SUPPORT);
+            ConResPuts(StdErr, STRING_NO_SUPPORT);
             return -1;
 
         case DRIVE_REMOVABLE:
@@ -448,12 +449,12 @@ int wmain(int argc, WCHAR *argv[])
         UINT rc;
         rc = GetWindowsDirectoryW(path, MAX_PATH);
         if (rc == 0 || rc > MAX_PATH)
-            // todo: Report "Unable to query system directory"
+            // TODO: Report "Unable to query system directory"
             return -1;
         if (towlower(path[0]) == towlower(Drive[0]))
         {
-            // todo: report "Cannot format system drive"
-            ConResPuts(StdOut, STRING_NO_SUPPORT);
+            // TODO: report "Cannot format system drive"
+            ConResPuts(StdErr, STRING_NO_SUPPORT);
             return -1;
         }
     }
@@ -480,7 +481,32 @@ int wmain(int argc, WCHAR *argv[])
         }
     }
 
+    /* Display the current file system and the selected one if they differ */
     ConResPrintf(StdOut, STRING_FILESYSTEM, fileSystem);
+    if (_wcsicmp(FileSystem, fileSystem) != 0)
+        ConResPrintf(StdOut, STRING_NEW_FILESYSTEM, FileSystem);
+
+    /* Verify that the selected file system is supported before continuing */
+    {
+        DWORD Index = 0;
+        BYTE dummy;
+        BOOLEAN latestVersion;
+        WCHAR szFormatW[MAX_PATH];
+
+        szFormatW[0] = UNICODE_NULL;
+        while (QueryAvailableFileSystemFormat(Index++, szFormatW, &dummy, &dummy, &latestVersion))
+        {
+            if (latestVersion && (_wcsicmp(FileSystem, szFormatW) == 0))
+                break;
+            szFormatW[0] = UNICODE_NULL;
+        }
+        if (!szFormatW[0])
+        {
+            /* The file system is not supported, bail out */
+            ConResPrintf(StdErr, STRING_FORMAT_NOT_AVAILABLE, FileSystem);
+            return -1;
+        }
+    }
 
     if (!QueryDeviceInformation(RootDirectory, &DeviceInformation, sizeof(DeviceInformation)))
     {
@@ -511,6 +537,9 @@ int wmain(int argc, WCHAR *argv[])
     //
     if (driveType == DRIVE_FIXED)
     {
+        PCWSTR pszMsg;
+        INT Len;
+
         if (volumeName[0])
         {
             while (TRUE)
@@ -546,34 +575,25 @@ int wmain(int argc, WCHAR *argv[])
     //
     // Tell the user we're doing a long format if appropriate
     //
-    if (!QuickFormat)
+    if (totalNumberOfBytes.QuadPart > 1024*1024*10)
     {
-        Len = LoadStringW(NULL, STRING_VERIFYING, (PWSTR)&pszMsg, 0);
-        if (totalNumberOfBytes.QuadPart > 1024*1024*10)
-        {
-            ConPrintf(StdOut, L"%.*s %luM\n", Len, pszMsg,
-                (DWORD)(totalNumberOfBytes.QuadPart/(1024*1024)));
-        }
-        else
-        {
-            ConPrintf(StdOut, L"%.*s %.1fM\n", Len, pszMsg,
-                ((float)(LONGLONG)totalNumberOfBytes.QuadPart)/(float)(1024.0*1024.0));
-        }
+        _swprintf(szSize, L"%luM\n",
+                  (DWORD)(totalNumberOfBytes.QuadPart/(1024*1024)));
     }
     else
     {
-        Len = LoadStringW(NULL, STRING_FAST_FMT, (PWSTR)&pszMsg, 0);
-        if (totalNumberOfBytes.QuadPart > 1024*1024*10)
-        {
-            ConPrintf(StdOut, L"%.*s %luM\n", Len, pszMsg,
-                (DWORD)(totalNumberOfBytes.QuadPart/(1024*1024)));
-        }
-        else
-        {
-            ConPrintf(StdOut, L"%.*s %.2fM\n", Len, pszMsg,
-                ((float)(LONGLONG)totalNumberOfBytes.QuadPart)/(float)(1024.0*1024.0));
-        }
-        ConResPuts(StdOut, STRING_CREATE_FSYS);
+        _swprintf(szSize, L"%.2fM\n",
+                  ((float)(LONGLONG)totalNumberOfBytes.QuadPart)/(float)(1024.0*1024.0));
+    }
+    if (QuickFormat)
+    {
+        ConResPrintf(StdOut, STRING_QUICKFMT, szSize);
+        //ConResPuts(StdOut, STRING_CREATE_FSYS); // FIXME: From either FormatEx or the callback.
+    }
+    else
+    {
+        // TODO: STRING_FORMATTING if the media type changes (e.g. floppies); STRING_VERIFYING if not.
+        ConResPrintf(StdOut, STRING_FORMATTING, szSize);
     }
 
     //
@@ -581,9 +601,9 @@ int wmain(int argc, WCHAR *argv[])
     //
     FormatEx(RootDirectory, media, FileSystem, Label, QuickFormat,
              ClusterSize, FormatExCallback);
-    if (Error) return -1;
+    if (Error)
+        return -1;
     ConPuts(StdOut, L"\n");
-    ConResPuts(StdOut, STRING_FMT_COMPLETE);
 
     //
     // Enable compression if desired
@@ -601,8 +621,24 @@ int wmain(int argc, WCHAR *argv[])
     {
         SIZE_T len;
 
-        ConResPuts(StdOut, STRING_ENTER_LABEL);
-        fgetws(input, LABEL_INPUT_LENGTH, stdin);
+        if (_wcsicmp(FileSystem, L"FAT")   == 0 ||
+            _wcsicmp(FileSystem, L"FAT32") == 0)
+        {
+            len = 11;
+            ConResPuts(StdOut, STRING_ENTER_LABEL_11);
+        }
+        else
+        if (_wcsicmp(FileSystem, L"EXFAT") == 0)
+        {
+            len = 15; // Windows allows up to 15 characters for EXFAT
+            ConResPuts(StdOut, STRING_ENTER_LABEL_15);
+        }
+        else
+        {
+            len = MAX_LABEL_LENGTH; // == 32
+            ConResPuts(StdOut, STRING_ENTER_LABEL_32);
+        }
+        fgetws(input, len + 1, stdin);
         // Remove ending LF, if present.
         len = wcslen(input);
         if (len && input[len - 1] == L'\n')
@@ -615,6 +651,8 @@ int wmain(int argc, WCHAR *argv[])
             return -1;
         }
     }
+
+    ConResPuts(StdOut, STRING_FMT_COMPLETE);
 
     //
     // Get and print out some stuff including the formatted size

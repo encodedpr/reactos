@@ -9,13 +9,13 @@ LANGUAGE LANG_JAPANESE, SUBLANG_DEFAULT
 
 STRINGTABLE
 BEGIN
-    STRING_HELP "使用法: %s ドライブ: [-FS:ファイルシステム] [-V:ラベル] [-Q] [-A:サイズ] [-C]\n\n\
+    STRING_HELP "使用法: %s ドライブ: [/FS:ファイルシステム] [/V:ラベル] [/Q] [/A:サイズ] [/C]\n\n\
   [ドライブ:]         フォーマットするドライブを指定します。\n\
-  -FS:ファイルシステム\n\
+  /FS:ファイルシステム\n\
                    ファイルシステムの種類を指定します (%s)。\n\
-  -V:ラベル        ボリューム ラベルを指定します。\n\
-  -Q               クイック フォーマットを実行します。\n\
-  -A:サイズ        規定のアロケーション ユニット サイズを上書きします。\n\
+  /V:ラベル        ボリューム ラベルを指定します。\n\
+  /Q               クイック フォーマットを実行します。\n\
+  /A:サイズ        規定のアロケーション ユニット サイズを上書きします。\n\
                    一般的には規定の設定を用いることを強く推奨します。\n\
                    NTFS は 512, 1024, 2048, 4096, 8192, 16K, 32K, 64K を\n\
                    サポートします。\n\
@@ -23,11 +23,12 @@ BEGIN
                    サポートします。\n\
                    NTFS 圧縮は 4096 よりも大きいアロケーション ユニット\n\
                    サイズには対応していません。\n\
-  -C               デフォルトで新しいボリュームに作成されたファイルを\n\
+  /C               デフォルトで新しいボリュームに作成されたファイルを\n\
                    圧縮します。\n\n"
     STRING_COMPLETE "%lu % 完了。\r"
     STRING_FORMAT_FAIL "FormatEx は正常に終了できませんでした。\n\n"
-    STRING_NO_SUPPORT "処理がサポートされていません。"
+    STRING_FORMAT_NOT_AVAILABLE "%s では FormatEx を利用できません。\n"
+    STRING_NO_SUPPORT "処理がサポートされていません。\n"
     STRING_FMIFS_FAIL "FMIFS エントリ ポイント を設定できませんでした。\n\n"
     STRING_UNKNOW_ARG "不明な引数: %s\n"
     STRING_DRIVE_PARM "必要なドライブを指定するパラメータが不足しています。\n\n"
@@ -36,17 +37,21 @@ BEGIN
     STRING_NO_VOLUME "ボリュームの問い合わせができませんでした"
     STRING_NO_VOLUME_SIZE "ボリューム サイズの問い合わせができませんでした"
     STRING_FILESYSTEM "ファイルシステムのタイプは %s です。\n"
-    STRING_LABEL_NAME_EDIT "ドライブ D: の現在のボリューム ラベルを入力してください "
+    STRING_NEW_FILESYSTEM "新しいファイルシステムは %s です。\n"
+    STRING_LABEL_NAME_EDIT "ドライブ %C: の現在のボリューム ラベルを入力してください "
     STRING_ERROR_LABEL "このドライブに対して、無効なボリューム ラベルが入力されました。\n"
     STRING_YN_FORMAT "\n警告!! 固定ディスクの %C: ドライブの全てのデータが\n\
 失われます!\nフォーマットを開始しますか (Y/N)? "
     STRING_YES_NO_FAQ "YN"
-    STRING_VERIFYING "ベリファイしています"
-    STRING_FAST_FMT "クイックフォーマットしています"
+    STRING_FORMATTING "フォーマットしています %s"
+    STRING_VERIFYING "検査しています %s"
+    STRING_QUICKFMT "クイックフォーマットしています %s"
     STRING_CREATE_FSYS "ファイルシステムを構成しています。\n"
     STRING_FMT_COMPLETE "フォーマットが完了しました。\n"
     STRING_VOL_COMPRESS "ボリュームは圧縮をサポートしていません。\n"
-    STRING_ENTER_LABEL "ボリューム ラベル (11 文字、設定しない場合は [Enter] キー)? "
+    STRING_ENTER_LABEL_11 "ボリューム ラベル (11 文字、設定しない場合は [Enter] キー)? "
+    STRING_ENTER_LABEL_15 "ボリューム ラベル (15 文字、設定しない場合は [Enter] キー)? "
+    STRING_ENTER_LABEL_32 "ボリューム ラベル (32 文字、設定しない場合は [Enter] キー)? "
     STRING_NO_LABEL "ボリュームにラベルをつけられませんでした。"
     STRING_FREE_SPACE "\nディスク領域は合計で %I64d バイトです。\nそのうち %I64d バイトが使用可能です。\n"
     STRING_SERIAL_NUMBER "\nボリューム シリアル番号は  %04X-%04X です\n"
