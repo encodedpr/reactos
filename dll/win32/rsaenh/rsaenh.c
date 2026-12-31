@@ -1788,26 +1788,45 @@ exit:
  */
 static BOOL pad_data_pkcs1(const BYTE *abData, DWORD dwDataLen, BYTE *abBuffer, DWORD dwBufferLen, DWORD dwFlags)
 {
-    DWORD i;
+    DWORD i, len;
+    BYTE *padding;
 
     /* Ensure there is enough space for PKCS1 #2 padding */
-    if (dwDataLen > dwBufferLen-11) {
+    if (dwBufferLen < 11 || dwDataLen > dwBufferLen-11) {
         SetLastError(NTE_BAD_LEN);
         return FALSE;
     }
 
-    memmove(abBuffer + dwBufferLen - dwDataLen, abData, dwDataLen);            
+    /* Obtain the padding before moving in-place data or copying key material. */
+    len = dwBufferLen - dwDataLen - 3;
+    if (!(padding = malloc(len)))
+    {
+        SetLastError(NTE_NO_MEMORY);
+        return FALSE;
+    }
+    if (!RtlGenRandom(padding, len)) goto failed;
+    for (i = 0; i < len; ++i)
+    {
+        DWORD retries = 16;
 
+        while (!padding[i])
+            if (!retries-- || !RtlGenRandom(&padding[i], 1)) goto failed;
+    }
+    if (dwFlags & CRYPT_SSL2_FALLBACK)
+        memset(padding + len - 8, 0x03, 8);
+
+    memmove(abBuffer + dwBufferLen - dwDataLen, abData, dwDataLen);
     abBuffer[0] = 0x00;
-    abBuffer[1] = RSAENH_PKC_BLOCKTYPE; 
-    for (i=2; i < dwBufferLen - dwDataLen - 1; i++) 
-        do RtlGenRandom(&abBuffer[i], 1); while (!abBuffer[i]);
-    if (dwFlags & CRYPT_SSL2_FALLBACK) 
-        for (i-=8; i < dwBufferLen - dwDataLen - 1; i++) 
-            abBuffer[i] = 0x03;
-    abBuffer[i] = 0x00;
+    abBuffer[1] = RSAENH_PKC_BLOCKTYPE;
+    memcpy(abBuffer + 2, padding, len);
+    abBuffer[2 + len] = 0x00;
+    free(padding);
+    return TRUE;
 
-    return TRUE; 
+failed:
+    free(padding);
+    SetLastError(NTE_FAIL);
+    return FALSE;
 }
 
 /******************************************************************************
@@ -1948,7 +1967,7 @@ static BOOL pad_data_oaep(HCRYPTPROV hProv, const BYTE *abData, DWORD dwDataLen,
     memcpy(pbDb + dwDbLen - dwDataLen, abData, dwDataLen);
 
     /* Get seed */
-    RtlGenRandom(pbSeed, dwHashLen);
+    if (!RtlGenRandom(pbSeed, dwHashLen)) goto done;
     /* Get masked DB */
     result = pkcs1_mgf1(hProv, pbSeed, dwHashLen, dwDbLen, &blobDbMask);
     if (!result) goto done;
@@ -1963,6 +1982,7 @@ static BOOL pad_data_oaep(HCRYPTPROV hProv, const BYTE *abData, DWORD dwDataLen,
     ret = TRUE;
 done:
     RSAENH_CPDestroyHash(hProv, hHash);
+    if (pbPadded) SecureZeroMemory(pbPadded, dwBufferLen);
     free(pbPadded);
     free_data_blob(&blobDbMask);
     free_data_blob(&blobSeedMask);
@@ -3583,7 +3603,8 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
         case CALG_RSA_SIGN:
             *phKey = new_key(hProv, CALG_RSA_SIGN, dwFlags, &pCryptKey);
             if (pCryptKey) { 
-                new_key_impl(pCryptKey->aiAlgid, &pCryptKey->context, pCryptKey->dwKeyLen);
+                if (!new_key_impl(pCryptKey->aiAlgid, &pCryptKey->context, pCryptKey->dwKeyLen))
+                    goto failed;
                 setup_key(pCryptKey);
                 release_and_install_key(hProv, *phKey,
                                         &pKeyContainer->hSignatureKeyPair,
@@ -3595,7 +3616,8 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
         case CALG_RSA_KEYX:
             *phKey = new_key(hProv, CALG_RSA_KEYX, dwFlags, &pCryptKey);
             if (pCryptKey) { 
-                new_key_impl(pCryptKey->aiAlgid, &pCryptKey->context, pCryptKey->dwKeyLen);
+                if (!new_key_impl(pCryptKey->aiAlgid, &pCryptKey->context, pCryptKey->dwKeyLen))
+                    goto failed;
                 setup_key(pCryptKey);
                 release_and_install_key(hProv, *phKey,
                                         &pKeyContainer->hKeyExchangeKeyPair,
@@ -3617,7 +3639,8 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
         case CALG_TLS1_MASTER:
             *phKey = new_key(hProv, Algid, dwFlags, &pCryptKey);
             if (pCryptKey) {
-                RtlGenRandom(pCryptKey->abKeyValue, RSAENH_MAX_KEY_SIZE);
+                if (!RtlGenRandom(pCryptKey->abKeyValue, RSAENH_MAX_KEY_SIZE))
+                    goto failed;
                 switch (Algid) {
                     case CALG_SSL3_MASTER:
                         pCryptKey->abKeyValue[0] = RSAENH_SSL3_VERSION_MAJOR;
@@ -3644,6 +3667,12 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
     }
 
     return *phKey != (HCRYPTKEY)INVALID_HANDLE_VALUE;
+
+failed:
+    release_handle(&handle_table, *phKey, RSAENH_MAGIC_KEY);
+    *phKey = (HCRYPTKEY)INVALID_HANDLE_VALUE;
+    SetLastError(NTE_FAIL);
+    return FALSE;
 }
 
 /******************************************************************************
