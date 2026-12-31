@@ -8,9 +8,13 @@
 #include <kmt_test.h>
 #include <acpiioct.h>
 #include <poclass.h>
+#include <initguid.h>
+#include <wdmguid.h>
 
 #define SLEEP_BIT(State) (1UL << ((State) - PowerSystemWorking))
 #define BUTTON_COUNT 17
+#define EJECT_CHILDREN (3UL << BUTTON_COUNT)
+#define EJECT_SUBTREE (EJECT_CHILDREN | (1UL << 7))
 #define ALL_BUTTONS ((1UL << BUTTON_COUNT) - 1)
 
 static NTSTATUS
@@ -180,7 +184,7 @@ CheckButton(PDEVICE_OBJECT Pdo, ULONG Index, ULONG SleepMask)
 
 /* With no PDO array, just check which test interfaces are still active. */
 static ULONG
-FindButtons(PDEVICE_OBJECT *Pdos)
+FindButtons(PDEVICE_OBJECT *Pdos, PFILE_OBJECT *LeafFile)
 {
     PWSTR Links, Link, Id;
     PDEVICE_OBJECT Top;
@@ -213,10 +217,15 @@ FindButtons(PDEVICE_OBJECT *Pdos)
             if (*Id == L'4')
             {
                 /* Only a valid _PRW can impose the dependency on MISS. */
-                Seen |= 1UL << BUTTON_COUNT;
+                Seen |= 1UL << (BUTTON_COUNT + 2);
                 continue;
             }
             Index = 13 + (*Id - L'0');
+        }
+        else if (!wcsncmp(Id, L"EJ", 2) && (Id[2] == L'0' || Id[2] == L'1'))
+        {
+            Id += 2;
+            Index = BUTTON_COUNT + (*Id - L'0');
         }
         else if (!wcsncmp(Id, L"GPE", 3))
         {
@@ -234,7 +243,7 @@ FindButtons(PDEVICE_OBJECT *Pdos)
         if (Id[1] != L'#' || (Seen & (1UL << Index)))
             continue;
         Seen |= 1UL << Index;
-        if (!Pdos)
+        if (!Pdos || Index == BUTTON_COUNT)
             continue;
 
         RtlInitUnicodeString(&Name, Link);
@@ -242,8 +251,13 @@ FindButtons(PDEVICE_OBJECT *Pdos)
         ok_eq_hex(Status, STATUS_SUCCESS);
         if (NT_SUCCESS(Status))
         {
-            Pdos[Index] = IoGetDeviceAttachmentBaseRef(Top);
-            ObDereferenceObject(File);
+            if (Index == BUTTON_COUNT + 1)
+                *LeafFile = File;
+            else
+            {
+                Pdos[Index] = IoGetDeviceAttachmentBaseRef(Top);
+                ObDereferenceObject(File);
+            }
         }
     }
     ExFreePool(Links);
@@ -408,13 +422,105 @@ CheckPowerDevices(PDRIVER_OBJECT Driver, ULONG SleepMask)
     ok(Found, "Missing KCAN test device\n");
 }
 
+/* IoUnregisterPlugPlayNotification need not wait for an in-flight callback. */
+static KEVENT EjectCancelled;
+static LONG LeafQueries;
+
+static NTSTATUS NTAPI
+LeafNotification(PVOID Notification, PVOID Context)
+{
+    PTARGET_DEVICE_REMOVAL_NOTIFICATION Change = Notification;
+
+    UNREFERENCED_PARAMETER(Context);
+    if (IsEqualGUID(&Change->Event, &GUID_TARGET_DEVICE_QUERY_REMOVE))
+        InterlockedIncrement(&LeafQueries);
+    else if (IsEqualGUID(&Change->Event, &GUID_TARGET_DEVICE_REMOVE_CANCELLED))
+        KeSetEvent(&EjectCancelled, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+SetTestUsage(PDEVICE_OBJECT Pdo, BOOLEAN InPath)
+{
+    IO_STATUS_BLOCK IoStatus;
+    PIO_STACK_LOCATION Stack;
+    KEVENT Event;
+    PIRP Irp;
+
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    Irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, Pdo, NULL, 0, NULL, &Event, &IoStatus);
+    if (!Irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    Stack = IoGetNextIrpStackLocation(Irp);
+    Stack->MinorFunction = IRP_MN_DEVICE_USAGE_NOTIFICATION;
+    Stack->Parameters.UsageNotification.InPath = InPath;
+    Stack->Parameters.UsageNotification.Type = DeviceUsageTypePaging;
+    return SendIrp(Pdo, Irp, &Event, &IoStatus);
+}
+
+/* Mark only the fixture parent busy. A veto must roll back the whole subtree. */
+static VOID
+CheckSoftwareEject(PDEVICE_OBJECT Target, PFILE_OBJECT Leaf, ULONG Before)
+{
+    LARGE_INTEGER Timeout;
+    PVOID Registration;
+    NTSTATUS Status, WaitStatus;
+    ULONG Seen, Attempt;
+
+    KeInitializeEvent(&EjectCancelled, NotificationEvent, FALSE);
+    LeafQueries = 0;
+    Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, Leaf,
+                                            KmtDriverObject, LeafNotification, NULL,
+                                            &Registration);
+    ok_eq_hex(Status, STATUS_SUCCESS);
+    if (!NT_SUCCESS(Status))
+        return;
+
+    Status = SetTestUsage(Target, TRUE);
+    ok_eq_hex(Status, STATUS_SUCCESS);
+    if (NT_SUCCESS(Status))
+    {
+        IoRequestDeviceEject(Target);
+        Timeout.QuadPart = -5 * 1000 * 10000;
+        WaitStatus = KeWaitForSingleObject(&EjectCancelled, Executive, KernelMode,
+                                           FALSE, &Timeout);
+        ok_eq_hex(WaitStatus, STATUS_SUCCESS);
+        ok_eq_long(LeafQueries, 1);
+        Seen = FindButtons(NULL, NULL);
+        ok_eq_hex(Seen, Before);
+        Status = SetTestUsage(Target, FALSE);
+        ok_eq_hex(Status, STATUS_SUCCESS);
+        if (WaitStatus != STATUS_SUCCESS || Seen != Before)
+            Status = STATUS_UNSUCCESSFUL;
+    }
+    IoUnregisterPlugPlayNotification(Registration);
+    if (!NT_SUCCESS(Status))
+        return;
+
+    trace("Leaf query cancelled after parent veto, retrying software eject\n");
+    IoRequestDeviceEject(Target);
+    Timeout.QuadPart = -20 * 10000;
+    for (Attempt = 0; Attempt < 150; Attempt++)
+    {
+        Seen = FindButtons(NULL, NULL);
+        if (!(Seen & EJECT_SUBTREE))
+            break;
+        KeDelayExecutionThread(KernelMode, FALSE, &Timeout);
+    }
+    /* Do not accept a lost monitor or an unrelated sibling disappearing. */
+    ok_eq_hex(Seen, Before & ~EJECT_SUBTREE);
+}
+
 START_TEST(AcpiGpe)
 {
     PDEVICE_OBJECT Pdos[BUTTON_COUNT] = {0};
+    PFILE_OBJECT Leaf = NULL;
     ULONG Seen, Index, SleepMask;
     BOOLEAN HasS3;
 
-    Seen = FindButtons(Pdos);
+    Seen = FindButtons(Pdos, &Leaf);
     if (skip(Seen != 0, "Requires the AcpiGpe.asl test SSDT\n"))
         return;
 
@@ -422,7 +528,7 @@ START_TEST(AcpiGpe)
     ok(!(SleepMask & ~0x0eUL), "Invalid firmware sleep mask %lx\n", SleepMask);
     trace("ACPI sleep mask %lx (bits 1-3 represent S1-S3)\n", SleepMask);
     HasS3 = !!(SleepMask & SLEEP_BIT(PowerSystemSleeping3));
-    ok_eq_hex(Seen, HasS3 ? ALL_BUTTONS : ALL_BUTTONS | (1UL << BUTTON_COUNT));
+    ok_eq_hex(Seen, ALL_BUTTONS | EJECT_CHILDREN | (HasS3 ? 0 : (1UL << (BUTTON_COUNT + 2))));
     if (Pdos[9])
         ok_eq_ulong(EvalInteger(Pdos[9], "KMPW"), HasS3);
     if (Pdos[0] && Pdos[10] && Pdos[9])
@@ -438,6 +544,13 @@ START_TEST(AcpiGpe)
         ok_eq_ulong(EvalInteger(Pdos[10], "KMCT"), HasS3 ? 2 : 0);
     if (Pdos[9])
         ok_eq_ulong(EvalInteger(Pdos[9], "KMPW"), HasS3);
+
+    if (Leaf)
+    {
+        if (Pdos[7] && (Seen & EJECT_CHILDREN) == EJECT_CHILDREN)
+            CheckSoftwareEject(Pdos[7], Leaf, Seen);
+        ObDereferenceObject(Leaf);
+    }
 
     for (Index = 0; Index < BUTTON_COUNT; Index++)
     {

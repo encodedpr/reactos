@@ -4,6 +4,7 @@
  * FILE:            ntoskrnl/include/internal/io.h
  * PURPOSE:         Internal header for the I/O Manager
  * PROGRAMMERS:     Alex Ionescu (alex.ionescu@reactos.org)
+ *                  Samuel Serapion (deferred PnP eject)
  */
 
 #include "ntdddisk.h"
@@ -529,6 +530,7 @@ typedef enum _DEVICE_ACTION
     PiActionStartDevice,
     PiActionQueryState,
     PiActionAssignResources,
+    PiActionEjectDevice,        /* Serialize eject with enumeration and removal */
 } DEVICE_ACTION;
 
 //

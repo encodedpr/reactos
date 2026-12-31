@@ -258,6 +258,18 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
             Method (KMST, 0) { Return (ARMD) }
+
+            // The leaf must survive a veto from its grandparent.
+            Device (KEJ0)
+            {
+                Name (_HID, "PNP0C0E")
+                Name (_UID, "KMEJ0")
+                Device (KEJ1)
+                {
+                    Name (_HID, "PNP0C0E")
+                    Name (_UID, "KMEJ1")
+                }
+            }
         }
 
         // FADT alias outside the guest's register range
