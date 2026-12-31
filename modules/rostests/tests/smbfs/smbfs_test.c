@@ -42,8 +42,9 @@ TestWrites(void)
     static const WCHAR Source[] = L"Z:\\smbfs-qa\\new.bin";
     static const WCHAR Renamed[] = L"Z:\\smbfs-qa\\renamed.bin";
     static const BYTE Patch[] = "SMBFS-QA";
+    const DWORD PatchOffset = 65536 - 3;
     static BYTE Data[65573];
-    BYTE Check[sizeof(Patch)];
+    BYTE Original[sizeof(Patch)];
     LARGE_INTEGER Offset;
     HANDLE File;
     DWORD Count, Index;
@@ -56,15 +57,25 @@ TestWrites(void)
     CHECK(WriteFile(File, Data, sizeof(Data), &Count, NULL) && Count == sizeof(Data));
     CHECK(GetFileSizeEx(File, &Offset) && Offset.QuadPart == sizeof(Data));
 
-    Offset.QuadPart = 4093;
+    memcpy(Original, Data + PatchOffset, sizeof(Original));
+    Offset.QuadPart = PatchOffset;
     CHECK(SetFilePointerEx(File, Offset, NULL, FILE_BEGIN));
     CHECK(WriteFile(File, Patch, sizeof(Patch), &Count, NULL) && Count == sizeof(Patch));
+
+    /* Read from zero so the 64 KiB request boundary splits the patch. */
+    Offset.QuadPart = 0;
     CHECK(SetFilePointerEx(File, Offset, NULL, FILE_BEGIN));
-    CHECK(ReadFile(File, Check, sizeof(Check), &Count, NULL) && Count == sizeof(Check));
-    CHECK(!memcmp(Check, Patch, sizeof(Patch)));
+    ZeroMemory(Data, sizeof(Data));
+    CHECK(ReadFile(File, Data, sizeof(Data), &Count, NULL) && Count == sizeof(Data));
+    CHECK(!memcmp(Data + PatchOffset, Patch, sizeof(Patch)));
+    memcpy(Data + PatchOffset, Original, sizeof(Original));
+    for (Index = 0; Index < Count; ++Index)
+        CHECK(Data[Index] == Index % 251);
+
+    Offset.QuadPart = PatchOffset;
     CHECK(SetFilePointerEx(File, Offset, NULL, FILE_BEGIN));
-    CHECK(WriteFile(File, Data + Offset.LowPart, sizeof(Patch), &Count, NULL));
-    CHECK(Count == sizeof(Patch));
+    CHECK(WriteFile(File, Original, sizeof(Original), &Count, NULL));
+    CHECK(Count == sizeof(Original));
     CHECK(FlushFileBuffers(File));
     CHECK(CloseHandle(File));
     puts("SMBFS create, write, seek and flush PASS");

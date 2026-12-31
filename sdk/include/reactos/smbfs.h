@@ -28,13 +28,15 @@ enum
     SMBFS_EXISTS, SMBFS_NOT_EMPTY, SMBFS_NOT_DIR, SMBFS_IS_DIR, SMBFS_DISK_FULL, SMBFS_MISSING
 };
 
+#define SMBFS_DATA_SIZE (64 * 1024)
+
 typedef struct
 {
     ULONG Serial, Operation, Id, Length;
     ULONGLONG Offset;
     ULONG Access, Disposition, Options, ShareAccess;
     WCHAR Path[512];
-    UCHAR Data[4096];
+    UCHAR Data[SMBFS_DATA_SIZE];
 } SMBFS_REQUEST;
 
 typedef struct
@@ -42,5 +44,9 @@ typedef struct
     ULONG Serial, Id, Attributes, Error, Action;
     ULONGLONG Size, FileId;
     WCHAR Name[256];
-    UCHAR Data[4096];
+    UCHAR Data[SMBFS_DATA_SIZE];
 } SMBFS_REPLY;
+
+/* Only writes carry request data and only successful reads carry reply data. */
+#define SMBFS_REQUEST_HEADER ((ULONG)FIELD_OFFSET(SMBFS_REQUEST, Data))
+#define SMBFS_REPLY_HEADER   ((ULONG)FIELD_OFFSET(SMBFS_REPLY, Data))

@@ -63,9 +63,11 @@ containing the following files. Use zero-based byte offsets.
   mount from the built-in fixture.
 
 For `smbfs_test.exe --write`, use a disposable writable copy of the same
-fixture and mount with `--write`. The test creates `smbfs-qa`, writes and
-patches a binary file, flushes it, checks a create collision, renames it,
-checks the bytes and removes the file and directory. It leaves a new
+fixture and mount with `--write`. The test creates `smbfs-qa`, writes a
+65,573-byte file and edits nine bytes starting at offset 65,533. It reads
+the whole file to verify the edit across the 64 KiB boundary. It restores
+the original bytes, flushes, checks a create collision, renames the file,
+verifies the contents and removes the file and directory. It leaves a new
 `proof.bin` in the root for server-side comparison with `documents\example.bin`.
 Start each run with both test names absent.
 
@@ -74,7 +76,8 @@ Start each run with both test names absent.
 The [worker](../../../base/applications/network/smbfs/remote.c) holds up to
 128 open files or directory snapshots. Server file IDs are separate from
 per-open handles. The [buffered IOCTLs](../../../sdk/include/reactos/smbfs.h)
-carry one request at a time with up to 4096 bytes per read or write. Queue
+carry one request at a time with up to 64 KiB per read or write. Only
+write requests and successful read replies carry file data. Queue
 and reply waits each have a 30-second limit. The driver and worker must
 come from the same build.
 
@@ -93,9 +96,9 @@ always stays read-only.
 
 ## Credits
 
-Samuel Serapion contributed the SMBFS bridge, user-mode worker and guest
-tests in 2026. He traces this effort to his earlier work on SMB support
-for ReactOS in 2011.
+Samuel Serapion contributed the SMBFS bridge, user-mode worker, 64 KiB
+transfers and guest tests in 2026. He traces this effort to his earlier
+work on SMB support for ReactOS in 2011.
 
 The redirector builds on ReactOS RDBSS and RxCE, whose source headers
 credit the ReactOS Team and Pierre Schweitzer.

@@ -104,9 +104,9 @@ main(int argc, char **argv)
 {
     WCHAR Target[MAX_PATH];
     HANDLE Device = INVALID_HANDLE_VALUE;
-    SMBFS_REQUEST Request;
-    SMBFS_REPLY Reply;
-    DWORD Bytes, Wait;
+    static SMBFS_REQUEST Request;
+    static SMBFS_REPLY Reply;
+    DWORD Bytes, Wait, ReplyBytes;
     BOOL Writable = FALSE;
     int Result = 1;
 
@@ -145,18 +145,31 @@ main(int argc, char **argv)
             goto Done;
         if (!Bytes)
             continue;
-        if (Bytes != sizeof(Request) || Request.Path[ARRAYSIZE(Request.Path) - 1])
+        if (Bytes < SMBFS_REQUEST_HEADER || Request.Length > SMBFS_DATA_SIZE ||
+            Bytes - SMBFS_REQUEST_HEADER !=
+                (Request.Operation == SMBFS_WRITE ? Request.Length : 0) ||
+            Request.Path[ARRAYSIZE(Request.Path) - 1])
         {
             SetLastError(ERROR_INVALID_DATA);
             goto Done;
         }
-        ZeroMemory(&Reply, sizeof(Reply));
+        ZeroMemory(&Reply, SMBFS_REPLY_HEADER);
         Reply.Serial = Request.Serial;
         if (argc > 1)
             ServeRemote(&Request, &Reply);
         else
             ServeSynthetic(&Request, &Reply);
-        if (!DeviceIoControl(Device, IOCTL_SMBFS_REPLY, &Reply, sizeof(Reply), NULL, 0,
+        ReplyBytes = SMBFS_REPLY_HEADER;
+        if (Request.Operation == SMBFS_READ && Reply.Error == SMBFS_OK)
+        {
+            if (Reply.Size > Request.Length)
+            {
+                SetLastError(ERROR_INVALID_DATA);
+                goto Done;
+            }
+            ReplyBytes += (DWORD)Reply.Size;
+        }
+        if (!DeviceIoControl(Device, IOCTL_SMBFS_REPLY, &Reply, ReplyBytes, NULL, 0,
                              &Bytes, NULL))
             goto Done;
     }

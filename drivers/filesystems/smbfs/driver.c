@@ -37,13 +37,18 @@ SmbUnlock(PKMUTEX Mutex)
 }
 
 static BOOLEAN
-ValidReply(const SMBFS_REPLY *Input)
+ValidReply(const SMBFS_REPLY *Input, ULONG Bytes)
 {
     ULONG Index;
+    ULONG Payload = Bytes - SMBFS_REPLY_HEADER;
 
+    if (Request.Operation == SMBFS_READ && Input->Error == SMBFS_OK)
+        return Input->Id == Request.Id && Input->Size == Payload && Payload <= Request.Length;
+    if (Payload)
+        return FALSE;
     if (Input->Error != SMBFS_OK)
         return Input->Error <= SMBFS_MISSING;
-    if (Request.Operation == SMBFS_READ || Request.Operation == SMBFS_WRITE)
+    if (Request.Operation == SMBFS_WRITE)
         return Input->Id == Request.Id && Input->Size <= Request.Length;
     if (Request.Operation != SMBFS_LOOKUP && Request.Operation != SMBFS_ENUM)
         return Input->Id == Request.Id;
@@ -132,8 +137,11 @@ Control(PRX_CONTEXT Context)
         SmbLock(&State);
         if (Status == STATUS_SUCCESS && Pending && File == Owner)
         {
-            RtlCopyMemory(Io->ParamsFor.IoCtl.pOutputBuffer, &Request, sizeof(Request));
-            Context->InformationToReturn = sizeof(Request);
+            ULONG Bytes = SMBFS_REQUEST_HEADER;
+            if (Request.Operation == SMBFS_WRITE)
+                Bytes += Request.Length;
+            RtlCopyMemory(Io->ParamsFor.IoCtl.pOutputBuffer, &Request, Bytes);
+            Context->InformationToReturn = Bytes;
         }
         else if (Status == STATUS_SUCCESS && Pending)
         {
@@ -145,17 +153,18 @@ Control(PRX_CONTEXT Context)
             Status = STATUS_SUCCESS;
     }
     else if (Code == IOCTL_SMBFS_REPLY &&
-             Io->ParamsFor.IoCtl.InputBufferLength == sizeof(Reply))
+             Io->ParamsFor.IoCtl.InputBufferLength >= SMBFS_REPLY_HEADER &&
+             Io->ParamsFor.IoCtl.InputBufferLength <= sizeof(Reply))
     {
         SMBFS_REPLY *Input = Io->ParamsFor.IoCtl.pInputBuffer;
         /* Reject late opens so the worker tears down any unclaimed handles. */
         if (!Pending || Input->Serial != Request.Serial)
             Status = STATUS_IO_TIMEOUT;
-        else if (!ValidReply(Input))
+        else if (!ValidReply(Input, Io->ParamsFor.IoCtl.InputBufferLength))
             Status = STATUS_DATA_ERROR;
         else
         {
-            Reply = *Input;
+            RtlCopyMemory(&Reply, Input, Io->ParamsFor.IoCtl.InputBufferLength);
             Pending = FALSE;
             KeSetEvent(&Done, IO_NO_INCREMENT, FALSE);
             Status = STATUS_SUCCESS;
@@ -238,7 +247,7 @@ Exchange(SMBFS_OPEN *Open, ULONG Operation, PUNICODE_STRING Name, ULONGLONG Offs
     if (!Owner || Open->Generation != Generation)
         goto Exit;
 
-    RtlZeroMemory(&Request, sizeof(Request));
+    RtlZeroMemory(&Request, SMBFS_REQUEST_HEADER);
     Request.Serial = ++Serial;
     Request.Operation = Operation;
     Request.Id = Open->Id;
@@ -254,7 +263,7 @@ Exchange(SMBFS_OPEN *Open, ULONG Operation, PUNICODE_STRING Name, ULONGLONG Offs
         Request.ShareAccess = Params->ShareAccess;
     }
     if (Length)
-        Request.Length = min(*Length, sizeof(Reply.Data));
+        Request.Length = min(*Length, SMBFS_DATA_SIZE);
     if (Operation == SMBFS_WRITE)
         RtlCopyMemory(Request.Data, Data, Request.Length);
 
