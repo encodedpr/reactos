@@ -1,6 +1,6 @@
 # SMB2 client test
 
-From an i386 or amd64 GCC or MSVC build with `ENABLE_ROSTESTS=ON`, run
+From a build configured with `ENABLE_ROSTESTS=ON`, run
 `ninja smb2_test`. The executable is under `modules/rostests/tests/smb2/`
 in the build tree. The test is excluded from the default build and is
 not installed on the boot media.

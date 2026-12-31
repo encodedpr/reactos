@@ -1,6 +1,7 @@
 /* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 /*
    Copyright (C) 2017 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
+   Modified 2026-12-31 by Samuel Serapion for ReactOS to remove an unused iovec.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU Lesser General Public License as published by
@@ -562,16 +563,12 @@ smb2_decode_file_normalized_name_info(struct smb2_context *smb2,
                           struct smb2_file_name_info *fs,
                           struct smb2_iovec *vec)
 {
-        struct smb2_iovec v _U_;
         uint32_t name_len;
         const char *name;
 
         if (vec->len < 4) {
                 return -1;
         }
-
-        v.buf = &vec->buf[0];
-        v.len = 4;
 
         smb2_get_uint32(vec, 0, &fs->file_name_length);
 
