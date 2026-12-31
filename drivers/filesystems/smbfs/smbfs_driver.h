@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Read-only SMBFS redirector
+ * PURPOSE:     SMBFS redirector
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  * CONTRIBUTOR: Samuel Serapion (2026)
  */
@@ -15,6 +15,8 @@ typedef struct
 {
     ULONG Id, Attributes, Index, Generation;
     ULONGLONG Size, FileId;
+    ACCESS_MASK Access;
+    BOOLEAN Writable;
 } SMBFS_OPEN;
 
 typedef struct

@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS Applications
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Serve a synthetic or SMB2/3 read-only drive through the SMBFS bridge
+ * PURPOSE:     Serve a synthetic or SMB2/3 drive through the SMBFS bridge
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  * CONTRIBUTOR: Samuel Serapion (2026)
  */
@@ -93,6 +93,7 @@ ServeSynthetic(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
         return;
     wcscpy(Reply->Name, Name);
     Reply->Id = Index + 1;
+    Reply->Action = 1; /* FILE_OPENED */
     Reply->FileId = Reply->Id;
     Reply->Attributes = Nodes[Index].Attributes;
     Reply->Size = Nodes[Index].Size;
@@ -106,6 +107,7 @@ main(int argc, char **argv)
     SMBFS_REQUEST Request;
     SMBFS_REPLY Reply;
     DWORD Bytes, Wait;
+    BOOL Writable = FALSE;
     int Result = 1;
 
     if (QueryDosDeviceW(L"Z:", Target, ARRAYSIZE(Target)) || GetLastError() != ERROR_FILE_NOT_FOUND)
@@ -115,9 +117,9 @@ main(int argc, char **argv)
     }
     if (argc > 1)
     {
-        int Status = MountShare(argc, argv);
+        int Status = MountShare(argc, argv, &Writable);
         if (Status == 2)
-            fputs("Usage: smbfs [-U USER [-W DOMAIN] [-e] SERVER SHARE]\n", stderr);
+            fputs("Usage: smbfs [-U USER [-W DOMAIN] [-e] [--write] SERVER SHARE]\n", stderr);
         if (Status)
             return Status;
     }
@@ -130,7 +132,8 @@ main(int argc, char **argv)
         !SetConsoleCtrlHandler(ControlHandler, TRUE))
         goto Done;
     if (!DeviceIoControl(Device, IOCTL_SMBFS_START, NULL, 0, NULL, 0, &Bytes, NULL) ||
-        !DeviceIoControl(Device, IOCTL_SMBFS_MOUNT, NULL, 0, NULL, 0, &Bytes, NULL))
+        !DeviceIoControl(Device, Writable ? IOCTL_SMBFS_MOUNT_WRITE : IOCTL_SMBFS_MOUNT,
+                         NULL, 0, NULL, 0, &Bytes, NULL))
         goto Done;
 
     puts("SMBFS mounted Z:");

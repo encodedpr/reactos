@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Read-only SMBFS redirector
+ * PURPOSE:     SMBFS redirector
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  * CONTRIBUTOR: Samuel Serapion (2026)
  */
@@ -15,19 +15,31 @@
 #define IOCTL_SMBFS_GET   SMBFS_IOCTL(0x802)
 #define IOCTL_SMBFS_REPLY SMBFS_IOCTL(0x803)
 
-enum { SMBFS_LOOKUP, SMBFS_ENUM, SMBFS_READ, SMBFS_CLOSE };
-enum { SMBFS_OK, SMBFS_DENIED, SMBFS_IO_ERROR, SMBFS_BUSY, SMBFS_BAD_NAME, SMBFS_SHARING };
+#define IOCTL_SMBFS_MOUNT_WRITE SMBFS_IOCTL(0x804)
+
+enum
+{
+    SMBFS_LOOKUP, SMBFS_ENUM, SMBFS_READ, SMBFS_CLOSE,
+    SMBFS_WRITE, SMBFS_FLUSH, SMBFS_RENAME, SMBFS_DELETE
+};
+enum
+{
+    SMBFS_OK, SMBFS_DENIED, SMBFS_IO_ERROR, SMBFS_BUSY, SMBFS_BAD_NAME, SMBFS_SHARING,
+    SMBFS_EXISTS, SMBFS_NOT_EMPTY, SMBFS_NOT_DIR, SMBFS_IS_DIR, SMBFS_DISK_FULL, SMBFS_MISSING
+};
 
 typedef struct
 {
     ULONG Serial, Operation, Id, Length;
     ULONGLONG Offset;
+    ULONG Access, Disposition, Options, ShareAccess;
     WCHAR Path[512];
+    UCHAR Data[4096];
 } SMBFS_REQUEST;
 
 typedef struct
 {
-    ULONG Serial, Id, Attributes, Error;
+    ULONG Serial, Id, Attributes, Error, Action;
     ULONGLONG Size, FileId;
     WCHAR Name[256];
     UCHAR Data[4096];

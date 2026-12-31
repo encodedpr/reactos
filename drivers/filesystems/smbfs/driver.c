@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Read-only SMBFS redirector
+ * PURPOSE:     SMBFS redirector
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  * CONTRIBUTOR: Samuel Serapion (2026)
  */
@@ -16,7 +16,7 @@ static KEVENT RequestReady, Done;
 static PFILE_OBJECT Owner;
 static HANDLE LetterHandle;
 static ULONG Generation, Serial;
-static BOOLEAN Pending, Started;
+static BOOLEAN Pending, Started, Writable;
 static LUID Logon;
 static SMBFS_REQUEST Request;
 static SMBFS_REPLY Reply;
@@ -42,15 +42,19 @@ ValidReply(const SMBFS_REPLY *Input)
     ULONG Index;
 
     if (Input->Error != SMBFS_OK)
-        return Input->Error <= SMBFS_SHARING;
-    if (Request.Operation == SMBFS_READ)
+        return Input->Error <= SMBFS_MISSING;
+    if (Request.Operation == SMBFS_READ || Request.Operation == SMBFS_WRITE)
         return Input->Id == Request.Id && Input->Size <= Request.Length;
-    if (Request.Operation == SMBFS_CLOSE)
+    if (Request.Operation != SMBFS_LOOKUP && Request.Operation != SMBFS_ENUM)
         return Input->Id == Request.Id;
     if (!Input->Id)
         return TRUE; /* Missing path or end of enumeration. */
+    if (Request.Operation == SMBFS_LOOKUP && Input->Action != FILE_OPENED &&
+        !(Writable && (Input->Action == FILE_CREATED || Input->Action == FILE_OVERWRITTEN)))
+        return FALSE;
     if (Input->Size > MAXLONGLONG ||
         (Input->Attributes != FILE_ATTRIBUTE_DIRECTORY &&
+         !(Writable && Input->Attributes == FILE_ATTRIBUTE_NORMAL) &&
          Input->Attributes != FILE_ATTRIBUTE_READONLY))
         return FALSE;
 
@@ -93,7 +97,7 @@ Control(PRX_CONTEXT Context)
     }
 
     SmbLock(&State);
-    if (Code == IOCTL_SMBFS_MOUNT && Started && !Owner)
+    if ((Code == IOCTL_SMBFS_MOUNT || Code == IOCTL_SMBFS_MOUNT_WRITE) && Started && !Owner)
     {
         OBJECT_ATTRIBUTES Attributes;
 
@@ -113,6 +117,7 @@ Control(PRX_CONTEXT Context)
         if (NT_SUCCESS(Status))
         {
             Owner = File;
+            Writable = Code == IOCTL_SMBFS_MOUNT_WRITE;
             ++Generation;
         }
     }
@@ -167,6 +172,7 @@ Cleanup(PDEVICE_OBJECT Device, PIRP Irp)
     if (Owner && IoGetCurrentIrpStackLocation(Irp)->FileObject == Owner)
     {
         Owner = NULL;
+        Writable = FALSE;
         Pending = FALSE;
         KeClearEvent(&RequestReady);
         KeSetEvent(&Done, IO_NO_INCREMENT, FALSE);
@@ -193,12 +199,18 @@ WorkerStatus(ULONG Error)
 {
     switch (Error)
     {
-        case SMBFS_DENIED:   return STATUS_ACCESS_DENIED;
-        case SMBFS_IO_ERROR: return STATUS_IO_DEVICE_ERROR;
-        case SMBFS_BUSY:     return STATUS_DEVICE_BUSY;
-        case SMBFS_BAD_NAME: return STATUS_OBJECT_NAME_INVALID;
-        case SMBFS_SHARING:  return STATUS_SHARING_VIOLATION;
-        default:             return STATUS_DATA_ERROR;
+        case SMBFS_DENIED:    return STATUS_ACCESS_DENIED;
+        case SMBFS_IO_ERROR:  return STATUS_IO_DEVICE_ERROR;
+        case SMBFS_BUSY:      return STATUS_DEVICE_BUSY;
+        case SMBFS_BAD_NAME:  return STATUS_OBJECT_NAME_INVALID;
+        case SMBFS_SHARING:   return STATUS_SHARING_VIOLATION;
+        case SMBFS_EXISTS:    return STATUS_OBJECT_NAME_COLLISION;
+        case SMBFS_NOT_EMPTY: return STATUS_DIRECTORY_NOT_EMPTY;
+        case SMBFS_NOT_DIR:   return STATUS_NOT_A_DIRECTORY;
+        case SMBFS_IS_DIR:    return STATUS_FILE_IS_A_DIRECTORY;
+        case SMBFS_DISK_FULL: return STATUS_DISK_FULL;
+        case SMBFS_MISSING:   return STATUS_OBJECT_NAME_NOT_FOUND;
+        default:              return STATUS_DATA_ERROR;
     }
 }
 
@@ -208,9 +220,16 @@ Exchange(SMBFS_OPEN *Open, ULONG Operation, PUNICODE_STRING Name, ULONGLONG Offs
 {
     NTSTATUS Status = STATUS_NETWORK_NAME_DELETED;
     LARGE_INTEGER Timeout;
+    ULONG Index;
 
     if (Name && (Name->Length >= sizeof(Request.Path) || (Name->Length & 1)))
         return STATUS_OBJECT_NAME_INVALID;
+    if (Name)
+    {
+        for (Index = 0; Index < Name->Length / sizeof(WCHAR); ++Index)
+            if (!Name->Buffer[Index])
+                return STATUS_OBJECT_NAME_INVALID;
+    }
 
     Timeout.QuadPart = -30 * 10000000LL;
     if (KeWaitForSingleObject(&Queue, Executive, KernelMode, FALSE, &Timeout) != STATUS_SUCCESS)
@@ -226,8 +245,18 @@ Exchange(SMBFS_OPEN *Open, ULONG Operation, PUNICODE_STRING Name, ULONGLONG Offs
     Request.Offset = Offset;
     if (Name && Name->Length)
         RtlCopyMemory(Request.Path, Name->Buffer, Name->Length);
+    if (Operation == SMBFS_LOOKUP)
+    {
+        PNT_CREATE_PARAMETERS Params = &((PRX_CONTEXT)Data)->Create.NtCreateParameters;
+        Request.Access = Params->DesiredAccess;
+        Request.Disposition = Params->Disposition;
+        Request.Options = Params->CreateOptions;
+        Request.ShareAccess = Params->ShareAccess;
+    }
     if (Length)
         Request.Length = min(*Length, sizeof(Reply.Data));
+    if (Operation == SMBFS_WRITE)
+        RtlCopyMemory(Request.Data, Data, Request.Length);
 
     KeClearEvent(&Done);
     Pending = TRUE;
@@ -250,15 +279,19 @@ Exchange(SMBFS_OPEN *Open, ULONG Operation, PUNICODE_STRING Name, ULONGLONG Offs
     Status = STATUS_SUCCESS;
     if (Reply.Error)
         Status = WorkerStatus(Reply.Error);
-    else if (Operation == SMBFS_READ)
+    else if (Operation == SMBFS_READ || Operation == SMBFS_WRITE)
     {
         *Length = (ULONG)Reply.Size;
-        RtlCopyMemory(Data, Reply.Data, *Length);
+        if (Operation == SMBFS_READ)
+            RtlCopyMemory(Data, Reply.Data, *Length);
+        else if (!*Length)
+            Status = STATUS_IO_DEVICE_ERROR;
     }
     else if (!Reply.Id)
         Status = Operation == SMBFS_ENUM ? STATUS_NO_MORE_FILES : STATUS_OBJECT_NAME_NOT_FOUND;
     else if (Operation == SMBFS_LOOKUP)
     {
+        ((PRX_CONTEXT)Data)->Create.ReturnedCreateInformation = Reply.Action;
         Open->Id = Reply.Id;
         Open->FileId = Reply.FileId;
         Open->Attributes = Reply.Attributes;
@@ -306,12 +339,16 @@ OpenFile(PRX_CONTEXT Context)
     LARGE_INTEGER Size, Time = {0};
     LUID User;
     BOOLEAN Directory;
+    RX_FILE_TYPE Type;
     NTSTATUS Status;
 
-    if (Params->Disposition != FILE_OPEN || (Params->CreateOptions & FILE_DELETE_ON_CLOSE) ||
-        (Params->DesiredAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
-                                  FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE |
-                                  WRITE_DAC | WRITE_OWNER)))
+    if (Params->Disposition < FILE_OPEN || Params->Disposition > FILE_OVERWRITE_IF ||
+        (Params->CreateOptions & FILE_DELETE_ON_CLOSE) ||
+        (Params->DesiredAccess & (WRITE_DAC | WRITE_OWNER)))
+        return STATUS_ACCESS_DENIED;
+    if ((Params->Disposition == FILE_OVERWRITE || Params->Disposition == FILE_OVERWRITE_IF) &&
+        (!(Params->DesiredAccess & FILE_WRITE_DATA) ||
+         (Params->CreateOptions & FILE_DIRECTORY_FILE)))
         return STATUS_ACCESS_DENIED;
 
     Status = SeQueryAuthenticationIdToken(SeQuerySubjectContextToken(
@@ -321,17 +358,26 @@ OpenFile(PRX_CONTEXT Context)
 
     SmbLock(&State);
     Open.Generation = Generation;
+    Open.Writable = Writable;
+    Open.Access = Params->DesiredAccess;
     if (!RtlEqualLuid(&User, &Logon))
         Status = STATUS_ACCESS_DENIED;
     SmbUnlock(&State);
     if (!NT_SUCCESS(Status))
         return Status;
 
-    Status = Exchange(&Open, SMBFS_LOOKUP, Server->pAlreadyPrefixedName, 0, NULL, NULL, NULL);
+    if (!Open.Writable &&
+        (Params->Disposition != FILE_OPEN ||
+         (Open.Access & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+                         FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE))))
+        return STATUS_ACCESS_DENIED;
+
+    Status = Exchange(&Open, SMBFS_LOOKUP, Server->pAlreadyPrefixedName, 0, NULL, Context, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
 
     Directory = BooleanFlagOn(Open.Attributes, FILE_ATTRIBUTE_DIRECTORY);
+    Type = RDBSS_STORAGE_NTC(Directory ? FileTypeDirectory : FileTypeFile);
     if (!Directory && (Params->CreateOptions & FILE_DIRECTORY_FILE))
         Status = STATUS_NOT_A_DIRECTORY;
     else if (Directory && (Params->CreateOptions & FILE_NON_DIRECTORY_FILE))
@@ -339,6 +385,8 @@ OpenFile(PRX_CONTEXT Context)
     else if (!RxIsFcbAcquiredExclusive(Fcb))
         Status = RxAcquireExclusiveFcbResourceInMRx(Fcb);
 
+    if (NT_SUCCESS(Status) && Fcb->OpenCount && NodeType(Fcb) != Type)
+        Status = STATUS_SHARING_VIOLATION;
     if (NT_SUCCESS(Status))
     {
         Context->pFobx = RxCreateNetFobx(Context, Server);
@@ -351,25 +399,49 @@ OpenFile(PRX_CONTEXT Context)
         return Status;
     }
 
+    /* Even exclusive opens must reach the worker for each read and write. */
+    SetFlag(Server->Flags, SRVOPEN_FLAG_NO_BUFFERING_STATE_CHANGE |
+                           SRVOPEN_FLAG_DONTUSE_READ_CACHING |
+                           SRVOPEN_FLAG_DONTUSE_WRITE_CACHING);
     *(SMBFS_OPEN *)Context->pFobx->Context = Open;
-    if (!Fcb->OpenCount)
-    {
-        Size.QuadPart = Open.Size;
-        RxFormInitPacket(Packet, &Open.Attributes, &Links, &Time, &Time, &Time, &Time,
-                         &Size, &Size, &Size);
-        RxFinishFcbInitialization(Fcb, RDBSS_STORAGE_NTC(Directory ? FileTypeDirectory
-                                                                   : FileTypeFile), &Packet);
-    }
-    Context->Create.ReturnedCreateInformation = FILE_OPENED;
+    /* An overwrite can change EOF while another handle still references the FCB. */
+    Size.QuadPart = Open.Size;
+    RxFormInitPacket(Packet, &Open.Attributes, &Links, &Time, &Time, &Time, &Time,
+                     &Size, &Size, &Size);
+    RxFinishFcbInitialization(Fcb, Type, &Packet);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI
-ReadFile(PRX_CONTEXT Context)
+FlushFile(PRX_CONTEXT Context)
+{
+    SMBFS_OPEN *Open = Context->pFobx->Context;
+
+    if (!Open->Writable || !(Open->Access & (FILE_WRITE_DATA | FILE_APPEND_DATA)))
+        return STATUS_ACCESS_DENIED;
+    return Exchange(Open, SMBFS_FLUSH, NULL, 0, NULL, NULL, NULL);
+}
+
+static ULONG NTAPI
+ExtendFile(PRX_CONTEXT Context, PLARGE_INTEGER FileSize, PLARGE_INTEGER AllocationSize)
+{
+    SMBFS_OPEN *Open = Context->pFobx->Context;
+
+    if (!Open->Writable || !(Open->Access & (FILE_WRITE_DATA | FILE_APPEND_DATA)))
+        return STATUS_ACCESS_DENIED;
+    /* The server grows the file on write. An allocation hint must not change EOF. */
+    *AllocationSize = *FileSize;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI
+TransferFile(PRX_CONTEXT Context)
 {
     PLOWIO_CONTEXT Io = &Context->LowIoContext;
     SMBFS_OPEN *Open = Context->pFobx->Context;
+    BOOLEAN Write = Io->Operation == LOWIO_OP_WRITE;
     ULONGLONG Offset = Io->ParamsFor.ReadWrite.ByteOffset;
+    ULONGLONG Size = Context->pFcb->Header.FileSize.QuadPart;
     ULONG Count = Io->ParamsFor.ReadWrite.ByteCount;
     PMDL Mdl = Io->ParamsFor.ReadWrite.Buffer;
     PUCHAR Buffer;
@@ -379,24 +451,34 @@ ReadFile(PRX_CONTEXT Context)
     Context->IoStatusBlock.Information = 0;
     if (!SmbMounted(Open))
         return STATUS_NETWORK_NAME_DELETED;
+    if (Write && (!Open->Writable || !(Open->Access & (FILE_WRITE_DATA | FILE_APPEND_DATA))))
+        return STATUS_ACCESS_DENIED;
     if (!Count)
         return STATUS_SUCCESS;
-    if (!Mdl || Count > MmGetMdlByteCount(Mdl))
+    if (!Mdl || Count > MmGetMdlByteCount(Mdl) || Offset > (ULONGLONG)MAXLONGLONG - Count)
         return STATUS_INVALID_PARAMETER;
-    if (Offset >= Open->Size)
-        return STATUS_END_OF_FILE;
+    if (!Write)
+    {
+        if (Offset >= Size)
+            return STATUS_END_OF_FILE;
+        if (Size - Offset < Count)
+            Count = (ULONG)(Size - Offset);
+    }
     Buffer = MmGetSystemAddressForMdlSafe(Mdl, NormalPagePriority);
     if (!Buffer)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    if (Open->Size - Offset < Count)
-        Count = (ULONG)(Open->Size - Offset);
     while (Total < Count)
     {
         if (BooleanFlagOn(Context->Flags, RX_CONTEXT_FLAG_CANCELLED))
-            return STATUS_CANCELLED;
+        {
+            if (!Write || !Total)
+                return STATUS_CANCELLED;
+            break; /* RDBSS needs the committed byte count to update EOF. */
+        }
         Length = Count - Total;
-        Status = Exchange(Open, SMBFS_READ, NULL, Offset + Total, NULL, Buffer + Total, &Length);
+        Status = Exchange(Open, Write ? SMBFS_WRITE : SMBFS_READ, NULL, Offset + Total,
+                          NULL, Buffer + Total, &Length);
         if (!NT_SUCCESS(Status) && !Total)
             return Status;
         if (!NT_SUCCESS(Status) || !Length)
@@ -404,7 +486,55 @@ ReadFile(PRX_CONTEXT Context)
         Total += Length;
     }
     Context->IoStatusBlock.Information = Total;
+    if (Write && BooleanFlagOn(Context->Flags, RX_CONTEXT_FLAG_WRITE_THROUGH))
+        return FlushFile(Context);
     return Total ? STATUS_SUCCESS : STATUS_END_OF_FILE;
+}
+
+static NTSTATUS NTAPI
+SetFileInfo(PRX_CONTEXT Context)
+{
+    SMBFS_OPEN *Open = Context->pFobx->Context;
+    PVOID Buffer = Context->Info.Buffer;
+    LONG Length = Context->Info.Length;
+
+    if (!Open->Writable || !(Open->Access & DELETE))
+        return STATUS_ACCESS_DENIED;
+
+    if (Context->Info.FileInformationClass == FileDispositionInformation)
+    {
+        PFILE_DISPOSITION_INFORMATION Info = Buffer;
+        ULONG Delete;
+
+        if (!Info || Length < (LONG)sizeof(*Info))
+            return STATUS_INFO_LENGTH_MISMATCH;
+        Delete = !!Info->DeleteFile;
+        return Exchange(Open, SMBFS_DELETE, NULL, 0, NULL, NULL, &Delete);
+    }
+
+    if (Context->Info.FileInformationClass == FileRenameInformation)
+    {
+        PFILE_RENAME_INFORMATION Info = Buffer;
+        LONG Header = FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName);
+        UNICODE_STRING Name;
+
+        if (!Info || Length < Header || Info->FileNameLength > (ULONG)(Length - Header))
+            return STATUS_INFO_LENGTH_MISMATCH;
+        /* A bare relative name has no resolved parent and cannot be sent as share-relative. */
+        if (!Context->CurrentIrpSp->Parameters.SetFile.FileObject ||
+            Info->ReplaceIfExists || Context->Info.ReplaceIfExists)
+            return STATUS_NOT_SUPPORTED;
+        if (!Info->FileNameLength || Info->FileNameLength >= sizeof(Request.Path) ||
+            (Info->FileNameLength & 1))
+            return STATUS_OBJECT_NAME_INVALID;
+
+        /* RDBSS resolves the target directory and supplies the path within this share. */
+        Name.Buffer = Info->FileName;
+        Name.Length = Name.MaximumLength = (USHORT)Info->FileNameLength;
+        return Exchange(Open, SMBFS_RENAME, &Name, 0, NULL, NULL, NULL);
+    }
+
+    return STATUS_NOT_SUPPORTED;
 }
 
 static NTSTATUS NTAPI
@@ -523,9 +653,14 @@ DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     Ops.MRxDeallocateForFcb = FreeFcb;
     Ops.MRxDeallocateForFobx = FreeFobx;
     Ops.MRxQueryFileInfo = SmbQueryFile;
+    Ops.MRxSetFileInfo = SetFileInfo;
     Ops.MRxQueryVolumeInfo = SmbQueryVolume;
     Ops.MRxQueryDirectory = SmbQueryDirectory;
-    Ops.MRxLowIOSubmit[LOWIO_OP_READ] = ReadFile;
+    Ops.MRxExtendForCache = ExtendFile;
+    Ops.MRxExtendForNonCache = ExtendFile;
+    Ops.MRxLowIOSubmit[LOWIO_OP_READ] = TransferFile;
+    Ops.MRxLowIOSubmit[LOWIO_OP_WRITE] = TransferFile;
+    Ops.MRxFlush = FlushFile;
 
     Status = RxRegisterMinirdr(&Device, Driver, &Ops, RX_REGISTERMINI_FLAG_DONT_PROVIDE_UNCS |
                                RX_REGISTERMINI_FLAG_DONT_PROVIDE_MAILSLOTS, &Name, 0,

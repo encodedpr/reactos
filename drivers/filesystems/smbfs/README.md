@@ -1,4 +1,4 @@
-# SMBFS read-only drive
+# SMBFS network drive
 
 This opt-in prototype mounts one SMB2/3 share as Z: through RDBSS.
 The user-mode worker links the vendored libsmb2 library. The driver contains
@@ -21,14 +21,25 @@ when mounting the share `public` on `fileserver`, run
 smbfs.exe -U alice -W WORKGROUP -e fileserver public
 ```
 
-The syntax is `smbfs.exe -U USER [-W DOMAIN] [-e] SERVER SHARE`. Supply
+The syntax is `smbfs.exe -U USER [-W DOMAIN] [-e] [--write] SERVER SHARE`. Supply
 a nonempty password at the hidden prompt or through one UTF-8 stdin line.
 Keep passwords off the command line and unset `NTLM_USER_FILE`.
 Signing is required. Omitting `-e` allows signed SMB2/3 without requiring
 encryption. There is no SMB1 negotiation or guest option.
 
 Use another console to read files, for example `dir Z:\` or
-`type Z:\hello.txt`. The worker accepts no write operations.
+`type Z:\hello.txt`. Mounts default to read-only. To enable changes on
+a dedicated share, run
+
+```bat
+smbfs.exe -U alice -W WORKGROUP -e --write fileserver scratch
+```
+
+The worker opens files with the requested sharing mode. Writes go directly
+to the server, and `FlushFileBuffers` sends an SMB FLUSH. Rename and delete
+use the original open handle. Rename requires a resolved target path and
+refuses to replace an existing target. After an interrupted write or a
+failed flush, reopen the file and check its contents before retrying.
 
 Ctrl+C or Ctrl+Break stops the worker. Closing the controlling handle
 detaches the mapping, including when the worker dies. The driver stays
@@ -51,22 +62,34 @@ containing the following files. Use zero-based byte offsets.
   `(i * 31 + (i >> 8) + 11) & 255`. This extra file distinguishes a remote
   mount from the built-in fixture.
 
+For `smbfs_test.exe --write`, use a disposable writable copy of the same
+fixture and mount with `--write`. The test creates `smbfs-qa`, writes and
+patches a binary file, flushes it, checks a create collision, renames it,
+checks the bytes and removes the file and directory. It leaves a new
+`proof.bin` in the root for server-side comparison with `documents\example.bin`.
+Start each run with both test names absent.
+
 ## Limits
 
 The [worker](../../../base/applications/network/smbfs/remote.c) holds up to
 128 open files or directory snapshots. Server file IDs are separate from
 per-open handles. The [buffered IOCTLs](../../../sdk/include/reactos/smbfs.h)
-carry one request at a time with up to 4096 bytes per read reply. Queue
+carry one request at a time with up to 4096 bytes per read or write. Queue
 and reply waits each have a 30-second limit. The driver and worker must
 come from the same build.
 
-Use small, trusted lab shares. Directory opens collect the full listing.
+Use small, trusted lab shares. Directory enumeration uses a snapshot.
+For a listing without delete access, the worker closes the directory
+handle before collecting the snapshot. A combined list and delete open
+requires the server to allow a second open for the listing.
 The driver accepts at most 65,536 entries per directory.
 The bridge accepts up to 511 UTF-16 path units and 255 per component.
 It skips entries marked as reparse points, but server-side path resolution
 can still follow links. Rely on server permissions for access control.
-The mount is read-only, uses synthetic volume metadata and has no UNC
-provider, automatic reconnect or server functionality.
+The prototype has synthetic volume metadata and no UNC provider, automatic
+reconnect or server functionality. It does not implement supersede,
+delete-on-open or setting an arbitrary end of file. The synthetic drive
+always stays read-only.
 
 ## Credits
 

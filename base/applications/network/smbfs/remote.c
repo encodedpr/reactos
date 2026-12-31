@@ -1,20 +1,19 @@
 /*
  * PROJECT:     ReactOS
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Read-only SMB2/3 operations for SMBFS
+ * PURPOSE:     SMB2/3 operations for SMBFS
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  * CONTRIBUTOR: Samuel Serapion (2026)
  */
 
 #include "remote.h"
-#include <errno.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <smb2/smb2.h>
 #include <smb2/libsmb2.h>
 #include <smb2/smb2-errors.h>
+#include <smb2/libsmb2-raw.h>
 
 /* One serialized connection. Slot numbers are private to a single mount. */
 typedef struct
@@ -26,15 +25,17 @@ typedef struct
 
 static struct smb2_context *Session;
 static OPEN_ENTRY Handles[128];
+static BOOL WriteEnabled;
 
 int
-MountShare(int argc, char **argv)
+MountShare(int argc, char **argv, BOOL *Writable)
 {
     char *User, *Domain = NULL;
-    BOOL Encrypt = FALSE;
+    BOOL Encrypt = FALSE, Write = FALSE;
     WSADATA Data;
     int Status;
 
+    WriteEnabled = *Writable = FALSE;
     if (argc < 5 || strcmp(argv[1], "-U") || !*argv[2] || getenv("NTLM_USER_FILE"))
         return 2;
     User = argv[2];
@@ -46,9 +47,15 @@ MountShare(int argc, char **argv)
         argc -= 2;
         argv += 2;
     }
-    if (argc == 3 && !strcmp(argv[0], "-e"))
+    if (argc >= 3 && !strcmp(argv[0], "-e"))
     {
         Encrypt = TRUE;
+        --argc;
+        ++argv;
+    }
+    if (argc == 3 && !strcmp(argv[0], "--write"))
+    {
+        Write = TRUE;
         --argc;
         ++argv;
     }
@@ -60,6 +67,8 @@ MountShare(int argc, char **argv)
     Status = ConnectShare(&Session, argv[0], argv[1], User, Domain, SMB2_VERSION_ANY, Encrypt);
     if (Status)
         WSACleanup();
+    else
+        WriteEnabled = *Writable = Write;
     return Status;
 }
 
@@ -99,19 +108,27 @@ UnmountShare(void)
 }
 
 static ULONG
-RemoteError(int Status)
+RemoteError(ULONG Status)
 {
-    if (Status == -ENOENT)
-        return SMBFS_OK; /* Zero Id means missing. */
-    /* A transport failure also returns -1, indistinguishable from -EPERM. */
-    if (Status == -EACCES)
-        return SMBFS_DENIED;
-    switch ((ULONG)smb2_get_nterror(Session))
+    switch (Status)
     {
+        case SMB2_STATUS_SUCCESS:
+            return SMBFS_OK;
+        case SMB2_STATUS_OBJECT_NAME_COLLISION:
+            return SMBFS_EXISTS;
+        case SMB2_STATUS_DIRECTORY_NOT_EMPTY:
+            return SMBFS_NOT_EMPTY;
+        case SMB2_STATUS_FILE_IS_A_DIRECTORY:
+            return SMBFS_IS_DIR;
+        case SMB2_STATUS_NOT_A_DIRECTORY:
+            return SMBFS_NOT_DIR;
+        case SMB2_STATUS_DISK_FULL:
+            return SMBFS_DISK_FULL;
         case SMB2_STATUS_NO_SUCH_FILE:
         case SMB2_STATUS_OBJECT_NAME_NOT_FOUND:
         case SMB2_STATUS_OBJECT_PATH_NOT_FOUND:
-            return SMBFS_OK;
+            return SMBFS_MISSING;
+        case SMB2_STATUS_CANNOT_DELETE:
         case SMB2_STATUS_ACCESS_DENIED:
         case SMB2_STATUS_PRIVILEGE_NOT_HELD:
             return SMBFS_DENIED;
@@ -120,6 +137,13 @@ RemoteError(int Status)
         default:
             return SMBFS_IO_ERROR;
     }
+}
+
+static ULONG
+LastIoError(void)
+{
+    ULONG Status = smb2_get_nterror(Session);
+    return Status ? RemoteError(Status) : SMBFS_IO_ERROR;
 }
 
 static BOOL
@@ -138,7 +162,8 @@ Describe(SMBFS_REPLY *Reply, ULONG Id, const struct smb2_stat_64 *Info)
         Reply->Attributes = FILE_ATTRIBUTE_DIRECTORY;
     else
     {
-        Reply->Attributes = FILE_ATTRIBUTE_READONLY;
+        Reply->Attributes = WriteEnabled && !(Info->smb2_attributes & FILE_ATTRIBUTE_READONLY)
+                            ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
         Reply->Size = Info->smb2_size;
     }
 }
@@ -189,45 +214,55 @@ Lookup(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
     char Path[3 * ARRAYSIZE(Request->Path)];
     struct smb2_stat_64 Info;
     OPEN_ENTRY *Open;
+    struct smb2_create_request Create = {0};
+    uint32_t Action, Status;
     ULONG Index;
-    int Status;
 
     if (!SharePath(Request->Path, Path, sizeof(Path)))
         return SMBFS_BAD_NAME;
+    if (Request->Disposition < SMB2_FILE_OPEN || Request->Disposition > SMB2_FILE_OVERWRITE_IF ||
+        (!WriteEnabled && Request->Disposition != SMB2_FILE_OPEN))
+        return SMBFS_DENIED;
     for (Index = 0; Index < ARRAYSIZE(Handles); ++Index)
         if (!Handles[Index].File && !Handles[Index].Dir)
             break;
     if (Index == ARRAYSIZE(Handles))
         return SMBFS_BUSY;
 
+    /* NT and SMB2 use the same disposition, access and sharing bits. */
+    Create.name = Path;
+    Create.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
+    Create.create_disposition = Request->Disposition;
+    Create.share_access = Request->ShareAccess;
+    Create.desired_access = Request->Access | FILE_READ_ATTRIBUTES;
+    if (!WriteEnabled)
+        Create.desired_access &= FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    Create.create_options = SMB2_FILE_OPEN_REPARSE_POINT |
+        (Request->Options & (SMB2_FILE_DIRECTORY_FILE | SMB2_FILE_NON_DIRECTORY_FILE |
+                             SMB2_FILE_WRITE_THROUGH));
+
     Open = &Handles[Index];
-    smb2_set_error(Session, "");
-    Status = smb2_stat(Session, Path, &Info);
+    Status = smb2_cmd_create_sync(Session, &Create, &Open->File, &Action);
     if (Status)
         return RemoteError(Status);
-    if (!Supported(&Info))
-        return SMBFS_DENIED;
-
-    /* Only use an NT status from the operation that failed. */
-    smb2_set_error(Session, "");
-    if (Info.smb2_type == SMB2_TYPE_DIRECTORY)
+    if (smb2_fstat(Session, Open->File, &Info) || !Supported(&Info))
     {
+        Release(Open);
+        return SMBFS_IO_ERROR;
+    }
+    if (Info.smb2_type == SMB2_TYPE_DIRECTORY && (Create.desired_access & FILE_LIST_DIRECTORY))
+    {
+        /* opendir opens the path itself. Only rename and delete need the original handle. */
+        if (!(Create.desired_access & DELETE) && !Release(Open))
+            return SMBFS_IO_ERROR;
         Open->Dir = smb2_opendir(Session, Path);
         if (!Open->Dir)
-            return RemoteError(0);
-    }
-    else
-    {
-        Open->File = smb2_open(Session, Path, _O_RDONLY);
-        if (!Open->File)
-            return RemoteError(0);
-        Status = smb2_fstat(Session, Open->File, &Info);
-        if (Status || !Supported(&Info) || Info.smb2_type != SMB2_TYPE_FILE)
         {
             Release(Open);
             return SMBFS_IO_ERROR;
         }
     }
+    Reply->Action = Action;
     Describe(Reply, Index + 1, &Info);
     return SMBFS_OK;
 }
@@ -254,6 +289,33 @@ Enumerate(OPEN_ENTRY *Open, ULONGLONG Index, SMBFS_REPLY *Reply)
             return;
         }
     }
+}
+
+static ULONG
+SetInfo(OPEN_ENTRY *Open, const SMBFS_REQUEST *Request)
+{
+    struct smb2_set_info_request Set = {0};
+    struct smb2_file_disposition_info Disposition;
+    struct smb2_file_rename_info Rename = {0};
+    char Path[3 * ARRAYSIZE(Request->Path)];
+
+    Set.info_type = SMB2_0_INFO_FILE;
+    memcpy(Set.file_id, *smb2_get_file_id(Open->File), sizeof(Set.file_id));
+    if (Request->Operation == SMBFS_RENAME)
+    {
+        if (!SharePath(Request->Path, Path, sizeof(Path)) || !*Path)
+            return SMBFS_BAD_NAME;
+        Rename.file_name = (const uint8_t *)Path;
+        Set.file_info_class = SMB2_FILE_RENAME_INFORMATION;
+        Set.input_data = &Rename;
+    }
+    else
+    {
+        Disposition.delete_pending = Request->Length != 0;
+        Set.file_info_class = SMB2_FILE_DISPOSITION_INFORMATION;
+        Set.input_data = &Disposition;
+    }
+    return RemoteError(smb2_cmd_set_info_sync(Session, &Set));
 }
 
 void
@@ -292,6 +354,38 @@ ServeRemote(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
         {
             Reply->Id = Request->Id;
             Reply->Size = Count;
+        }
+    }
+    else if (WriteEnabled && Open->File)
+    {
+        Reply->Id = Request->Id;
+        switch (Request->Operation)
+        {
+            case SMBFS_WRITE:
+                if (Request->Length > sizeof(Request->Data))
+                {
+                    Reply->Error = SMBFS_IO_ERROR;
+                    break;
+                }
+                smb2_set_error(Session, "");
+                Count = smb2_pwrite(Session, Open->File, Request->Data, Request->Length,
+                                    Request->Offset);
+                if (Count < 0)
+                    Reply->Error = LastIoError();
+                else
+                    Reply->Size = Count;
+                break;
+            case SMBFS_FLUSH:
+                smb2_set_error(Session, "");
+                if (smb2_fsync(Session, Open->File))
+                    Reply->Error = LastIoError();
+                break;
+            case SMBFS_RENAME:
+            case SMBFS_DELETE:
+                Reply->Error = SetInfo(Open, Request);
+                break;
+            default:
+                Reply->Error = SMBFS_IO_ERROR;
         }
     }
     else

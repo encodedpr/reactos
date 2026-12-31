@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Read-only SMBFS file, volume and directory queries
+ * PURPOSE:     SMBFS file, volume and directory queries
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  * CONTRIBUTOR: Samuel Serapion (2026)
  */
@@ -44,9 +44,10 @@ SmbQueryFile(PRX_CONTEXT Context)
 
             if (!SmbPrepareInfo(Context, sizeof(*Info)))
                 return STATUS_BUFFER_TOO_SMALL;
-            Info->AllocationSize.QuadPart = Open->Size;
-            Info->EndOfFile.QuadPart = Open->Size;
+            Info->AllocationSize = Context->pFcb->Header.AllocationSize;
+            Info->EndOfFile = Context->pFcb->Header.FileSize;
             Info->NumberOfLinks = 1;
+            Info->DeletePending = Context->CurrentIrpSp->FileObject->DeletePending;
             Info->Directory = BooleanFlagOn(Open->Attributes, FILE_ATTRIBUTE_DIRECTORY);
             break;
         }
@@ -68,8 +69,8 @@ SmbQueryFile(PRX_CONTEXT Context)
 
             if (!SmbPrepareInfo(Context, sizeof(*Info)))
                 return STATUS_BUFFER_TOO_SMALL;
-            Info->AllocationSize.QuadPart = Open->Size;
-            Info->EndOfFile.QuadPart = Open->Size;
+            Info->AllocationSize = Context->pFcb->Header.AllocationSize;
+            Info->EndOfFile = Context->pFcb->Header.FileSize;
             Info->FileAttributes = Open->Attributes;
             break;
         }
@@ -91,6 +92,7 @@ SmbQueryVolume(PRX_CONTEXT Context)
 {
     static const WCHAR Label[] = L"SMBFS";
     const ULONG LabelBytes = sizeof(Label) - sizeof(WCHAR);
+    SMBFS_OPEN *Open = Context->pFobx->Context;
     PVOID Buffer = Context->Info.Buffer;
 
     if (!SmbMounted(Context->pFobx->Context))
@@ -105,7 +107,9 @@ SmbQueryVolume(PRX_CONTEXT Context)
             if (!SmbPrepareInfo(Context, sizeof(*Info)))
                 return STATUS_BUFFER_TOO_SMALL;
             Info->DeviceType = FILE_DEVICE_DISK;
-            Info->Characteristics = FILE_REMOTE_DEVICE | FILE_READ_ONLY_DEVICE;
+            Info->Characteristics = FILE_REMOTE_DEVICE;
+            if (!Open->Writable)
+                Info->Characteristics |= FILE_READ_ONLY_DEVICE;
             break;
         }
 
@@ -116,7 +120,7 @@ SmbQueryVolume(PRX_CONTEXT Context)
 
             if (!SmbPrepareInfo(Context, Size))
                 return STATUS_BUFFER_OVERFLOW;
-            Info->VolumeSerialNumber = ((SMBFS_OPEN *)Context->pFobx->Context)->Generation;
+            Info->VolumeSerialNumber = Open->Generation;
             Info->VolumeLabelLength = LabelBytes;
             RtlCopyMemory(Info->VolumeLabel, Label, LabelBytes);
             break;
@@ -129,8 +133,9 @@ SmbQueryVolume(PRX_CONTEXT Context)
 
             if (!SmbPrepareInfo(Context, Size))
                 return STATUS_BUFFER_OVERFLOW;
-            Info->FileSystemAttributes = FILE_READ_ONLY_VOLUME | FILE_CASE_PRESERVED_NAMES |
-                                         FILE_UNICODE_ON_DISK;
+            Info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK;
+            if (!Open->Writable)
+                Info->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
             Info->MaximumComponentNameLength = RTL_NUMBER_OF(((SMBFS_ENTRY *)0)->Name) - 1;
             Info->FileSystemNameLength = LabelBytes;
             RtlCopyMemory(Info->FileSystemName, Label, LabelBytes);

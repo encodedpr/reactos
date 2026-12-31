@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS Tests
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Exercise the synthetic read-only SMBFS drive through Win32
+ * PURPOSE:     Exercise synthetic and remote SMBFS drives through Win32
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  * CONTRIBUTOR: Samuel Serapion (2026)
  */
@@ -28,6 +28,75 @@ Open(PCWSTR Path, DWORD Access)
                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
+static HANDLE
+CreateNew(PCWSTR Path)
+{
+    return CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                       CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static int
+TestWrites(void)
+{
+    static const WCHAR Directory[] = L"Z:\\smbfs-qa";
+    static const WCHAR Source[] = L"Z:\\smbfs-qa\\new.bin";
+    static const WCHAR Renamed[] = L"Z:\\smbfs-qa\\renamed.bin";
+    static const BYTE Patch[] = "SMBFS-QA";
+    static BYTE Data[65573];
+    BYTE Check[sizeof(Patch)];
+    LARGE_INTEGER Offset;
+    HANDLE File;
+    DWORD Count, Index;
+
+    CHECK(CreateDirectoryW(Directory, NULL));
+    File = CreateNew(Source);
+    CHECK(File != INVALID_HANDLE_VALUE);
+    for (Index = 0; Index < sizeof(Data); ++Index)
+        Data[Index] = (BYTE)(Index % 251);
+    CHECK(WriteFile(File, Data, sizeof(Data), &Count, NULL) && Count == sizeof(Data));
+    CHECK(GetFileSizeEx(File, &Offset) && Offset.QuadPart == sizeof(Data));
+
+    Offset.QuadPart = 4093;
+    CHECK(SetFilePointerEx(File, Offset, NULL, FILE_BEGIN));
+    CHECK(WriteFile(File, Patch, sizeof(Patch), &Count, NULL) && Count == sizeof(Patch));
+    CHECK(SetFilePointerEx(File, Offset, NULL, FILE_BEGIN));
+    CHECK(ReadFile(File, Check, sizeof(Check), &Count, NULL) && Count == sizeof(Check));
+    CHECK(!memcmp(Check, Patch, sizeof(Patch)));
+    CHECK(SetFilePointerEx(File, Offset, NULL, FILE_BEGIN));
+    CHECK(WriteFile(File, Data + Offset.LowPart, sizeof(Patch), &Count, NULL));
+    CHECK(Count == sizeof(Patch));
+    CHECK(FlushFileBuffers(File));
+    CHECK(CloseHandle(File));
+    puts("SMBFS create, write, seek and flush PASS");
+    fflush(stdout);
+
+    CHECK(CreateNew(Source) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS);
+    CHECK(MoveFileW(Source, Renamed));
+    CHECK(Open(Source, GENERIC_READ) == INVALID_HANDLE_VALUE);
+    CHECK(GetLastError() == ERROR_FILE_NOT_FOUND);
+    File = Open(Renamed, GENERIC_READ);
+    CHECK(File != INVALID_HANDLE_VALUE);
+    CHECK(GetFileSizeEx(File, &Offset) && Offset.QuadPart == sizeof(Data));
+    ZeroMemory(Data, sizeof(Data));
+    CHECK(ReadFile(File, Data, sizeof(Data), &Count, NULL) && Count == sizeof(Data));
+    for (Index = 0; Index < Count; ++Index)
+        CHECK(Data[Index] == Index % 251);
+    CHECK(CloseHandle(File));
+    CHECK(DeleteFileW(Renamed));
+    CHECK(RemoveDirectoryW(Directory));
+    puts("SMBFS collision, rename, readback and removal PASS");
+    fflush(stdout);
+
+    File = CreateNew(L"Z:\\proof.bin");
+    CHECK(File != INVALID_HANDLE_VALUE);
+    CHECK(WriteFile(File, Data, sizeof(Data), &Count, NULL) && Count == sizeof(Data));
+    CHECK(FlushFileBuffers(File));
+    CHECK(CloseHandle(File));
+    puts("SMBFS WRITE PASS");
+    fflush(stdout);
+    return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -40,7 +109,8 @@ main(int argc, char **argv)
     DWORD Count, Error, Index, Files = 0, Dirs = 0, Entries = 0;
     LARGE_INTEGER Offset;
     static BYTE Buffer[65573];
-    BOOL Remote = argc == 2 && !strcmp(argv[1], "--remote");
+    BOOL Write = argc == 2 && !strcmp(argv[1], "--write");
+    BOOL Remote = Write || (argc == 2 && !strcmp(argv[1], "--remote"));
 
     if (argc != 1 && !Remote)
         return 2;
@@ -117,9 +187,15 @@ main(int argc, char **argv)
         CHECK(Buffer[Index] == (Offset.LowPart + Index) % 251);
     CHECK(CloseHandle(File));
 
-    CHECK(Open(Hello, GENERIC_WRITE) == INVALID_HANDLE_VALUE);
-    Error = GetLastError();
-    CHECK(Error == ERROR_ACCESS_DENIED || Error == ERROR_WRITE_PROTECT);
+    if (!Write)
+    {
+        CHECK(Open(Hello, GENERIC_WRITE) == INVALID_HANDLE_VALUE);
+        Error = GetLastError();
+        CHECK(Error == ERROR_ACCESS_DENIED || Error == ERROR_WRITE_PROTECT);
+        CHECK(CreateNew(L"Z:\\proof.bin") == INVALID_HANDLE_VALUE);
+        Error = GetLastError();
+        CHECK(Error == ERROR_ACCESS_DENIED || Error == ERROR_WRITE_PROTECT);
+    }
     if (Remote)
     {
         DWORD Total = 0;
@@ -140,7 +216,10 @@ main(int argc, char **argv)
         CHECK(Total == 262181);
         CHECK(CloseHandle(File));
         puts("SMBFS verified 262181 remote bytes");
+        fflush(stdout);
     }
+    if (Write)
+        return TestWrites();
     puts("SMBFS PASS");
     fflush(stdout);
     return 0;
