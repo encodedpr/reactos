@@ -22,6 +22,7 @@
  * FILE:             sdk/lib/drivers/rdbsslib/rdbss.c
  * PURPOSE:          RDBSS library
  * PROGRAMMER:       Pierre Schweitzer (pierre@reactos.org)
+ * CONTRIBUTOR:      Samuel Serapion (2026) - flush, write and rename target handling
  */
 
 /* INCLUDES *****************************************************************/
@@ -2884,8 +2885,37 @@ NTAPI
 RxCommonFlushBuffers(
     PRX_CONTEXT Context)
 {
-    UNIMPLEMENTED;
-    return STATUS_NOT_IMPLEMENTED;
+    PFCB Fcb = (PFCB)Context->pFcb;
+    NTSTATUS Status;
+
+    PAGED_CODE();
+
+    if (!Context->pFobx || NodeType(Fcb) != RDBSS_NTC_STORAGE_TYPE_FILE)
+        return STATUS_INVALID_DEVICE_REQUEST;
+
+    if (!BooleanFlagOn(Context->Flags, RX_CONTEXT_FLAG_WAIT))
+        return RxFsdPostRequest(Context);
+
+    Status = RxAcquireExclusiveFcb(Context, Fcb);
+    if (Status != STATUS_SUCCESS)
+        return Status;
+
+    _SEH2_TRY
+    {
+        /* Cc also flushes mapped data when there is no shared cache map. */
+        Status = RxFlushFcbInSystemCache(Fcb, TRUE);
+        if (NT_SUCCESS(Status))
+        {
+            MINIRDR_CALL(Status, Context, Fcb->MRxDispatch, MRxFlush, (Context));
+        }
+    }
+    _SEH2_FINALLY
+    {
+        RxReleaseFcb(Context, Fcb);
+    }
+    _SEH2_END;
+
+    return Context->PostRequest ? RxFsdPostRequest(Context) : Status;
 }
 
 NTSTATUS
@@ -3944,7 +3974,8 @@ RxCommonWrite(
     PLOWIO_CONTEXT LowIoContext;
     PRDBSS_DEVICE_OBJECT RxDeviceObject;
     ULONG WriteLength, CapturedRxContextSerialNumber = RxContext->SerialNumber;
-    LONGLONG FileSize, ValidDataLength, InitialFileSize, InitialValidDataLength;
+    LONGLONG FileSize, ValidDataLength;
+    CC_FILE_SIZES InitialSizes;
     BOOLEAN CanWait, PagingIo, NoCache, Sync, NormalFile, WriteToEof, IsPipe, NoPreposting, InFsp, RecursiveWriteThrough, CalledByLazyWriter, SwitchBackToAsync, ExtendingFile, ExtendingValidData, UnwindOutstandingAsync, ResourceOwnerSet, PostIrp, ContextReferenced;
 
     PAGED_CODE();
@@ -3981,6 +4012,12 @@ RxCommonWrite(
     Sync = !BooleanFlagOn(RxContext->Flags, RX_CONTEXT_FLAG_ASYNC_OPERATION);
     WriteLength = Stack->Parameters.Write.Length;
     ByteOffset.QuadPart = Stack->Parameters.Write.ByteOffset.QuadPart;
+    WriteToEof = (ByteOffset.QuadPart == -1);
+    if (WriteToEof ? PagingIo : (ByteOffset.QuadPart < 0 ||
+                                 ByteOffset.QuadPart > MAXLONGLONG - WriteLength))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
     DPRINT("Writing: %lx@%I64x %s %s %s %s\n", WriteLength, ByteOffset.QuadPart,
            (CanWait ? "CW" : "!CW"), (PagingIo ? "PI" : "!PI"), (NoCache ? "NC" : "!NC"), (Sync ? "S" : "!S"));
 
@@ -4047,10 +4084,6 @@ RxCommonWrite(
     {
         return STATUS_INVALID_PARAMETER;
     }
-
-    /* Are we writing to EOF? */
-    WriteToEof = ((ByteOffset.LowPart == FILE_WRITE_TO_END_OF_FILE) && (ByteOffset.HighPart == -1));
-    /* FIXME: validate length/offset */
 
     /* Get our SRV_OPEN in case of normal write */
     if (Fobx != NULL)
@@ -4458,11 +4491,16 @@ RxCommonWrite(
         }
 
         /* Save our initial sizes for potential rollback */
-        InitialFileSize = FileSize;
-        InitialValidDataLength = ValidDataLength;
+        InitialSizes.FileSize.QuadPart = FileSize;
+        InitialSizes.ValidDataLength.QuadPart = ValidDataLength;
+        InitialSizes.AllocationSize = Fcb->Header.AllocationSize;
         /* If writing to EOF, update byte offset with file size */
         if (WriteToEof)
         {
+            if (FileSize > MAXLONGLONG - WriteLength)
+            {
+                _SEH2_TRY_RETURN(Status = STATUS_INVALID_PARAMETER);
+            }
             ByteOffset.QuadPart = FileSize;
         }
 
@@ -4545,8 +4583,8 @@ RxCommonWrite(
         /* If none cached write */
         if (PagingIo || NoCache || !RxWriteCacheingAllowed(Fcb, SrvOpen))
         {
-            /* Switch back to async, if asked to */
-            if (SwitchBackToAsync)
+            /* An extension must complete while its original sizes are available. */
+            if (SwitchBackToAsync && !ExtendingValidData)
             {
                 CanWait = FALSE;
                 Sync = FALSE;
@@ -4692,25 +4730,28 @@ RxCommonWrite(
 
 try_exit: NOTHING;
 
+        /* Undo the speculative extension before releasing the exclusive FCB. */
+        if (ExtendingFile && (PostIrp || !NT_SUCCESS(Status) ||
+            (Status != STATUS_PENDING && Irp->IoStatus.Information < WriteLength)))
+        {
+            FileSize = InitialSizes.FileSize.QuadPart;
+            if (!PostIrp && NT_SUCCESS(Status) && Irp->IoStatus.Information)
+            {
+                FileSize = max(FileSize, ByteOffset.QuadPart + Irp->IoStatus.Information);
+            }
+            ExtendingFile = FileSize > InitialSizes.FileSize.QuadPart;
+            RxAcquirePagingIoResource(RxContext, Fcb);
+            Fcb->Header.AllocationSize.QuadPart =
+                max(InitialSizes.AllocationSize.QuadPart, FileSize);
+            RxSetFileSizeWithLock(Fcb, &FileSize);
+            RxReleasePagingIoResource(RxContext, Fcb);
+            if (CcIsFileCached(FileObject))
+                CcSetFileSizes(FileObject, (PCC_FILE_SIZES)&Fcb->Header.AllocationSize);
+        }
+
         /* If we've to post the IRP */
         if (PostIrp)
         {
-            /* Reset the file size if required */
-            if (ExtendingFile && !IsPipe)
-            {
-                ASSERT(RxWriteCacheingAllowed(Fcb, SrvOpen));
-                ASSERT(Fcb->Header.PagingIoResource != NULL);
-
-                RxAcquirePagingIoResource(RxContext, Fcb);
-                RxSetFileSizeWithLock(Fcb, &InitialFileSize);
-                RxReleasePagingIoResource(RxContext, Fcb);
-
-                if (FileObject->SectionObjectPointer->SharedCacheMap != NULL)
-                {
-                    *CcGetFileSizePointer(FileObject) = Fcb->Header.FileSize;
-                }
-            }
-
             InterlockedIncrement((volatile long *)&RxContext->ReferenceCount);
             ContextReferenced = TRUE;
 
@@ -4729,21 +4770,16 @@ try_exit: NOTHING;
         {
             if (!IsPipe)
             {
-                /* Update FILE_OBJECT if synchronous write succeed */
-                if (!PagingIo)
-                {
-                    if (NT_SUCCESS(Status) && BooleanFlagOn(FileObject->Flags, FO_SYNCHRONOUS_IO))
-                    {
-                        FileObject->CurrentByteOffset.QuadPart = ByteOffset.QuadPart + Irp->IoStatus.Information;
-                    }
-                }
-
-                /* If write succeed, ,also update FILE_OBJECT flags */
-                if (NT_SUCCESS(Status) && Status != STATUS_PENDING)
+                if (NT_SUCCESS(Status) && Status != STATUS_PENDING && Irp->IoStatus.Information)
                 {
                     /* File was modified */
                     if (!PagingIo)
                     {
+                        if (BooleanFlagOn(FileObject->Flags, FO_SYNCHRONOUS_IO))
+                        {
+                            FileObject->CurrentByteOffset.QuadPart =
+                                ByteOffset.QuadPart + Irp->IoStatus.Information;
+                        }
                         SetFlag(FileObject->Flags, FO_FILE_MODIFIED);
                     }
 
@@ -4764,7 +4800,8 @@ try_exit: NOTHING;
                             LastOffset = FileSize;
                         }
 
-                        Fcb->Header.ValidDataLength.QuadPart = LastOffset;
+                        Fcb->Header.ValidDataLength.QuadPart =
+                            max(InitialSizes.ValidDataLength.QuadPart, LastOffset);
 
                         if (NoCache && CcIsFileCached(FileObject))
                         {
@@ -4786,14 +4823,13 @@ try_exit: NOTHING;
                 ASSERT(Fcb->Header.PagingIoResource != NULL);
 
                 RxAcquirePagingIoResource(RxContext, Fcb);
-                RxSetFileSizeWithLock(Fcb, &InitialFileSize);
-                Fcb->Header.ValidDataLength.QuadPart = InitialValidDataLength;
+                Fcb->Header.AllocationSize = InitialSizes.AllocationSize;
+                RxSetFileSizeWithLock(Fcb, &InitialSizes.FileSize.QuadPart);
+                Fcb->Header.ValidDataLength = InitialSizes.ValidDataLength;
                 RxReleasePagingIoResource(RxContext, Fcb);
 
-                if (FileObject->SectionObjectPointer->SharedCacheMap != NULL)
-                {
-                    *CcGetFileSizePointer(FileObject) = Fcb->Header.FileSize;
-                }
+                if (CcIsFileCached(FileObject))
+                    CcSetFileSizes(FileObject, &InitialSizes);
             }
         }
 
@@ -5174,6 +5210,12 @@ RxCreateFromNetRoot(
                                 ATTEMPT_FINALIZE_ON_PURGE, NULL);
         }
 
+        /* Validate before allocating a target with no FOBX to unwind a failed open. */
+        if (BooleanFlagOn(Context->Flags, RX_CONTEXT_FLAG_CANCELLED))
+            return STATUS_CANCELLED;
+        if (!BooleanFlagOn(Context->Flags, RX_CONTEXT_FLAG_BYPASS_VALIDOP_CHECK))
+            RxVerifyOperationIsLegal(Context);
+
         /* Create the FCB */
         Fcb = RxCreateNetFcb(Context, (PV_NET_ROOT)Context->Create.pVNetRoot, NetRootName);
         if (Fcb == NULL)
@@ -5185,9 +5227,6 @@ RxCreateFromNetRoot(
         NodeType(Fcb) = RDBSS_NTC_OPENTARGETDIR_FCB;
         Context->Create.FcbAcquired = FALSE;
         Context->Create.NetNamePrefixEntry = NULL;
-
-        /* Assign it to the FO */
-        FileObject->FsContext = Fcb;
 
         /* If we have a FOBX already, check whether it's for DFS opening */
         if (Context->pFobx != NULL)
@@ -5203,16 +5242,14 @@ RxCreateFromNetRoot(
             }
         }
 
-        /* Acquire the FCB */
-        Status = RxAcquireExclusiveFcb(Context, Fcb);
-        if (Status != STATUS_SUCCESS)
-        {
-            return Status;
-        }
-
-        /* Reference the FCB and release */
+        /* Finish the new target without a second cancellation point. */
+        Status = RxAcquireExclusiveFcb(NULL, Fcb);
+        ASSERT(Status == STATUS_SUCCESS);
+        /* RxCloseAssociatedSrvOpen balances both counts for a target without a FOBX. */
+        ++Fcb->OpenCount;
         RxReferenceNetFcb(Fcb);
-        RxReleaseFcb(Context, Fcb);
+        FileObject->FsContext = Fcb;
+        RxReleaseFcb(NULL, Fcb);
 
         /* We're done! */
         return STATUS_SUCCESS;
@@ -7463,40 +7500,18 @@ RxLowIoWriteShellCompletion(
         PFILE_OBJECT FileObject;
         PIO_STACK_LOCATION Stack;
 
-        /* We only succeed if we wrote what was asked for */
-        if (NT_SUCCESS(Status) && !BooleanFlagOn(RxContext->FlagsForLowIo, RXCONTEXT_FLAG4LOWIO_PIPE_OPERATION))
-        {
-            ASSERT(Irp->IoStatus.Information == LowIoContext->ParamsFor.ReadWrite.ByteCount);
-        }
-
-        /* If write succeed, ,also update FILE_OBJECT flags */
         Stack = RxContext->CurrentIrpSp;
         FileObject = Stack->FileObject;
-        if (!PagingIo)
+        if (NT_SUCCESS(Status) && Irp->IoStatus.Information)
         {
-            SetFlag(FileObject->Flags, FO_FILE_MODIFIED);
-        }
+            ASSERT(Irp->IoStatus.Information <= LowIoContext->ParamsFor.ReadWrite.ByteCount);
+            if (!PagingIo)
+                SetFlag(FileObject->Flags, FO_FILE_MODIFIED);
 
-        if (BooleanFlagOn(LowIoContext->ParamsFor.ReadWrite.Flags, LOWIO_READWRITEFLAG_EXTENDING_FILESIZE))
-        {
-            SetFlag(FileObject->Flags, FO_FILE_SIZE_CHANGED);
-        }
-
-        /* If VDL was extended, fix attributes */
-        if (BooleanFlagOn(LowIoContext->ParamsFor.ReadWrite.Flags, LOWIO_READWRITEFLAG_EXTENDING_VDL))
-        {
-            LONGLONG LastOffset, FileSize;
-
-            LastOffset = LowIoContext->ParamsFor.ReadWrite.ByteOffset +
-                         Irp->IoStatus.Information;
-            RxGetFileSizeWithLock(Fcb, &FileSize);
-
-            if (FileSize < LastOffset)
-            {
-                LastOffset = FileSize;
-            }
-
-            Fcb->Header.ValidDataLength.QuadPart = LastOffset;
+            /* Extensions finish synchronously while RxCommonWrite owns the FCB. */
+            ASSERT(!BooleanFlagOn(LowIoContext->ParamsFor.ReadWrite.Flags,
+                                  LOWIO_READWRITEFLAG_EXTENDING_FILESIZE |
+                                  LOWIO_READWRITEFLAG_EXTENDING_VDL));
         }
 
         /* One less outstanding write */
