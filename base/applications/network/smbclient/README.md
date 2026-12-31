@@ -101,8 +101,10 @@ the option, libsmb2 can still encrypt when the server or share requires it.
 
 ## Windows Server 2003 on an isolated network
 
-Use `-m NT1` or `-m 1.0` explicitly for SMB1. The client never falls back to
-SMB1. The first command below checks negotiation without credentials.
+New builds omit SMB1 by default. For an isolated legacy test, configure
+with `-DSMBCLIENT_ENABLE_SMB1=ON` and rebuild `smbclient`. Select SMB1
+explicitly with `-m NT1` or `-m 1.0`. The client never falls back to SMB1.
+The first command below checks negotiation without credentials.
 
 ```bat
 smbclient -m NT1 negotiate 10.0.2.3
@@ -120,10 +122,12 @@ NT1 requires direct TCP over IPv4, Unicode, extended security and signed
 NTLMv2 sessions. Files must be smaller than 4 GiB. Guest access (`-N`)
 is available only with SMB2/3.
 
-To omit SMB1 entirely, configure the build with
-`-DSMBCLIENT_ENABLE_SMB1=OFF` and rebuild `smbclient`. The NT1 code uses
-private NTLMv2 and MD5 interfaces from libsmb2 7.0.0. Recheck these when
-updating the library. Samba-TNG 0.5-rc1 was a protocol reference only.
+Existing builds keep their cached setting. To disable SMB1, reconfigure
+with `-DSMBCLIENT_ENABLE_SMB1=OFF` and rebuild `smbclient`.
+
+The NT1 code uses private NTLMv2 and MD5 interfaces from libsmb2 7.0.0.
+Recheck these when updating the library. Samba-TNG 0.5-rc1 was a protocol
+reference only.
 
 ## Integration check
 
@@ -135,10 +139,10 @@ on the server. Repeating either transfer with the same destination should
 fail. Check that a guest connection fails and Samba logs the named account
 for the successful transfers.
 
-For the encrypted case, require encryption on the test share and use the
-two commands above. Verify the server's encryption policy and check for
-SMB3 transform headers in both directions. A dialect of 3.1.1 alone does
-not demonstrate encryption.
+For the encrypted case, require encryption on the test share and run the
+[SMB3 encryption examples](#require-smb3-encryption). Verify the server's
+encryption policy and check for SMB3 transform headers in both directions.
+A dialect of 3.1.1 alone does not demonstrate encryption.
 
 On an isolated Windows Server 2003 fixture, create a short share name such
 as `routertest`. Run `shares` with both `-m NT1` and `-m 1.0` using the same

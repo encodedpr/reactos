@@ -1,4 +1,4 @@
-option(SMBCLIENT_ENABLE_SMB1 "Include explicit NT1 support in smbclient" ON)
+option(SMBCLIENT_ENABLE_SMB1 "Include explicit NT1 support in smbclient" OFF)
 
 add_executable(smbclient smbclient.c smb2.c)
 if(SMBCLIENT_ENABLE_SMB1)
