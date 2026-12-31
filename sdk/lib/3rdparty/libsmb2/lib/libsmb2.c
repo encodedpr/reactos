@@ -1,6 +1,7 @@
 /* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 /*
    Copyright (C) 2016 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
+   Modified 2026-12-31 for ReactOS to bind the selected address and honor a pinned dialect.
 
    Portions of this code are copyright 2017 to Primary Data Inc.
 
@@ -5965,7 +5966,8 @@ smb2_negotiate_request_cb(struct smb2_context *smb2, int status, void *command_d
                 return;
         }
         /* the first request lands here whatever its command; only a negotiate's payload is one */
-        if (smb2->hdr.command != SMB2_NEGOTIATE && smb2->hdr.command != SMB1_NEGOTIATE) {
+        if (smb2->hdr.command != SMB2_NEGOTIATE &&
+            (smb2->hdr.command != SMB1_NEGOTIATE || smb2->version != SMB2_VERSION_ANY)) {
                 smb2_set_error(smb2, "request %d before a negotiate", smb2->hdr.command);
                 smb2_close_context(smb2);
                 return;
@@ -6262,7 +6264,7 @@ int smb2_serve_port(struct smb2_server *server, const int max_connections, smb2_
                 err = -EINVAL;
 #endif
         } else {
-                err = smb2_bind_and_listen(server->port, max_connections, &server->fd);
+                err = smb2_listen_ipv4(server->bind_address, server->port, max_connections, &server->fd);
         }
         if (err != 0) {
                 return err;

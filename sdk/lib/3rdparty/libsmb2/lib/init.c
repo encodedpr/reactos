@@ -1,6 +1,7 @@
 /* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 /*
    Copyright (C) 2016 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
+   Modified 2026-12-31 for ReactOS to use the Windows random number generator.
 
    Portions of this code are copyright 2017 to Primary Data Inc.
 
@@ -85,6 +86,9 @@
 #include "smb2.h"
 #include "libsmb2.h"
 #include "libsmb2-private.h"
+#ifdef _WIN32
+#include <ntsecapi.h>
+#endif
 #include "slist.h"
 
 #define MAX_URL_SIZE 1024
@@ -349,6 +353,11 @@ smb2_random_bytes(void *buf, size_t len)
 {
         uint8_t *p = buf;
 
+#ifdef _WIN32
+        if (len <= UINT32_MAX && RtlGenRandom(p, (ULONG)len)) {
+                return 0;
+        }
+#endif
 #if defined(HAVE_ARC4RANDOM_BUF) && \
         !(defined(__linux__) && (defined(HAVE_GETRANDOM) || \
                                  defined(HAVE_DEV_URANDOM)))

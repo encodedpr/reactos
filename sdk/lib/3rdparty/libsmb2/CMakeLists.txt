@@ -63,5 +63,5 @@ target_compile_definitions(smb2 PUBLIC _WINDOWS WIN32_LEAN_AND_MEAN PRIVATE
     HAVE_ERRNO_H HAVE_FCNTL_H HAVE_INTTYPES_H HAVE_STDINT_H HAVE_STDIO_H
     HAVE_STDLIB_H HAVE_STRING_H HAVE_SYS_STAT_H HAVE_SYS_TYPES_H HAVE_TIME_H
     HAVE_LINGER NEED_GETLOGIN_R NEED_GETPID NEED_RANDOM NEED_SRANDOM NEED_POLL)
-add_importlibs(smb2 ntdll) # 64-bit arithmetic helpers
+add_importlibs(smb2 advapi32 ntdll) # RtlGenRandom and 64-bit arithmetic helpers
 add_dependencies(smb2 psdk)

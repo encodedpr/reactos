@@ -1,6 +1,7 @@
 /* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 /*
    Copyright (C) 2016 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
+   Modified 2026-12-31 for ReactOS to declare the IPv4 listener helper.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU Lesser General Public License as published by
@@ -555,6 +556,7 @@ void smb2_free_iovector(struct smb2_context *smb2, struct smb2_io_vectors *v);
  * random(), for callers that want to know.
  */
 int smb2_random_bytes(void *buf, size_t len);
+int smb2_listen_ipv4(uint32_t address, uint16_t port, int backlog, int *out_fd);
 
 void smb2_oplock_break_notify(struct smb2_context *smb2, int status, void *command_data, void *cb_data);
 

@@ -1,6 +1,7 @@
 /* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 /*
    Copyright (C) 2016 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
+   Modified 2026-12-31 for ReactOS to add an optional server bind address.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU Lesser General Public License as published by
@@ -1726,6 +1727,7 @@ struct smb2_server {
         int quic;
         char quic_cert_file[256];
         char quic_key_file[256];
+        uint32_t bind_address; /* IPv4 in network order, zero retains INADDR_ANY */
 };
 
 int smb2_bind_and_listen(const uint16_t port, const int max_connections, int *out_fd);

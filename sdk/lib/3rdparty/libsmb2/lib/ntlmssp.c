@@ -1,6 +1,7 @@
 /* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 /*
    Copyright (C) 2018 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
+   Modified 2026-12-31 for ReactOS to require a secure source for server challenges.
    Modified 2026-12-30 by Samuel Serapion for ReactOS to check the challenge
    length before narrowing and remove an unused buffer.
 
@@ -1007,8 +1008,11 @@ encode_ntlm_challenge(struct smb2_context *smb2, struct auth_data *auth_data)
          * can be precomputed offline. We used to send 01 02 03 04 05 06 07
          * 08 every single time.
          */
-        smb2_random_bytes(auth_data->server_challenge,
-                          sizeof(auth_data->server_challenge));
+        if (smb2_random_bytes(auth_data->server_challenge,
+                              sizeof(auth_data->server_challenge)) != 0) {
+                smb2_set_error(smb2, "No secure server challenge available");
+                goto finished;
+        }
         encoder(auth_data->server_challenge, 8, auth_data);
 
         /* reserved */

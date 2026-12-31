@@ -1,6 +1,7 @@
 /* -*-  mode:c; tab-width:8; c-basic-offset:8; indent-tabs-mode:nil;  -*- */
 /*
    Copyright (C) 2016 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
+   Modified 2026-12-31 for ReactOS to bind a listener to a selected IPv4 address.
    Modified 2026-12-30 by Samuel Serapion for ReactOS to retain Win64
    socket handles across asynchronous connects.
 
@@ -2008,6 +2009,12 @@ smb2_connect_async(struct smb2_context *smb2, const char *server,
 int
 smb2_bind_and_listen(const uint16_t port, const int max_connections, int *out_fd)
 {
+        return smb2_listen_ipv4(INADDR_ANY, port, max_connections, out_fd);
+}
+
+int
+smb2_listen_ipv4(uint32_t address, uint16_t port, int max_connections, int *out_fd)
+{
         t_socket fd;
         socklen_t socksize;
         struct sockaddr_in serv_addr;
@@ -2041,7 +2048,7 @@ smb2_bind_and_listen(const uint16_t port, const int max_connections, int *out_fd
         memset(&serv_addr, 0, sizeof(serv_addr));
         serv_addr.sin_port = htons(port);
         serv_addr.sin_family = AF_INET;
-        serv_addr.sin_addr.s_addr = INADDR_ANY;
+        serv_addr.sin_addr.s_addr = address;
         socksize = sizeof(serv_addr);
 
         if (bind(fd, (struct sockaddr *)&serv_addr, socksize) != 0
