@@ -7,7 +7,9 @@
  * Compile with iasl AcpiGpe.asl and add -acpitable file=AcpiGpe.aml to QEMU.
  * Reserve I/O 0x506-0x50B for test-only register pairs. For a write trace,
  * attach one isa-debugcon per byte with readback=0. IRQ 5 must be free.
- * Expect 0x08 at 0x507, 0x509 and 0x50B. Never load this table on physical hardware.
+ * For an S1-only guest disable S3 and supply a root _S1 package.
+ * With S3 present expect 0x08 at 0x507, 0x509 and 0x50B.
+ * Never load this table on physical hardware.
  */
 DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
 {
@@ -162,7 +164,10 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (_UID, "KMGPE0")
             Name (_PRW, Package () { Package () { \_SB.GPEB, 3 }, 3, \_SB.PWRA })
             Name (ARMD, Zero)
-            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Name (CALL, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) Increment (CALL) }
+            Method (KMCT, 0) { Return (CALL) }
+            Method (KMTR, 0) { Notify (\_SB.KMB0, 2) Return (One) }
             Method (KMST, 0) { Return (ARMD) }
         }
 
@@ -172,8 +177,12 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (_HID, "PNP0C0E")
             Name (_UID, "KMGPE1")
             Name (_PRW, Package () { Package () { \_SB.FAL0, 6 }, 3 })
+            Name (_S3D, One) // D1 is absent. Round to the next supported D-state.
             Name (ARMD, Zero)
-            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Name (CALL, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) Increment (CALL) }
+            Method (KMCT, 0) { Return (CALL) }
+            Method (KMTR, 0) { Notify (\_SB.KMB1, 2) Return (One) }
             Method (KMST, 0) { Return (ARMD) }
         }
 
@@ -184,7 +193,10 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (_UID, "KMGPE2")
             Name (_PRW, Package () { 7, 3 })
             Name (ARMD, Zero)
-            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Name (CALL, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) Increment (CALL) }
+            Method (KMCT, 0) { Return (CALL) }
+            Method (KMTR, 0) { Notify (\_SB.KMB2, 2) Return (One) }
             Method (KMST, 0) { Return (ARMD) }
         }
 
@@ -205,8 +217,13 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (_HID, "PNP0C0E")
             Name (_UID, "KMGPE4")
             Name (_PRW, Package () { Package () { \_SB.GIRQ, 3 }, 3 })
+            Name (_S3D, One) // D1 is absent. Round to the next supported D-state.
+            Method (_PS2, 0) {}
             Name (ARMD, Zero)
-            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Name (CALL, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) Increment (CALL) }
+            Method (KMCT, 0) { Return (CALL) }
+            Method (KMTR, 0) { Notify (\_SB.KMB4, 2) Return (One) }
             Method (KMST, 0) { Return (ARMD) }
         }
 
@@ -263,6 +280,15 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
             Method (KMST, 0) { Return (ARMD) }
+            // Read the platform namespace independently of the driver's reported map.
+            Method (KMSS, 0)
+            {
+                Store (Zero, Local0)
+                If (CondRefOf (\_S1)) { Or (Local0, 2, Local0) }
+                If (CondRefOf (\_S2)) { Or (Local0, 4, Local0) }
+                If (CondRefOf (\_S3)) { Or (Local0, 8, Local0) }
+                Return (Local0)
+            }
             Method (KMPW, 0)
             {
                 If (LAnd (\_SB.PWRA.ACTV, LAnd (\_SB.PWRB.USED, LNot (\_SB.PWRB.ACTV))))
@@ -385,7 +411,7 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Method (KMST, 0) { Return (ARMD) }
         }
 
-        // A valid second wake resource must hold this button back for MISS.
+        // The second resource holds this button back only when S3 exists.
         Device (KMI4)
         {
             Name (_HID, "PNP0C0E")

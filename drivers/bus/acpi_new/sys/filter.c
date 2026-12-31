@@ -317,7 +317,8 @@ UacpiNtFilterQueryCapabilities(
         Capabilities->Size >= sizeof(*Capabilities) &&
         Filter->Node)
     {
-        UacpiNtPowerMergeWakeCaps(Filter->Node, Capabilities);
+        /* Use the same validated _PRW as WAIT_WAKE, retaining the bus driver's limits. */
+        UacpiNtPowerMergeWakeCaps(&Filter->Wake, Capabilities, TRUE);
     }
 
     return UacpiNtCompleteIrp(Irp, Status, Irp->IoStatus.Information);

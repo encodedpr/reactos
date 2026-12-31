@@ -127,29 +127,26 @@ UacpiNtQuerySleepDeviceState(
     return TRUE;
 }
 
-/* The wake D state: _SxD first, then the mapped state if valid, else D3 */
+/* Use the bus map if firmware omits _SxD. Round only to states the device supports. */
 static
 DEVICE_POWER_STATE
 NTAPI
-UacpiNtWakeDeviceState(
+UacpiNtMapDeviceState(
     _In_ uacpi_namespace_node *Node,
-    _In_ ULONG SleepState,
-    _In_opt_ PDEVICE_CAPABILITIES Capabilities)
+    _In_ SYSTEM_POWER_STATE SystemState,
+    _In_ PDEVICE_CAPABILITIES Capabilities)
 {
-    DEVICE_POWER_STATE DeviceState;
-    SYSTEM_POWER_STATE SystemState = (SYSTEM_POWER_STATE)(PowerSystemWorking + SleepState);
+    DEVICE_POWER_STATE State;
 
-    if (UacpiNtQuerySleepDeviceState(Node, SleepState, &DeviceState))
-        return DeviceState;
+    if (!UacpiNtQuerySleepDeviceState(Node, SystemState - PowerSystemWorking, &State))
+        State = Capabilities->DeviceState[SystemState];
 
-    if (Capabilities &&
-        Capabilities->DeviceState[SystemState] >= PowerDeviceD0 &&
-        Capabilities->DeviceState[SystemState] <= PowerDeviceD3)
-    {
-        return Capabilities->DeviceState[SystemState];
-    }
+    if (State == PowerDeviceD1 && !Capabilities->DeviceD1)
+        State = PowerDeviceD2;
+    if (State == PowerDeviceD2 && !Capabilities->DeviceD2)
+        State = PowerDeviceD3;
 
-    return PowerDeviceD3;
+    return State >= PowerDeviceD0 && State <= PowerDeviceD3 ? State : PowerDeviceD3;
 }
 
 /* _PRW as a package of at least two elements, NULL otherwise. Caller unrefs. */
@@ -251,64 +248,12 @@ UacpiNtCopyPowerCaps(
     Destination->WakeFromD3 = Source->WakeFromD3;
 }
 
-/* _PRW gives SystemWake, _SxW is not consulted */
-static
-VOID
-NTAPI
-UacpiNtPowerMapWake(
-    _In_ PUACPINT_PDO Pdo,
-    _Inout_ PDEVICE_CAPABILITIES Capabilities)
-{
-    uacpi_object_array Package;
-    uacpi_object *Object;
-    DEVICE_POWER_STATE DeviceWake;
-    ULONG SleepState;
-
-    Object = UacpiNtEvalPrw(Pdo->Node, &Package);
-    if (!Object)
-        return;
-
-    SleepState = UacpiNtPrwSleepState(&Package);
-    if (SleepState != 0)
-    {
-        if (UacpiNtSleepStateSupported(SleepState))
-        {
-            Capabilities->SystemWake = (SYSTEM_POWER_STATE)(PowerSystemWorking + SleepState);
-
-            DeviceWake = UacpiNtWakeDeviceState(Pdo->Node, SleepState, Capabilities);
-            Capabilities->DeviceWake = DeviceWake;
-
-            /* Only the bit for DeviceWake itself, like acpi.sys */
-            Capabilities->WakeFromD0 = (DeviceWake == PowerDeviceD0);
-            Capabilities->WakeFromD1 = (DeviceWake == PowerDeviceD1);
-            Capabilities->WakeFromD2 = (DeviceWake == PowerDeviceD2);
-            Capabilities->WakeFromD3 = (DeviceWake == PowerDeviceD3);
-
-            DPRINT("uACPI-NT: %s wakes from S%lu in D%lu\n",
-                   Pdo->Name,
-                   SleepState,
-                   (ULONG)(DeviceWake - PowerDeviceD0));
-        }
-        else
-        {
-            DPRINT("uACPI-NT: %s _PRW wake state S%lu is not supported\n",
-                   Pdo->Name,
-                   SleepState);
-        }
-    }
-
-    uacpi_object_unref(Object);
-}
-
 VOID
 NTAPI
 UacpiNtPowerBuildStateMap(
     _In_ PUACPINT_PDO Pdo,
     _Inout_ PDEVICE_CAPABILITIES Capabilities)
 {
-    DEVICE_POWER_STATE DeviceState;
-    BOOLEAN HasD1;
-    BOOLEAN HasD2;
     ULONG SystemState;
 
     if (Pdo->CapsMapDone)
@@ -326,103 +271,65 @@ UacpiNtPowerBuildStateMap(
     Capabilities->DeviceWake = PowerDeviceUnspecified;
     Capabilities->SystemWake = PowerSystemUnspecified;
 
-    if (!Pdo->Node)
-        return;
+    Capabilities->WakeFromD0 = Capabilities->WakeFromD1 = FALSE;
+    Capabilities->WakeFromD2 = Capabilities->WakeFromD3 = FALSE;
 
-    /* D0 and D3 always exist, D1 and D2 need a _PSx or _PRx */
-    HasD1 = UacpiNtNodeHasChild(Pdo->Node, "_PS1") || UacpiNtNodeHasChild(Pdo->Node, "_PR1");
-    HasD2 = UacpiNtNodeHasChild(Pdo->Node, "_PS2") || UacpiNtNodeHasChild(Pdo->Node, "_PR2");
-    Capabilities->DeviceD1 = HasD1;
-    Capabilities->DeviceD2 = HasD2;
+    /* Fixed buttons have no namespace node but use the same platform sleep map. */
+    Capabilities->DeviceD1 = UacpiNtNodeHasChild(Pdo->Node, "_PS1") ||
+                             UacpiNtNodeHasChild(Pdo->Node, "_PR1");
+    Capabilities->DeviceD2 = UacpiNtNodeHasChild(Pdo->Node, "_PS2") ||
+                             UacpiNtNodeHasChild(Pdo->Node, "_PR2");
 
-    /* _S1D to _S4D, moved deeper onto a state the device has */
     for (SystemState = PowerSystemSleeping1; SystemState <= PowerSystemHibernate; SystemState++)
     {
-        if (!UacpiNtQuerySleepDeviceState(Pdo->Node, SystemState - PowerSystemWorking,
-                                          &DeviceState))
-            continue;
-
-        if (DeviceState == PowerDeviceD1 && !HasD1)
-            DeviceState = HasD2 ? PowerDeviceD2 : PowerDeviceD3;
-
-        if (DeviceState == PowerDeviceD2 && !HasD2)
-            DeviceState = PowerDeviceD3;
-
-        Capabilities->DeviceState[SystemState] = DeviceState;
+        if (!UacpiNtSleepStateSupported(SystemState - PowerSystemWorking))
+            Capabilities->DeviceState[SystemState] = PowerDeviceUnspecified;
+        else if (Pdo->Node)
+            Capabilities->DeviceState[SystemState] =
+                UacpiNtMapDeviceState(Pdo->Node, SystemState, Capabilities);
     }
 
-    UacpiNtPowerMapWake(Pdo, Capabilities);
+    if (Pdo->Node)
+        UacpiNtPowerMergeWakeCaps(&Pdo->Wake, Capabilities, FALSE);
 
     /* The AML answers do not change for the life of the PDO */
     UacpiNtCopyPowerCaps(&Pdo->CapsMap, Capabilities);
     Pdo->CapsMapDone = TRUE;
 }
 
-/*
- * Filtered foreign PDOs: the bus driver filled the D states and knows
- * nothing about _PRW, so only the wake fields are merged in.
- */
+/* Only advertise wake sources WAIT_WAKE can arm. Preserve lower-bus capabilities. */
 VOID
 NTAPI
 UacpiNtPowerMergeWakeCaps(
-    _In_ uacpi_namespace_node *Node,
-    _Inout_ PDEVICE_CAPABILITIES Capabilities)
+    _Inout_ PUACPINT_WAKE Wake,
+    _Inout_ PDEVICE_CAPABILITIES Capabilities,
+    _In_ BOOLEAN FromBus)
 {
-    uacpi_object_array Package;
-    uacpi_object *Object;
-    SYSTEM_POWER_STATE SystemWake;
     DEVICE_POWER_STATE DeviceWake;
-    ULONG SleepState;
 
-    if (!Node || !Capabilities)
+    if (!UacpiNtWakeHasPrw(Wake))
         return;
 
-    Object = UacpiNtEvalPrw(Node, &Package);
-    if (!Object)
-        return;
-
-    SleepState = UacpiNtPrwSleepState(&Package);
-    if (SleepState != 0 && UacpiNtSleepStateSupported(SleepState))
+    if (Capabilities->SystemWake == PowerSystemUnspecified ||
+        Capabilities->SystemWake > Wake->SystemWake)
     {
-        SystemWake = (SYSTEM_POWER_STATE)(PowerSystemWorking + SleepState);
-
-        /* Both the bus and the GPE limit how deep the device can wake from */
-        if (Capabilities->SystemWake == PowerSystemUnspecified ||
-            Capabilities->SystemWake > SystemWake)
-        {
-            Capabilities->SystemWake = SystemWake;
-        }
-
-        DeviceWake = UacpiNtWakeDeviceState(Node, SleepState, Capabilities);
-
-        if (Capabilities->DeviceWake < DeviceWake)
-            Capabilities->DeviceWake = DeviceWake;
-
-        switch (DeviceWake)
-        {
-            case PowerDeviceD0:
-                Capabilities->WakeFromD0 = TRUE;
-                break;
-
-            case PowerDeviceD1:
-                Capabilities->WakeFromD1 = TRUE;
-                break;
-
-            case PowerDeviceD2:
-                Capabilities->WakeFromD2 = TRUE;
-                break;
-
-            default:
-                Capabilities->WakeFromD3 = TRUE;
-                break;
-        }
-
-        DPRINT("uACPI-NT: filter wake caps S%lu D%lu\n",
-               SleepState,
-               (ULONG)(DeviceWake - PowerDeviceD0));
+        Capabilities->SystemWake = Wake->SystemWake;
     }
 
-    uacpi_object_unref(Object);
+    /* The PDO map already accounts for _SxD. A foreign bus may impose a
+     * shallower SystemWake, so evaluate that limit without changing its map. */
+    if (FromBus)
+        DeviceWake = UacpiNtMapDeviceState(Wake->Node, Capabilities->SystemWake, Capabilities);
+    else
+        DeviceWake = Capabilities->DeviceState[Capabilities->SystemWake];
+
+    if (Capabilities->DeviceWake < DeviceWake)
+        Capabilities->DeviceWake = DeviceWake;
+
+    Capabilities->WakeFromD0 |= (DeviceWake == PowerDeviceD0);
+    Capabilities->WakeFromD1 |= (DeviceWake == PowerDeviceD1);
+    Capabilities->WakeFromD2 |= (DeviceWake == PowerDeviceD2);
+    Capabilities->WakeFromD3 |= (DeviceWake == PowerDeviceD3);
 }
 
 VOID
@@ -528,7 +435,8 @@ UacpiNtWakeParsePrw(
     if (Wake->GpeValid)
     {
         Wake->SystemWake = (SYSTEM_POWER_STATE)(PowerSystemWorking + SleepState);
-        Wake->DeviceWake = UacpiNtWakeDeviceState(Wake->Node, SleepState, NULL);
+        if (!UacpiNtQuerySleepDeviceState(Wake->Node, SleepState, &Wake->DeviceWake))
+            Wake->DeviceWake = PowerDeviceD3;
     }
 
     uacpi_object_unref(Object);

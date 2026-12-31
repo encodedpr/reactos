@@ -944,8 +944,9 @@ UacpiNtPowerBuildStateMap(
 VOID
 NTAPI
 UacpiNtPowerMergeWakeCaps(
-    _In_ uacpi_namespace_node *Node,
-    _Inout_ PDEVICE_CAPABILITIES Capabilities);
+    _Inout_ PUACPINT_WAKE Wake,
+    _Inout_ PDEVICE_CAPABILITIES Capabilities,
+    _In_ BOOLEAN FromBus);
 
 NTSTATUS
 NTAPI
