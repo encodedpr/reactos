@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Reference counted ACPI power resources
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -118,6 +119,27 @@ UacpiNtPowerResUnlock(VOID)
     KeReleaseMutex(&PowerResourceMutex, FALSE);
 }
 
+/* Resource nodes belong to one interpreter. Do not retain them across a restart. */
+VOID
+NTAPI
+UacpiNtPowerResShutdown(VOID)
+{
+    PLIST_ENTRY Entry;
+
+    if (!PowerResourcesReady)
+        return;
+
+    UacpiNtPowerResLock();
+    PowerResourcesReady = FALSE;
+    while (!IsListEmpty(&PowerResourceList))
+    {
+        Entry = RemoveHeadList(&PowerResourceList);
+        ExFreePoolWithTag(CONTAINING_RECORD(Entry, UACPINT_POWER_RESOURCE, Link),
+                          UACPINT_POOL_TAG);
+    }
+    UacpiNtPowerResUnlock();
+}
+
 static
 PUACPINT_POWER_RESOURCE
 NTAPI
@@ -158,21 +180,23 @@ UacpiNtPowerResInList(
 
 /* Take a reference, the first one turns the resource on. Mutex held. */
 static
-VOID
+BOOLEAN
 NTAPI
 UacpiNtPowerResReference(
     _Inout_ PUACPINT_POWER_RESOURCE Resource,
     _In_z_ const char *What)
 {
-    Resource->RefCount++;
-    if (Resource->RefCount != 1 || Resource->On)
-        return;
-
-    if (uacpi_likely_success(uacpi_eval(Resource->Node, "_ON", UACPI_NULL, UACPI_NULL)))
+    if (!Resource->On)
     {
+        if (uacpi_unlikely_error(uacpi_eval(Resource->Node, "_ON", NULL, NULL)))
+            return FALSE;
+
         Resource->On = TRUE;
         UacpiNtPowerResTrace(What, Resource->Node);
     }
+
+    Resource->RefCount++;
+    return TRUE;
 }
 
 /* Drop a reference, the last one turns the resource off. Mutex held. */
@@ -199,6 +223,8 @@ UacpiNtPowerResDereference(
 /*
  * Map package elements from FirstIndex on to known power resources,
  * without duplicates and sorted by resource order.
+ * _PRW starts at index 2, after the event and sleep depth. Return MAXULONG
+ * if any required wake resource is missing so the caller cannot arm a subset.
  */
 static
 ULONG
@@ -208,7 +234,7 @@ UacpiNtPowerResResolve(
     _In_ const uacpi_object_array *Package,
     _In_ ULONG FirstIndex,
     _In_z_ const char *What,
-    _Out_writes_to_(MaxCount, return) PUACPINT_POWER_RESOURCE *List,
+    _Out_writes_(MaxCount) PUACPINT_POWER_RESOURCE *List,
     _In_ ULONG MaxCount)
 {
     PUACPINT_POWER_RESOURCE Resource;
@@ -218,7 +244,7 @@ UacpiNtPowerResResolve(
     ULONG i;
     ULONG j;
 
-    for (i = FirstIndex; i < Package->count && Count < MaxCount; i++)
+    for (i = FirstIndex; i < Package->count; i++)
     {
         /* Names in a package stay unresolved strings until looked up from the device */
         Target = NULL;
@@ -232,11 +258,22 @@ UacpiNtPowerResResolve(
         if (!Resource)
         {
             DPRINT("uACPI-NT: %s element %lu is not a power resource\n", What, i);
+            if (FirstIndex == 2)
+                return MAXULONG;
             continue;
         }
 
-        if (!UacpiNtPowerResInList(Resource, List, Count))
-            List[Count++] = Resource;
+        if (UacpiNtPowerResInList(Resource, List, Count))
+            continue;
+
+        if (Count == MaxCount)
+        {
+            /* A partial _PRW cannot safely supply wake power. */
+            if (FirstIndex == 2)
+                return MAXULONG;
+            break;
+        }
+        List[Count++] = Resource;
     }
 
     for (i = 1; i < Count; i++)
@@ -283,7 +320,7 @@ UacpiNtPowerResEvalList(
 }
 
 /* Before _PSx: reference the new state's resources this PDO does not hold yet */
-VOID
+BOOLEAN
 NTAPI
 UacpiNtPowerResAcquireForState(
     _In_ PUACPINT_PDO Pdo,
@@ -298,23 +335,37 @@ UacpiNtPowerResAcquireForState(
     *NewCount = 0;
 
     if (DeviceState < PowerDeviceD0 || DeviceState > PowerDeviceD3 || !PowerResourcesReady)
-        return;
+        return FALSE;
 
     Count = UacpiNtPowerResEvalList(Pdo->Node,
                                     MethodNames[DeviceState - PowerDeviceD0],
                                     NewList,
                                     UACPINT_MAX_POWER_RESOURCES);
-    *NewCount = Count;
     if (Count == 0)
-        return;
+        return TRUE;
 
     UacpiNtPowerResLock();
     for (i = 0; i < Count; i++)
     {
-        if (!UacpiNtPowerResInList(NewList[i], Pdo->HeldResources, Pdo->HeldCount))
-            UacpiNtPowerResReference(NewList[i], "_ON");
+        if (UacpiNtPowerResInList(NewList[i], Pdo->HeldResources, Pdo->HeldCount))
+            continue;
+
+        if (!UacpiNtPowerResReference(NewList[i], "_ON"))
+        {
+            /* A failed transition keeps the old state and its references intact. */
+            while (i)
+            {
+                --i;
+                if (!UacpiNtPowerResInList(NewList[i], Pdo->HeldResources, Pdo->HeldCount))
+                    UacpiNtPowerResDereference(NewList[i], "_OFF");
+            }
+            UacpiNtPowerResUnlock();
+            return FALSE;
+        }
     }
+    *NewCount = Count;
     UacpiNtPowerResUnlock();
+    return TRUE;
 }
 
 /* After _PSx: release what the new state does not need and record the new set */
@@ -350,45 +401,48 @@ UacpiNtPowerResReleaseDelta(
     UacpiNtPowerResUnlock();
 }
 
-/*
- * The _PRW[2] and later resources stay on while the device is armed for
- * wake, apart from the D state set, since a D3 device can still wake.
- */
-ULONG
+/* Resolve the power resources in the same _PRW evaluation as the wake GPE. */
+BOOLEAN
+NTAPI
+UacpiNtPowerResParseWake(
+    _Inout_ PUACPINT_WAKE Wake,
+    _In_ const uacpi_object_array *Package)
+{
+    ULONG Count;
+
+    if (!PowerResourcesReady)
+        return FALSE;
+
+    Count = UacpiNtPowerResResolve(Wake->Node, Package, 2, "_PRW", Wake->WakeResources,
+                                   RTL_NUMBER_OF(Wake->WakeResources));
+    if (Count == MAXULONG)
+        return FALSE;
+
+    Wake->WakeResourceCount = Count;
+    return TRUE;
+}
+
+/* The wake set stays on independently of the D-state references. */
+BOOLEAN
 NTAPI
 UacpiNtPowerResAcquireWake(
-    _In_ uacpi_namespace_node *Device,
-    _Out_writes_to_(MaxCount, return) PUACPINT_POWER_RESOURCE *List,
-    _In_ ULONG MaxCount)
+    _In_ PUACPINT_WAKE Wake)
 {
-    uacpi_object_array Package;
-    uacpi_object *Object = NULL;
-    ULONG Count;
     ULONG i;
 
-    if (!Device || !PowerResourcesReady)
-        return 0;
-
-    if (uacpi_unlikely_error(uacpi_eval(Device, "_PRW", UACPI_NULL, &Object)) || !Object)
-        return 0;
-
-    if (uacpi_unlikely_error(uacpi_object_get_package(Object, &Package)) || Package.count < 2)
-    {
-        uacpi_object_unref(Object);
-        return 0;
-    }
-
-    Count = UacpiNtPowerResResolve(Device, &Package, 2, "_PRW", List, MaxCount);
-    uacpi_object_unref(Object);
-    if (Count == 0)
-        return 0;
-
     UacpiNtPowerResLock();
-    for (i = 0; i < Count; i++)
-        UacpiNtPowerResReference(List[i], "wake _ON");
+    for (i = 0; i < Wake->WakeResourceCount; i++)
+    {
+        if (!UacpiNtPowerResReference(Wake->WakeResources[i], "wake _ON"))
+        {
+            while (i)
+                UacpiNtPowerResDereference(Wake->WakeResources[--i], "wake _OFF");
+            UacpiNtPowerResUnlock();
+            return FALSE;
+        }
+    }
     UacpiNtPowerResUnlock();
-
-    return Count;
+    return TRUE;
 }
 
 VOID

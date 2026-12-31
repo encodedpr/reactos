@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     QUERY_INTERFACE handlers for PDOs and filters
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -123,7 +124,8 @@ PUACPINT_FLT
 NTAPI
 UacpiNtFindFilterByNode(
     _In_opt_ PUACPINT_FDO Fdo,
-    _In_ uacpi_namespace_node *Node)
+    _In_ uacpi_namespace_node *Node,
+    _In_ BOOLEAN Reference)
 {
     PUACPINT_FLT Found = NULL;
     PUACPINT_FLT Filter;
@@ -138,6 +140,8 @@ UacpiNtFindFilterByNode(
         Filter = CONTAINING_RECORD(Entry, UACPINT_FLT, Link);
         if (Filter->Node == Node)
         {
+            if (Reference)
+                ObReferenceObject(Filter->Shared.Self);
             Found = Filter;
             break;
         }
@@ -147,11 +151,13 @@ UacpiNtFindFilterByNode(
     return Found;
 }
 
+static
 PUACPINT_PDO
 NTAPI
-UacpiNtFindPdoByNode(
+UacpiNtLookupPdoByNode(
     _In_opt_ PUACPINT_FDO Fdo,
-    _In_ uacpi_namespace_node *Node)
+    _In_ uacpi_namespace_node *Node,
+    _In_ BOOLEAN Reference)
 {
     PUACPINT_PDO Found = NULL;
     PUACPINT_PDO Pdo;
@@ -166,6 +172,8 @@ UacpiNtFindPdoByNode(
         Pdo = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
         if (Pdo->Node == Node)
         {
+            if (Reference)
+                ObReferenceObject(Pdo->Shared.Self);
             Found = Pdo;
             break;
         }
@@ -173,6 +181,15 @@ UacpiNtFindPdoByNode(
     ExReleaseFastMutex(&Fdo->ChildLock);
 
     return Found;
+}
+
+PUACPINT_PDO
+NTAPI
+UacpiNtFindPdoByNode(
+    _In_opt_ PUACPINT_FDO Fdo,
+    _In_ uacpi_namespace_node *Node)
+{
+    return UacpiNtLookupPdoByNode(Fdo, Node, FALSE);
 }
 
 VOID
@@ -184,24 +201,26 @@ UacpiNtRouteNotify(
     PUACPINT_FLT Filter;
     PUACPINT_PDO Pdo;
 
-    Pdo = UacpiNtFindPdoByNode(GlobalAcpiFdo, Node);
+    /* Completion can rearm or remove the device after the child lock is dropped. */
+    Pdo = UacpiNtLookupPdoByNode(GlobalAcpiFdo, Node, TRUE);
     if (!Pdo)
     {
         /* Not an ACPI PDO, it may be a filtered foreign PDO */
-        Filter = UacpiNtFindFilterByNode(GlobalAcpiFdo, Node);
+        Filter = UacpiNtFindFilterByNode(GlobalAcpiFdo, Node, TRUE);
         if (!Filter)
             return;
 
-        if (Value == 2 && Filter->Wake.WaitWakeIrp)
+        if (Value == 2)
             UacpiNtWakeComplete(&Filter->Wake);
 
         if (Filter->NotifyRoutine)
             Filter->NotifyRoutine(Filter->NotifyContext, Value);
+        ObDereferenceObject(Filter->Shared.Self);
         return;
     }
 
-    /* Notify 2 is a device wake from the armed _PRW GPE */
-    if (Value == 2 && Pdo->Wake.WaitWakeIrp)
+    /* Notify can arrive during _PSW. Only inspect the IRP under the wake mutex. */
+    if (Value == 2)
         UacpiNtWakeComplete(&Pdo->Wake);
 
     /* 0x80 is a press or lid change, 0x02 a wake */
@@ -214,6 +233,7 @@ UacpiNtRouteNotify(
 
     if (Pdo->NotifyRoutine)
         Pdo->NotifyRoutine(Pdo->NotifyContext, Value);
+    ObDereferenceObject(Pdo->Shared.Self);
 }
 
 /* uacpi_finish_handling_gpe takes a mutex, so the re-enable runs here */
@@ -1424,7 +1444,7 @@ UacpiNtPdoParentDevice(
         return NULL;
 
     if (Pdo->ScopeNode)
-        Filter = UacpiNtFindFilterByNode(Pdo->Parent, Pdo->ScopeNode);
+        Filter = UacpiNtFindFilterByNode(Pdo->Parent, Pdo->ScopeNode, FALSE);
 
     if (Filter)
     {

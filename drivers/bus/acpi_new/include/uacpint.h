@@ -138,13 +138,12 @@ typedef struct _UACPINT_THERMAL_ZONE
 
 /*
  * WAIT_WAKE and _PRW GPE state. Shared by PDOs and filters so the same
- * arming code covers foreign devices too. Lock guards the cancel race.
+ * arming code covers foreign devices too. The wake mutex serializes teardown.
  */
 typedef struct _UACPINT_WAKE
 {
     uacpi_namespace_node    *Node;
     CHAR                     Name[8];
-    KSPIN_LOCK               Lock;
     PIRP                     WaitWakeIrp;
     uacpi_namespace_node    *GpeDevice;         ///< NULL means \_GPE
     uacpi_u16                GpeLine;
@@ -157,10 +156,11 @@ typedef struct _UACPINT_WAKE
     BOOLEAN                  HasDsw;
     BOOLEAN                  HasPsw;
     BOOLEAN                  SetupDone;
+    BOOLEAN                  SettingUp;
     BOOLEAN                  Armed;
+    BOOLEAN                  Removing;
     BOOLEAN                  DepthSuspended;
-    WORK_QUEUE_ITEM          DisarmWork;
-    volatile LONG            DisarmQueued;
+    LIST_ENTRY               ArmedLink;
     PUACPINT_POWER_RESOURCE  WakeResources[UACPINT_MAX_POWER_RESOURCES];
     ULONG                    WakeResourceCount;
 } UACPINT_WAKE, *PUACPINT_WAKE;
@@ -1001,9 +1001,13 @@ UacpiNtPowerResInit(VOID);
 
 VOID
 NTAPI
-UacpiNtPowerResResume(VOID);
+UacpiNtPowerResShutdown(VOID);
 
 VOID
+NTAPI
+UacpiNtPowerResResume(VOID);
+
+BOOLEAN
 NTAPI
 UacpiNtPowerResAcquireForState(
     _In_ PUACPINT_PDO Pdo,
@@ -1018,12 +1022,25 @@ UacpiNtPowerResReleaseDelta(
     _In_reads_(NewCount) PUACPINT_POWER_RESOURCE *NewList,
     _In_ ULONG NewCount);
 
-ULONG
+VOID
+NTAPI
+UacpiNtWakeInitialize(VOID);
+
+VOID
+NTAPI
+UacpiNtWakeStart(
+    _Inout_ PUACPINT_WAKE Wake);
+
+BOOLEAN
+NTAPI
+UacpiNtPowerResParseWake(
+    _Inout_ PUACPINT_WAKE Wake,
+    _In_ const uacpi_object_array *Package);
+
+BOOLEAN
 NTAPI
 UacpiNtPowerResAcquireWake(
-    _In_ uacpi_namespace_node *Device,
-    _Out_writes_to_(MaxCount, return) PUACPINT_POWER_RESOURCE *List,
-    _In_ ULONG MaxCount);
+    _In_ PUACPINT_WAKE Wake);
 
 VOID
 NTAPI

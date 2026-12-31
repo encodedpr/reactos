@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Filter device objects over foreign PDOs matched by _ADR
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -649,12 +650,8 @@ UacpiNtFilterPower(
 
     PoStartNextPowerIrp(Irp);
 
-    if (IoStack->MinorFunction == IRP_MN_WAIT_WAKE &&
-        Filter->Node &&
-        UacpiNtWakeHasPrw(&Filter->Wake))
-    {
+    if (IoStack->MinorFunction == IRP_MN_WAIT_WAKE && Filter->Node)
         return UacpiNtWakeArm(&Filter->Wake, Irp);
-    }
 
     IoSkipCurrentIrpStackLocation(Irp);
     return PoCallDriver(Filter->LowerDevice, Irp);

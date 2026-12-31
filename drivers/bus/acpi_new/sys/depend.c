@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Start ordering from _DEP and from the controllers a device's resources name
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -105,14 +106,13 @@ UacpiNtPdoAddDepList(
     uacpi_object_unref(Result);
 }
 
-/* The first power resource a _PRx or _PRW lists brings its own _DEP along */
+/* Keep the first-resource rule for _PRx and _PRR */
 static
 VOID
 NTAPI
 UacpiNtPdoAddPowerResourceDeps(
     _Inout_ PUACPINT_PDO Pdo,
-    _In_z_ const char *Method,
-    _In_ ULONG FirstIndex)
+    _In_z_ const char *Method)
 {
     uacpi_namespace_node *Resource;
     uacpi_object_type Type;
@@ -122,9 +122,9 @@ UacpiNtPdoAddPowerResourceDeps(
     if (uacpi_unlikely_error(uacpi_eval(Pdo->Node, Method, NULL, &Result)) || !Result)
         return;
 
-    if (uacpi_likely_success(uacpi_object_get_package(Result, &Package)) && Package.count > FirstIndex)
+    if (uacpi_likely_success(uacpi_object_get_package(Result, &Package)) && Package.count)
     {
-        Resource = UacpiNtResolvePackageName(Pdo->Node, Package.objects[FirstIndex]);
+        Resource = UacpiNtResolvePackageName(Pdo->Node, Package.objects[0]);
         if (Resource &&
             uacpi_likely_success(uacpi_namespace_node_type(Resource, &Type)) &&
             Type == UACPI_OBJECT_POWER_RESOURCE)
@@ -197,6 +197,8 @@ NTAPI
 UacpiNtPdoReadDependencies(
     _Inout_ PUACPINT_PDO Pdo)
 {
+    ULONG Index;
+
     PAGED_CODE();
 
     Pdo->DependCount = 0;
@@ -205,12 +207,18 @@ UacpiNtPdoReadDependencies(
 
     UacpiNtPdoAddDepList(Pdo, Pdo->Node);
 
-    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PRW", 2);
-    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PR0", 0);
-    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PR1", 0);
-    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PR2", 0);
-    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PR3", 0);
-    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PRR", 0);
+    /* An unusable _PRW must not hold the device back for a wake-only provider. */
+    if (UacpiNtWakeHasPrw(&Pdo->Wake))
+    {
+        for (Index = 0; Index < Pdo->Wake.WakeResourceCount; Index++)
+            UacpiNtPdoAddDepList(Pdo, Pdo->Wake.WakeResources[Index]->Node);
+    }
+
+    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PR0");
+    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PR1");
+    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PR2");
+    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PR3");
+    UacpiNtPdoAddPowerResourceDeps(Pdo, "_PRR");
 
     uacpi_for_each_device_resource(Pdo->Node, "_CRS", UacpiNtConnectionSourceDependency, Pdo);
 

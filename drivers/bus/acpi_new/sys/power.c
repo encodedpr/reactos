@@ -10,8 +10,43 @@
 #define NDEBUG
 #include <debug.h>
 
-/* Most wake blocks one sleep or resume pass handles */
-#define UACPINT_WAKE_SNAPSHOT_MAX 64
+/* Serialize the shared wake mask and the lifetime of its armed devices. */
+static KMUTEX WakeMutex;
+static LIST_ENTRY ArmedDevices;
+
+VOID
+NTAPI
+UacpiNtWakeInitialize(VOID)
+{
+    KeInitializeMutex(&WakeMutex, 0);
+    InitializeListHead(&ArmedDevices);
+}
+
+static
+VOID
+NTAPI
+UacpiNtWakeLock(VOID)
+{
+    KeWaitForSingleObject(&WakeMutex, Executive, KernelMode, FALSE, NULL);
+}
+
+static
+VOID
+NTAPI
+UacpiNtWakeUnlock(VOID)
+{
+    KeReleaseMutex(&WakeMutex, FALSE);
+}
+
+VOID
+NTAPI
+UacpiNtWakeStart(
+    _Inout_ PUACPINT_WAKE Wake)
+{
+    UacpiNtWakeLock();
+    Wake->Removing = FALSE;
+    UacpiNtWakeUnlock();
+}
 
 BOOLEAN
 NTAPI
@@ -49,7 +84,11 @@ UacpiNtPowerEvalMethod(
     return FALSE;
 }
 
-/* S4 and S5 always exist, S1 to S3 only when the \_Sx_ package does */
+/*
+ * ACPI 6.6, sections 7.3.13 and 7.4.2. The _PRW ceiling must name a
+ * supported sleep state. Windows Server 2003 and Windows 7 reject an absent
+ * S3 even when S1 is available. S4 (OS hibernation) and S5 are separate.
+ */
 static
 BOOLEAN
 NTAPI
@@ -178,7 +217,9 @@ UacpiNtPowerSetDeviceState(
     Index = DeviceState - PowerDeviceD0;
 
     /* Resources for the new state go on before _PSx, unused ones go off after */
-    UacpiNtPowerResAcquireForState(Pdo, DeviceState, NewList, &NewCount);
+    if (!UacpiNtPowerResAcquireForState(Pdo, DeviceState, NewList, &NewCount))
+        return STATUS_DEVICE_POWER_FAILURE;
+
     UacpiNtPowerEvalMethod(Pdo->Node, MethodNames[Index]);
     UacpiNtPowerResReleaseDelta(Pdo, NewList, NewCount);
 
@@ -396,7 +437,6 @@ UacpiNtWakeInit(
     Wake->SystemWake = PowerSystemUnspecified;
     Wake->DeviceWake = PowerDeviceUnspecified;
     Wake->RequestedSystemState = PowerSystemUnspecified;
-    KeInitializeSpinLock(&Wake->Lock);
 
     if (!Node)
     {
@@ -451,7 +491,7 @@ UacpiNtResolveWakeGpe(
     }
 
     /* Never claim WAIT_WAKE for an unregistered block or an out-of-range bit. */
-    if (Named && uacpi_unlikely_error(uacpi_gpe_info(Device, (uacpi_u16)Line, &Info)))
+    if (uacpi_unlikely_error(uacpi_gpe_info(Device, (uacpi_u16)Line, &Info)))
         return FALSE;
 
     Wake->GpeDevice = Device;
@@ -481,13 +521,11 @@ UacpiNtWakeParsePrw(
     if (!Object)
         return FALSE;
 
-    Wake->GpeValid = UacpiNtResolveWakeGpe(Wake, Package.objects[0]);
-    if (!Wake->GpeValid)
-        DPRINT("uACPI-NT: %s has no usable _PRW GPE\n", Wake->Name);
-
-    /* Kept for WAIT_WAKE validation and the _DSW arguments */
     SleepState = UacpiNtPrwSleepState(&Package);
-    if (SleepState != 0 && UacpiNtSleepStateSupported(SleepState))
+    Wake->GpeValid = SleepState != 0 && UacpiNtSleepStateSupported(SleepState) &&
+                     UacpiNtResolveWakeGpe(Wake, Package.objects[0]) &&
+                     UacpiNtPowerResParseWake(Wake, &Package);
+    if (Wake->GpeValid)
     {
         Wake->SystemWake = (SYSTEM_POWER_STATE)(PowerSystemWorking + SleepState);
         Wake->DeviceWake = UacpiNtWakeDeviceState(Wake->Node, SleepState, NULL);
@@ -502,7 +540,12 @@ NTAPI
 UacpiNtWakeHasPrw(
     _Inout_ PUACPINT_WAKE Wake)
 {
-    return UacpiNtWakeParsePrw(Wake);
+    BOOLEAN Valid;
+
+    UacpiNtWakeLock();
+    Valid = !Wake->Removing && UacpiNtWakeParsePrw(Wake);
+    UacpiNtWakeUnlock();
+    return Valid;
 }
 
 /*
@@ -510,7 +553,7 @@ UacpiNtWakeHasPrw(
  * the firmware knows the target sleep depth, earlier releases only use _PSW.
  */
 static
-VOID
+BOOLEAN
 NTAPI
 UacpiNtWakeSetPsw(
     _Inout_ PUACPINT_WAKE Wake,
@@ -518,6 +561,7 @@ UacpiNtWakeSetPsw(
 {
     uacpi_object_array Arguments;
     uacpi_object *EnableArg;
+    uacpi_status Status;
 #if (NTDDI_VERSION >= NTDDI_WIN8)
     uacpi_object *DswArgs[3];
     uacpi_u64 TargetSystem = 0;
@@ -526,17 +570,19 @@ UacpiNtWakeSetPsw(
 #endif
 
     if (!Wake->Node)
-        return;
+        return FALSE;
 
     if (!Wake->PswParsed)
     {
+#if (NTDDI_VERSION >= NTDDI_WIN8)
         Wake->HasDsw = UacpiNtNodeHasChild(Wake->Node, "_DSW");
+#endif
         Wake->HasPsw = Wake->HasDsw ? FALSE : UacpiNtNodeHasChild(Wake->Node, "_PSW");
         Wake->PswParsed = TRUE;
     }
 
     if (!Wake->HasDsw && !Wake->HasPsw)
-        return;
+        return TRUE;
 
 #if (NTDDI_VERSION >= NTDDI_WIN8)
     if (Wake->HasDsw)
@@ -551,11 +597,12 @@ UacpiNtWakeSetPsw(
         DswArgs[1] = uacpi_object_create_integer(TargetSystem);
         DswArgs[2] = uacpi_object_create_integer(TargetDevice);
 
+        Status = UACPI_STATUS_OUT_OF_MEMORY;
         if (DswArgs[0] && DswArgs[1] && DswArgs[2])
         {
             Arguments.objects = DswArgs;
             Arguments.count = RTL_NUMBER_OF(DswArgs);
-            uacpi_eval(Wake->Node, "_DSW", &Arguments, NULL);
+            Status = uacpi_eval(Wake->Node, "_DSW", &Arguments, NULL);
         }
 
         for (i = 0; i < RTL_NUMBER_OF(DswArgs); i++)
@@ -563,34 +610,44 @@ UacpiNtWakeSetPsw(
             if (DswArgs[i])
                 uacpi_object_unref(DswArgs[i]);
         }
-        return;
+        return uacpi_likely_success(Status);
     }
 #endif
 
     EnableArg = uacpi_object_create_integer(Enable ? 1 : 0);
     if (!EnableArg)
-        return;
+        return FALSE;
 
     Arguments.objects = &EnableArg;
     Arguments.count = 1;
-    uacpi_eval(Wake->Node, "_PSW", &Arguments, NULL);
+    Status = uacpi_eval(Wake->Node, "_PSW", &Arguments, NULL);
     uacpi_object_unref(EnableArg);
+    return uacpi_likely_success(Status);
 }
 
-/* Undo the arm in reverse order so the uACPI GPE refcounts balance */
+/* Unlike the runtime enable, uACPI's wake mask is one bit, not a count. */
 static
 VOID
 NTAPI
-UacpiNtWakeReleaseHardware(
-    _Inout_ PUACPINT_WAKE Wake)
+UacpiNtWakeMaskIfUnused(
+    _In_ PUACPINT_WAKE Wake)
 {
-    uacpi_disable_gpe(Wake->GpeDevice, Wake->GpeLine);
+    PLIST_ENTRY Entry;
+    PUACPINT_WAKE Other;
+
+    for (Entry = ArmedDevices.Flink; Entry != &ArmedDevices; Entry = Entry->Flink)
+    {
+        Other = CONTAINING_RECORD(Entry, UACPINT_WAKE, ArmedLink);
+        if (!Other->DepthSuspended && Other->GpeDevice == Wake->GpeDevice &&
+            Other->GpeLine == Wake->GpeLine)
+        {
+            return;
+        }
+    }
     uacpi_disable_gpe_for_wake(Wake->GpeDevice, Wake->GpeLine);
-    UacpiNtWakeSetPsw(Wake, FALSE);
-    UacpiNtPowerResReleaseWake(Wake->WakeResources, Wake->WakeResourceCount);
-    Wake->WakeResourceCount = 0;
 }
 
+/* WakeMutex held. Release exactly the references acquired during arming. */
 static
 VOID
 NTAPI
@@ -600,158 +657,101 @@ UacpiNtWakeDisarm(
     if (!Wake->Armed)
         return;
 
+    RemoveEntryList(&Wake->ArmedLink);
     Wake->Armed = FALSE;
-    UacpiNtWakeReleaseHardware(Wake);
+    Wake->DepthSuspended = FALSE;
+    uacpi_disable_gpe(Wake->GpeDevice, Wake->GpeLine);
+    UacpiNtWakeMaskIfUnused(Wake);
+    UacpiNtWakeSetPsw(Wake, FALSE);
+    UacpiNtPowerResReleaseWake(Wake->WakeResources, Wake->WakeResourceCount);
 }
 
-/* The cancel routine may run at DISPATCH_LEVEL, the GPE and AML work cannot */
-static
-VOID
-NTAPI
-UacpiNtWakeDisarmWorker(
-    _In_ PVOID Context)
-{
-    PUACPINT_WAKE Wake = Context;
-    BOOLEAN Disarm = FALSE;
-    KIRQL OldIrql;
-
-    InterlockedExchange(&Wake->DisarmQueued, 0);
-
-    /* A new WAIT_WAKE may have armed the device again since the cancel */
-    KeAcquireSpinLock(&Wake->Lock, &OldIrql);
-    if (!Wake->WaitWakeIrp && Wake->Armed)
-    {
-        Wake->Armed = FALSE;
-        Disarm = TRUE;
-    }
-    KeReleaseSpinLock(&Wake->Lock, OldIrql);
-
-    if (!Disarm)
-        return;
-
-    UacpiNtWakeReleaseHardware(Wake);
-    DPRINT("uACPI-NT: %s deferred wake disarm done\n", Wake->Name);
-}
-
-/*
- * Collect every armed or depth suspended wake block so AML can run
- * without the child lock held.
- */
-static
-ULONG
-NTAPI
-UacpiNtWakeSnapshotActive(
-    _Out_writes_to_(MaxCount, return) PUACPINT_WAKE *Snapshot,
-    _In_ ULONG MaxCount)
-{
-    PUACPINT_FDO Fdo = GlobalAcpiFdo;
-    PLIST_ENTRY Entry;
-    PUACPINT_PDO Pdo;
-    PUACPINT_FLT Filter;
-    ULONG Count = 0;
-
-    if (!Fdo)
-        return 0;
-
-    ExAcquireFastMutex(&Fdo->ChildLock);
-
-    for (Entry = Fdo->ChildList.Flink;
-         Entry != &Fdo->ChildList && Count < MaxCount;
-         Entry = Entry->Flink)
-    {
-        Pdo = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
-        if ((Pdo->Wake.Armed || Pdo->Wake.DepthSuspended) && Pdo->Wake.Node)
-            Snapshot[Count++] = &Pdo->Wake;
-    }
-
-    for (Entry = Fdo->FilterList.Flink;
-         Entry != &Fdo->FilterList && Count < MaxCount;
-         Entry = Entry->Flink)
-    {
-        Filter = CONTAINING_RECORD(Entry, UACPINT_FLT, Link);
-        if ((Filter->Wake.Armed || Filter->Wake.DepthSuspended) && Filter->Wake.Node)
-            Snapshot[Count++] = &Filter->Wake;
-    }
-
-    ExReleaseFastMutex(&Fdo->ChildLock);
-    return Count;
-}
-
-/*
- * Mask armed devices whose WAIT_WAKE asked for a shallower state than the one
- * being entered. Runs between clearing all events and enabling the wake GPEs.
- */
 VOID
 NTAPI
 UacpiNtWakeSuspendShallow(
     _In_ SYSTEM_POWER_STATE Target)
 {
-    PUACPINT_WAKE Snapshot[UACPINT_WAKE_SNAPSHOT_MAX];
+    PLIST_ENTRY Entry;
     PUACPINT_WAKE Wake;
-    ULONG Count;
-    ULONG i;
 
-    Count = UacpiNtWakeSnapshotActive(Snapshot, RTL_NUMBER_OF(Snapshot));
-    for (i = 0; i < Count; i++)
+    UacpiNtWakeLock();
+    for (Entry = ArmedDevices.Flink; Entry != &ArmedDevices; Entry = Entry->Flink)
     {
-        Wake = Snapshot[i];
-
-        if (!Wake->Armed || Wake->DepthSuspended)
-            continue;
-
-        if (Wake->RequestedSystemState == PowerSystemUnspecified ||
-            Wake->RequestedSystemState >= Target)
+        Wake = CONTAINING_RECORD(Entry, UACPINT_WAKE, ArmedLink);
+        if (!Wake->DepthSuspended && Wake->RequestedSystemState != PowerSystemUnspecified &&
+            Wake->RequestedSystemState < Target)
         {
-            continue;
+            Wake->DepthSuspended = TRUE;
+            UacpiNtWakeMaskIfUnused(Wake);
         }
-
-        uacpi_disable_gpe_for_wake(Wake->GpeDevice, Wake->GpeLine);
-        Wake->DepthSuspended = TRUE;
-
-        DPRINT("uACPI-NT: %s wake masked, wants S%lu, entering S%lu\n",
-               Wake->Name,
-               (ULONG)(Wake->RequestedSystemState - PowerSystemWorking),
-               (ULONG)(Target - PowerSystemWorking));
     }
+    UacpiNtWakeUnlock();
 }
 
 VOID
 NTAPI
 UacpiNtWakeRestoreSuspended(VOID)
 {
-    PUACPINT_WAKE Snapshot[UACPINT_WAKE_SNAPSHOT_MAX];
-    ULONG Count;
-    ULONG i;
+    PLIST_ENTRY Entry;
+    PUACPINT_WAKE Wake;
 
-    Count = UacpiNtWakeSnapshotActive(Snapshot, RTL_NUMBER_OF(Snapshot));
-    for (i = 0; i < Count; i++)
+    UacpiNtWakeLock();
+    for (Entry = ArmedDevices.Flink; Entry != &ArmedDevices; Entry = Entry->Flink)
     {
-        if (!Snapshot[i]->DepthSuspended)
-            continue;
-
-        uacpi_enable_gpe_for_wake(Snapshot[i]->GpeDevice, Snapshot[i]->GpeLine);
-        Snapshot[i]->DepthSuspended = FALSE;
+        Wake = CONTAINING_RECORD(Entry, UACPINT_WAKE, ArmedLink);
+        if (Wake->DepthSuspended &&
+            uacpi_likely_success(uacpi_enable_gpe_for_wake(Wake->GpeDevice, Wake->GpeLine)))
+        {
+            Wake->DepthSuspended = FALSE;
+        }
     }
+    UacpiNtWakeUnlock();
 }
 
-/* Hibernate cut all power, so the wake circuit of every armed device is set again */
 VOID
 NTAPI
 UacpiNtWakeReArmAfterHibernate(VOID)
 {
-    PUACPINT_WAKE Snapshot[UACPINT_WAKE_SNAPSHOT_MAX];
-    ULONG Count;
-    ULONG i;
+    PLIST_ENTRY Entry;
 
-    Count = UacpiNtWakeSnapshotActive(Snapshot, RTL_NUMBER_OF(Snapshot));
-    for (i = 0; i < Count; i++)
-    {
-        if (!Snapshot[i]->Armed)
-            continue;
+    UacpiNtWakeLock();
+    for (Entry = ArmedDevices.Flink; Entry != &ArmedDevices; Entry = Entry->Flink)
+        UacpiNtWakeSetPsw(CONTAINING_RECORD(Entry, UACPINT_WAKE, ArmedLink), TRUE);
+    UacpiNtWakeUnlock();
+}
 
-        UacpiNtWakeSetPsw(Snapshot[i], TRUE);
-        DPRINT("uACPI-NT: %s wake circuit enabled after hibernate\n", Snapshot[i]->Name);
-    }
+/* The cancel callback may have claimed the IRP but not yet queued its work item. */
+static
+VOID
+NTAPI
+UacpiNtFinishWaitWake(
+    _In_ PIRP Irp,
+    _In_ NTSTATUS Status)
+{
+    PDEVICE_OBJECT Owner = IoGetCurrentIrpStackLocation(Irp)->DeviceObject;
+
+    IoFreeWorkItem(Irp->Tail.Overlay.DriverContext[1]);
+    UacpiNtCompleteIrp(Irp, Status, 0);
+    ObDereferenceObject(Owner);
+}
+
+static
+VOID
+NTAPI
+UacpiNtWakeDisarmWorker(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PVOID Context)
+{
+    PIRP Irp = Context;
+    PUACPINT_WAKE Wake = Irp->Tail.Overlay.DriverContext[0];
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UacpiNtWakeLock();
+    ASSERT(Wake->WaitWakeIrp == Irp);
+    Wake->WaitWakeIrp = NULL;
+    UacpiNtWakeDisarm(Wake);
+    UacpiNtWakeUnlock();
+    UacpiNtFinishWaitWake(Irp, STATUS_CANCELLED);
 }
 
 static
@@ -761,56 +761,26 @@ UacpiNtWaitWakeCancel(
     _Inout_ PDEVICE_OBJECT DeviceObject,
     _Inout_ PIRP Irp)
 {
-    PUACPINT_WAKE Wake = Irp->Tail.Overlay.DriverContext[0];
-    BOOLEAN Owned = FALSE;
-    KIRQL OldIrql;
-
     UNREFERENCED_PARAMETER(DeviceObject);
 
     IoReleaseCancelSpinLock(Irp->CancelIrql);
-
-    KeAcquireSpinLock(&Wake->Lock, &OldIrql);
-    if (Wake->WaitWakeIrp == Irp)
-    {
-        /* Armed stays set, the worker clears it */
-        Wake->WaitWakeIrp = NULL;
-        Owned = TRUE;
-    }
-    KeReleaseSpinLock(&Wake->Lock, OldIrql);
-
-    if (!Owned)
-        return;
-
-    UacpiNtCompleteIrp(Irp, STATUS_CANCELLED, 0);
-
-    if (InterlockedExchange(&Wake->DisarmQueued, 1) == 0)
-    {
-        ExInitializeWorkItem(&Wake->DisarmWork, UacpiNtWakeDisarmWorker, Wake);
-        ExQueueWorkItem(&Wake->DisarmWork, DelayedWorkQueue);
-    }
-
-    DPRINT("uACPI-NT: %s WAIT_WAKE canceled\n", Wake->Name);
+    IoQueueWorkItem(Irp->Tail.Overlay.DriverContext[1], UacpiNtWakeDisarmWorker,
+                    DelayedWorkQueue, Irp);
 }
 
-/* Takes the pended WAIT_WAKE away from the cancel routine, NULL if it lost */
+/* If cancellation already owns the IRP its worker will complete it. */
 static
 PIRP
 NTAPI
 UacpiNtWakeClaimIrp(
     _Inout_ PUACPINT_WAKE Wake)
 {
-    PIRP Irp;
-    KIRQL OldIrql;
+    PIRP Irp = Wake->WaitWakeIrp;
 
-    KeAcquireSpinLock(&Wake->Lock, &OldIrql);
+    if (!Irp || !IoSetCancelRoutine(Irp, NULL))
+        return NULL;
 
-    Irp = Wake->WaitWakeIrp;
-    if (Irp && IoSetCancelRoutine(Irp, NULL))
-        Wake->WaitWakeIrp = NULL;
-    else
-        Irp = NULL;
-
-    KeReleaseSpinLock(&Wake->Lock, OldIrql);
+    Wake->WaitWakeIrp = NULL;
     return Irp;
 }
 
@@ -821,24 +791,24 @@ UacpiNtWakeComplete(
 {
     PIRP Irp;
 
+    UacpiNtWakeLock();
     Irp = UacpiNtWakeClaimIrp(Wake);
+    if (Irp)
+        UacpiNtWakeDisarm(Wake);
+    UacpiNtWakeUnlock();
     if (!Irp)
         return;
 
-    UacpiNtWakeDisarm(Wake);
-    DPRINT("uACPI-NT: %s signaled wake\n", Wake->Name);
-
-    /* Only the first device done in a real resume is the system wake source */
     if (UacpiNtSystemResuming != 0 &&
         InterlockedCompareExchange(&UacpiNtWakeSourceClaimed, 1, 0) == 0)
     {
         PoSetSystemWake(Irp);
     }
 
-    UacpiNtCompleteIrp(Irp, STATUS_SUCCESS, 0);
+    /* Completion can immediately submit another WAIT_WAKE. */
+    UacpiNtFinishWaitWake(Irp, STATUS_SUCCESS);
 }
 
-/* A removed device must not leave its wake GPE enabled */
 VOID
 NTAPI
 UacpiNtWakeTeardown(
@@ -846,11 +816,149 @@ UacpiNtWakeTeardown(
 {
     PIRP Irp;
 
+    UacpiNtWakeLock();
+    Wake->Removing = TRUE;
     Irp = UacpiNtWakeClaimIrp(Wake);
-    if (Irp)
-        UacpiNtCompleteIrp(Irp, STATUS_NO_SUCH_DEVICE, 0);
-
     UacpiNtWakeDisarm(Wake);
+    UacpiNtWakeUnlock();
+    if (Irp)
+        UacpiNtFinishWaitWake(Irp, STATUS_NO_SUCH_DEVICE);
+}
+
+static
+NTSTATUS
+NTAPI
+UacpiNtArmAtPassiveLevel(
+    _Inout_ PUACPINT_WAKE Wake,
+    _Inout_ PIRP Irp)
+{
+    PIO_STACK_LOCATION IoStack = IoGetCurrentIrpStackLocation(Irp);
+    SYSTEM_POWER_STATE Requested = IoStack->Parameters.WaitWake.PowerState;
+    uacpi_status UacpiStatus;
+    NTSTATUS Status;
+
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    UacpiNtWakeLock();
+    Status = STATUS_NO_SUCH_DEVICE;
+    if (Wake->Removing)
+        goto Fail;
+
+    Status = STATUS_DEVICE_BUSY;
+    if (Wake->WaitWakeIrp || Wake->SettingUp)
+        goto Fail;
+
+    Status = STATUS_NOT_SUPPORTED;
+    if (!UacpiNtWakeParsePrw(Wake))
+    {
+        PDEVICE_OBJECT Owner = IoStack->DeviceObject;
+        PUACPINT_SHARED Shared = Owner->DeviceExtension;
+        PDEVICE_OBJECT Lower;
+
+        if (Shared->Type != UacpiNtDevObjFilter)
+            goto Fail;
+
+        /* The underlying bus still owns wake when the filter has no usable _PRW. */
+        Lower = ((PUACPINT_FLT)Shared)->LowerDevice;
+        ObReferenceObject(Lower);
+        UacpiNtWakeUnlock();
+        IoFreeWorkItem(Irp->Tail.Overlay.DriverContext[1]);
+        /* A deferred IRP must retain the pending flag in our own stack location. */
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        Status = PoCallDriver(Lower, Irp);
+        ObDereferenceObject(Lower);
+        ObDereferenceObject(Owner);
+        return Status;
+    }
+
+    if (Requested > Wake->SystemWake)
+    {
+        Status = STATUS_INVALID_DEVICE_STATE;
+        goto Fail;
+    }
+
+    if (Irp->Cancel)
+    {
+        Status = STATUS_CANCELLED;
+        goto Fail;
+    }
+
+    if (!Wake->SetupDone)
+    {
+        /* Setup may drain Notify workers that need WakeMutex. Reserve this slot first. */
+        Wake->SettingUp = TRUE;
+        UacpiNtWakeUnlock();
+        UacpiStatus = uacpi_setup_gpe_for_wake(Wake->GpeDevice, Wake->GpeLine, Wake->Node);
+        UacpiNtWakeLock();
+        Wake->SettingUp = FALSE;
+        if (Wake->Removing)
+        {
+            Status = STATUS_NO_SUCH_DEVICE;
+            goto Fail;
+        }
+
+        /* A re-enumerated PDO may already have a handler for this namespace node. */
+        if (uacpi_unlikely_error(UacpiStatus) && UacpiStatus != UACPI_STATUS_ALREADY_EXISTS)
+            goto Fail;
+        Wake->SetupDone = TRUE;
+    }
+
+    Status = STATUS_DEVICE_POWER_FAILURE;
+    if (!UacpiNtPowerResAcquireWake(Wake))
+        goto Fail;
+
+    Status = STATUS_NOT_SUPPORTED;
+    if (uacpi_unlikely_error(uacpi_enable_gpe_for_wake(Wake->GpeDevice, Wake->GpeLine)))
+        goto ReleaseResources;
+
+    /* uACPI clears stale status only for the first runtime user of this line. */
+    if (uacpi_unlikely_error(uacpi_enable_gpe(Wake->GpeDevice, Wake->GpeLine)))
+    {
+        UacpiNtWakeMaskIfUnused(Wake);
+        goto ReleaseResources;
+    }
+
+    Wake->RequestedSystemState = Requested;
+    Wake->Armed = TRUE;
+    InsertTailList(&ArmedDevices, &Wake->ArmedLink);
+    if (!UacpiNtWakeSetPsw(Wake, TRUE))
+    {
+        UacpiNtWakeDisarm(Wake);
+        Status = STATUS_DEVICE_POWER_FAILURE;
+        goto Fail;
+    }
+
+    IoSetCancelRoutine(Irp, UacpiNtWaitWakeCancel);
+    if (Irp->Cancel && IoSetCancelRoutine(Irp, NULL))
+    {
+        UacpiNtWakeDisarm(Wake);
+        Status = STATUS_CANCELLED;
+        goto Fail;
+    }
+
+    IoMarkIrpPending(Irp);
+    Wake->WaitWakeIrp = Irp;
+    UacpiNtWakeUnlock();
+    return STATUS_PENDING;
+
+ReleaseResources:
+    UacpiNtPowerResReleaseWake(Wake->WakeResources, Wake->WakeResourceCount);
+Fail:
+    UacpiNtWakeUnlock();
+    UacpiNtFinishWaitWake(Irp, Status);
+    return Status;
+}
+
+static
+VOID
+NTAPI
+UacpiNtWakeArmWorker(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PVOID Context)
+{
+    PIRP Irp = Context;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UacpiNtArmAtPassiveLevel(Irp->Tail.Overlay.DriverContext[0], Irp);
 }
 
 NTSTATUS
@@ -860,96 +968,27 @@ UacpiNtWakeArm(
     _In_ PIRP Irp)
 {
     PIO_STACK_LOCATION IoStack = IoGetCurrentIrpStackLocation(Irp);
-    SYSTEM_POWER_STATE Requested = IoStack->Parameters.WaitWake.PowerState;
-    uacpi_status UacpiStatus;
-    BOOLEAN Busy;
-    KIRQL OldIrql;
+    PIO_WORKITEM CancelWork;
 
-    if (!UacpiNtWakeParsePrw(Wake))
-        return UacpiNtCompleteIrp(Irp, STATUS_NOT_SUPPORTED, 0);
+    CancelWork = IoAllocateWorkItem(IoStack->DeviceObject);
+    if (!CancelWork)
+        return UacpiNtCompleteIrp(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
 
-    /* A failed _PRW[1] parse never blocks the request */
-    if (Wake->SystemWake != PowerSystemUnspecified && Requested > Wake->SystemWake)
-    {
-        DPRINT1("uACPI-NT: %s WAIT_WAKE from S%lu is deeper than _PRW S%lu\n",
-                Wake->Name,
-                (ULONG)(Requested - PowerSystemWorking),
-                (ULONG)(Wake->SystemWake - PowerSystemWorking));
-        return UacpiNtCompleteIrp(Irp, STATUS_INVALID_DEVICE_STATE, 0);
-    }
-
-    Wake->RequestedSystemState = Requested;
-
-    KeAcquireSpinLock(&Wake->Lock, &OldIrql);
-    Busy = (Wake->WaitWakeIrp != NULL);
-    KeReleaseSpinLock(&Wake->Lock, OldIrql);
-
-    if (Busy)
-        return UacpiNtCompleteIrp(Irp, STATUS_DEVICE_BUSY, 0);
-
-    if (!Wake->SetupDone)
-    {
-        UacpiStatus = uacpi_setup_gpe_for_wake(Wake->GpeDevice, Wake->GpeLine, Wake->Node);
-        if (uacpi_unlikely_error(UacpiStatus))
-        {
-            DPRINT1("uACPI-NT: %s wake GPE setup failed: %s\n",
-                    Wake->Name,
-                    uacpi_status_to_string(UacpiStatus));
-            return UacpiNtCompleteIrp(Irp, STATUS_NOT_SUPPORTED, 0);
-        }
-
-        Wake->SetupDone = TRUE;
-    }
-
-    /* A stale latched status would complete the wait right away */
-    uacpi_clear_gpe(Wake->GpeDevice, Wake->GpeLine);
-
-    UacpiStatus = uacpi_enable_gpe_for_wake(Wake->GpeDevice, Wake->GpeLine);
-    if (uacpi_unlikely_error(UacpiStatus))
-    {
-        DPRINT1("uACPI-NT: %s wake GPE mask failed: %s\n",
-                Wake->Name,
-                uacpi_status_to_string(UacpiStatus));
-        return UacpiNtCompleteIrp(Irp, STATUS_NOT_SUPPORTED, 0);
-    }
-
-    /* The wake mask only matters at sleep, S0 wakes need the runtime enable too */
-    UacpiStatus = uacpi_enable_gpe(Wake->GpeDevice, Wake->GpeLine);
-    if (uacpi_unlikely_error(UacpiStatus))
-    {
-        uacpi_disable_gpe_for_wake(Wake->GpeDevice, Wake->GpeLine);
-        DPRINT1("uACPI-NT: %s wake GPE enable failed: %s\n",
-                Wake->Name,
-                uacpi_status_to_string(UacpiStatus));
-        return UacpiNtCompleteIrp(Irp, STATUS_NOT_SUPPORTED, 0);
-    }
-
-    Wake->Armed = TRUE;
-
-    /* The _PRW power resources go on before the device wake circuit */
-    Wake->WakeResourceCount = UacpiNtPowerResAcquireWake(Wake->Node,
-                                                         Wake->WakeResources,
-                                                         RTL_NUMBER_OF(Wake->WakeResources));
-    UacpiNtWakeSetPsw(Wake, TRUE);
-
-    /* The context has to be in place before the cancel routine can see the IRP */
+    /* IoAllocateWorkItem only stores the pointer. Pin even a filter below the stack top. */
+    ObReferenceObject(IoStack->DeviceObject);
     Irp->Tail.Overlay.DriverContext[0] = Wake;
+    Irp->Tail.Overlay.DriverContext[1] = CancelWork;
 
-    KeAcquireSpinLock(&Wake->Lock, &OldIrql);
-    IoSetCancelRoutine(Irp, UacpiNtWaitWakeCancel);
-    if (Irp->Cancel && IoSetCancelRoutine(Irp, NULL))
+    /* PoCallDriver can present WAIT_WAKE at DISPATCH_LEVEL. Both AML and
+     * the wake mutex need a passive worker before even checking _PRW. */
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
     {
-        KeReleaseSpinLock(&Wake->Lock, OldIrql);
-        UacpiNtWakeDisarm(Wake);
-        return UacpiNtCompleteIrp(Irp, STATUS_CANCELLED, 0);
+        IoMarkIrpPending(Irp);
+        IoQueueWorkItem(CancelWork, UacpiNtWakeArmWorker, DelayedWorkQueue, Irp);
+        return STATUS_PENDING;
     }
 
-    IoMarkIrpPending(Irp);
-    Wake->WaitWakeIrp = Irp;
-    KeReleaseSpinLock(&Wake->Lock, OldIrql);
-
-    DPRINT("uACPI-NT: %s WAIT_WAKE armed on GPE 0x%02X\n", Wake->Name, Wake->GpeLine);
-    return STATUS_PENDING;
+    return UacpiNtArmAtPassiveLevel(Wake, Irp);
 }
 
 /* The PDO is the bottom of its stack, every power IRP completes here */
@@ -975,8 +1014,11 @@ UacpiNtPdoSetPower(
             {
                 Status = UacpiNtPowerSetDeviceState(Pdo,
                                                     IoStack->Parameters.Power.State.DeviceState);
-                PoSetPowerState(Pdo->Shared.Self, DevicePowerState,
-                                IoStack->Parameters.Power.State);
+                if (NT_SUCCESS(Status))
+                {
+                    PoSetPowerState(Pdo->Shared.Self, DevicePowerState,
+                                    IoStack->Parameters.Power.State);
+                }
             }
             break;
 

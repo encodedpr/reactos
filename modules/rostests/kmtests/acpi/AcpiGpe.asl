@@ -105,12 +105,62 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             })
         }
 
+        PowerResource (PWRA, 3, 0)
+        {
+            Name (ACTV, Zero)
+            Method (_STA, 0) { Return (ACTV) }
+            Method (_ON, 0) { Store (One, ACTV) }
+            Method (_OFF, 0) { Store (Zero, ACTV) }
+        }
+
+        // KMBC must release PWRB without switching off the shared PWRA.
+        PowerResource (PWRB, 3, 0)
+        {
+            Name (ACTV, Zero)
+            Name (USED, Zero)
+            Method (_STA, 0) { Return (ACTV) }
+            Method (_ON, 0) { Store (One, ACTV) Store (One, USED) }
+            Method (_OFF, 0) { Store (Zero, ACTV) }
+        }
+
+        // Deliberately missing _ON.
+        PowerResource (PWRC, 3, 1)
+        {
+            Method (_STA, 0) { Return (Zero) }
+            Method (_OFF, 0) {}
+        }
+
+        // A dependency on this absent device must only block a valid wake request.
+        Device (MISS)
+        {
+            Name (_HID, "KMT0001")
+            Name (_STA, Zero)
+        }
+
+        PowerResource (PWRD, 3, 1)
+        {
+            Name (_DEP, Package () { \_SB.MISS })
+            Method (_STA, 0) { Return (Zero) }
+            Method (_ON, 0) {}
+            Method (_OFF, 0) {}
+        }
+
+        // Keep the D1 rollback check independent of KMBC.
+        PowerResource (PWRE, 3, 0)
+        {
+            Name (ACTV, Zero)
+            Name (USED, Zero)
+            Method (_STA, 0) { Return (ACTV) }
+            Method (_ON, 0) { Store (One, ACTV) Store (One, USED) }
+            Method (_OFF, 0) { Store (Zero, ACTV) }
+        }
+
         // Named GPE on the SCI
         Device (KMB0)
         {
             Name (_HID, "PNP0C0E")
             Name (_UID, "KMGPE0")
-            Name (_PRW, Package () { Package () { \_SB.GPEB, 3 }, 3 })
+            Name (_PRW, Package () { Package () { \_SB.GPEB, 3 }, 3, \_SB.PWRA })
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
             Method (KMST, 0) { Return (ARMD) }
@@ -149,7 +199,7 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Method (KMST, 0) { Return (ARMD) }
         }
 
-        // Different interrupt
+        // Dedicated interrupt
         Device (KMB4)
         {
             Name (_HID, "PNP0C0E")
@@ -213,6 +263,63 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
             Method (KMST, 0) { Return (ARMD) }
+            Method (KMPW, 0)
+            {
+                If (LAnd (\_SB.PWRA.ACTV, LAnd (\_SB.PWRB.USED, LNot (\_SB.PWRB.ACTV))))
+                {
+                    Return (One)
+                }
+                Return (Zero)
+            }
+        }
+
+        // Share both GPE 3 and PWRA with KMB0.
+        Device (KMBA)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPEA")
+            Name (_PRW, Package () { Package () { \_SB.GPEB, 3 }, 3, \_SB.PWRA })
+            Name (ARMD, Zero)
+            Name (CALL, Zero)
+            Method (_PSW, 1)
+            {
+                Store (Arg0, ARMD)
+                If (Arg0)
+                {
+                    Increment (CALL)
+                    If (LEqual (CALL, One))
+                    {
+                        // Give the notification worker time to run before arming returns.
+                        Notify (\_SB.KMBA, 2)
+                        Sleep (100)
+                    }
+                }
+            }
+            Method (KMCT, 0) { Return (CALL) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // A Device cannot serve as a PowerResource.
+        Device (KMBB)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPEB")
+            Name (_PRW, Package () { Package () { \_SB.GPEB, 5 }, 3, \_SB.GPEB, \_SB.PWRD })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        Device (KMBC)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPEC")
+            // Reverse order. The lower-order resources must be acquired first.
+            Name (_PRW, Package () {
+                Package () { \_SB.GPEB, 6 }, 3, \_SB.PWRC, \_SB.PWRA, \_SB.PWRB })
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
         }
 
         Device (KMI0)
@@ -253,6 +360,37 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
             Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // No button driver. The kmtest owns this device's WAIT_WAKE.
+        Device (KCAN)
+        {
+            Name (_HID, "KMT0003")
+            Name (_PRW, Package () { Package () { \_SB.GPEB, 3 }, 3, \_SB.PWRA })
+            // PWRC cannot turn on. _PS1 must not run with a partial set.
+            Name (_PR1, Package () { \_SB.PWRE, \_SB.PWRC })
+            Name (DONE, Zero)
+            Method (_PS1, 0) { Store (One, DONE) }
+            Method (KMD1, 0)
+            {
+                // AML logical true is Ones. Return a stable integer to the test.
+                If (LAnd (LNot (DONE), LAnd (\_SB.PWRE.USED, LNot (\_SB.PWRE.ACTV))))
+                {
+                    Return (One)
+                }
+                Return (Zero)
+            }
+            Name (ARMD, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        // A valid second wake resource must hold this button back for MISS.
+        Device (KMI4)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMIRQ4")
+            Name (_PRW, Package () { Package () { \_SB.GPEB, 7 }, 3, \_SB.PWRA, \_SB.PWRD })
         }
     }
 }

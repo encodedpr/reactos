@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     PnP and power handling for ACPI enumerated PDOs
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -360,6 +361,7 @@ UacpiNtPdoPnp(
     switch (IoStack->MinorFunction)
     {
         case IRP_MN_START_DEVICE:
+            UacpiNtWakeStart(&Pdo->Wake);
             Pdo->Started = TRUE;
             UacpiNtDriversStartDevice(Pdo);
 

@@ -129,6 +129,7 @@ UacpiNtBringUpInterpreter(
     }
 
     UacpiNtPlatformOscNegotiate();
+    UacpiNtWakeInitialize();
     UacpiNtPowerResInit();
 
     /* Handlers go in first, a GPE firing during install can deadlock */
@@ -172,5 +173,6 @@ UacpiNtTearDownInterpreter(
 
     /* Disconnect the SCI and dedicated GPE interrupts before freeing the namespace. */
     uacpi_state_reset();
+    UacpiNtPowerResShutdown();
     RtlZeroMemory(UacpiNtGpeLines, sizeof(UacpiNtGpeLines));
 }
