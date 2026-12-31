@@ -3,7 +3,7 @@
    Copyright (C) 2016 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
 
    Modified 2026-12-30 to 2026-12-31 by Samuel Serapion for ReactOS:
-   declare synchronous single-command CREATE and SET_INFO for SMBFS.
+   declare single-command CREATE and SET_INFO and batched I/O for SMBFS.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU Lesser General Public License as published by
@@ -164,6 +164,14 @@ uint32_t smb2_cmd_create_sync(struct smb2_context *smb2,
                               struct smb2fh **fh, uint32_t *action);
 uint32_t smb2_cmd_set_info_sync(struct smb2_context *smb2,
                                 struct smb2_set_info_request *req);
+
+/* Up to four positioned requests on a dedicated, non-passthrough context.
+ * Select exactly one buffer. Writes may partially commit on failure.
+ * Returns contiguous bytes or a negative error. A fatal service error
+ * destroys and clears the caller's dedicated context. */
+int smb2_transfer_batch(struct smb2_context **session, struct smb2fh *fh,
+                        uint8_t *dst, const uint8_t *src, uint32_t count,
+                        uint64_t offset);
 
 struct smb2_pdu *smb2_cmd_create_reply_async(struct smb2_context *smb2,
                                        struct smb2_create_reply *rep,

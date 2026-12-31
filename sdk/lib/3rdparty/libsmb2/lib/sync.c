@@ -3,7 +3,7 @@
    Copyright (C) 2016 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
 
    Modified 2026-12-30 to 2026-12-31 by Samuel Serapion for ReactOS:
-   synchronous single-command CREATE and SET_INFO for SMBFS.
+   single-command CREATE and SET_INFO and batched I/O for SMBFS.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU Lesser General Public License as published by
@@ -519,6 +519,75 @@ static void sync_generic_status_cb(struct smb2_context *smb2, int status,
 
         cb_data->is_finished = 1;
         cb_data->status = status;
+}
+
+int smb2_transfer_batch(struct smb2_context **session, struct smb2fh *fh,
+                        uint8_t *dst, const uint8_t *src, uint32_t count,
+                        uint64_t offset)
+{
+        struct smb2_context *smb2;
+        struct sync_cb_data jobs[4] = { 0 };
+        uint32_t lengths[4], block, queued = 0;
+        int i, n = 0, credits, rc = 0, total = 0;
+
+        /* Passthrough can deliver interim replies to a one-shot callback. */
+        if (!session || !(smb2 = *session) || smb2->passthrough || !fh ||
+            !!src == !!dst || offset + count < offset) {
+                return -EINVAL;
+        }
+        block = src ? smb2->max_write_size : smb2->max_read_size;
+        if (block > 65536) {
+                block = 65536;
+        }
+        /* Sending can debit credits immediately. Reserve one per slice
+         * against the starting balance, including partially sent PDUs. */
+        credits = smb2->credits;
+        if (!block || credits <= 0) {
+                return -EIO;
+        }
+        while (queued < count && n < 4 && n < credits) {
+                lengths[n] = count - queued < block ? count - queued : block;
+                if (src) {
+                        rc = smb2_pwrite_async(smb2, fh, src + queued, lengths[n],
+                                              offset + queued, sync_generic_status_cb, &jobs[n]);
+                } else {
+                        rc = smb2_pread_async(smb2, fh, dst + queued, lengths[n],
+                                             offset + queued, sync_generic_status_cb, &jobs[n]);
+                }
+                if (rc < 0) {
+                        break;
+                }
+                queued += lengths[n++];
+                if (jobs[n - 1].is_finished && jobs[n - 1].status < 0) {
+                        break;
+                }
+        }
+
+        /* Even a failed submission or short reply leaves earlier or later
+         * callbacks holding pointers into this batch. Drain them all. */
+        for (i = 0; i < n; i++) {
+                if (!SMB2_VALID_SOCKET(smb2->fd) ||
+                    wait_for_reply(smb2, &jobs[i]) < 0) {
+                        smb2_destroy_context(smb2);
+                        *session = NULL;
+                        return -EIO;
+                }
+        }
+        if (rc < 0) {
+                return rc;
+        }
+        for (i = 0; i < n; i++) {
+                rc = jobs[i].status;
+                if (rc < 0 || (uint32_t)rc > lengths[i]) {
+                        return -EIO;
+                }
+                total += rc;
+                if ((uint32_t)rc < lengths[i]) {
+                        /* Never count a gap before a later write as success. */
+                        return src ? -EIO : total;
+                }
+        }
+        return total;
 }
 
 int smb2_pread(struct smb2_context *smb2, struct smb2fh *fh,

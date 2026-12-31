@@ -155,10 +155,13 @@ main(int argc, char **argv)
         }
         ZeroMemory(&Reply, SMBFS_REPLY_HEADER);
         Reply.Serial = Request.Serial;
-        if (argc > 1)
-            ServeRemote(&Request, &Reply);
-        else
+        if (argc == 1)
             ServeSynthetic(&Request, &Reply);
+        else if (!ServeRemote(&Request, &Reply))
+        {
+            SetLastError(ERROR_NETNAME_DELETED);
+            goto Done;
+        }
         ReplyBytes = SMBFS_REPLY_HEADER;
         if (Request.Operation == SMBFS_READ && Reply.Error == SMBFS_OK)
         {

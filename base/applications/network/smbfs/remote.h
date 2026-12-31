@@ -11,5 +11,5 @@
 #include <smbfs.h>
 
 int MountShare(int argc, char **argv, BOOL *Writable);
-void ServeRemote(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply);
+BOOL ServeRemote(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply);
 BOOL UnmountShare(void);

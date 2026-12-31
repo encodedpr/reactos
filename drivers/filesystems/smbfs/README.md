@@ -64,8 +64,8 @@ containing the following files. Use zero-based byte offsets.
 
 For `smbfs_test.exe --write`, use a disposable writable copy of the same
 fixture and mount with `--write`. The test creates `smbfs-qa`, writes a
-65,573-byte file and edits nine bytes starting at offset 65,533. It reads
-the whole file to verify the edit across the 64 KiB boundary. It restores
+262,181-byte file and edits nine bytes starting at offset 262,141. It reads
+the whole file to verify the edit across the 256 KiB boundary. It restores
 the original bytes, flushes, checks a create collision, renames the file,
 verifies the contents and removes the file and directory. It leaves a new
 `proof.bin` in the root for server-side comparison with `documents\example.bin`.
@@ -76,10 +76,16 @@ Start each run with both test names absent.
 The [worker](../../../base/applications/network/smbfs/remote.c) holds up to
 128 open files or directory snapshots. Server file IDs are separate from
 per-open handles. The [buffered IOCTLs](../../../sdk/include/reactos/smbfs.h)
-carry one request at a time with up to 64 KiB per read or write. Only
-write requests and successful read replies carry file data. Queue
-and reply waits each have a 30-second limit. The driver and worker must
-come from the same build.
+carry one batch at a time with up to 256 KiB per read or write. Only
+write requests and successful read replies carry file data. The driver
+and worker must come from the same build.
+
+The worker submits up to four asynchronous 64 KiB SMB requests per batch,
+subject to server credits and negotiated transfer sizes. A 64 KiB call normally
+uses one request. The worker drains the batch before replying, so a flush
+or close cannot overtake writes. A short read returns
+only the contiguous prefix. A failed batch can leave some writes on the
+server. Queue and reply waits each have a 30-second limit.
 
 Use small, trusted lab shares. Directory enumeration uses a snapshot.
 For a listing without delete access, the worker closes the directory
@@ -96,7 +102,7 @@ always stays read-only.
 
 ## Credits
 
-Samuel Serapion contributed the SMBFS bridge, user-mode worker, 64 KiB
+Samuel Serapion contributed the SMBFS bridge, user-mode worker, asynchronous
 transfers and guest tests in 2026. He traces this effort to his earlier
 work on SMB support for ReactOS in 2011.
 

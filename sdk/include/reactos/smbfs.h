@@ -28,7 +28,8 @@ enum
     SMBFS_EXISTS, SMBFS_NOT_EMPTY, SMBFS_NOT_DIR, SMBFS_IS_DIR, SMBFS_DISK_FULL, SMBFS_MISSING
 };
 
-#define SMBFS_DATA_SIZE (64 * 1024)
+/* One upcall can supply four independent single-credit SMB requests. */
+#define SMBFS_DATA_SIZE (4 * 64 * 1024)
 
 typedef struct
 {

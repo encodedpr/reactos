@@ -318,7 +318,7 @@ SetInfo(OPEN_ENTRY *Open, const SMBFS_REQUEST *Request)
     return RemoteError(smb2_cmd_set_info_sync(Session, &Set));
 }
 
-void
+BOOL
 ServeRemote(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
 {
     OPEN_ENTRY *Open;
@@ -327,12 +327,12 @@ ServeRemote(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
     if (Request->Operation == SMBFS_LOOKUP)
     {
         Reply->Error = Lookup(Request, Reply);
-        return;
+        return TRUE;
     }
     if (!Request->Id || Request->Id > ARRAYSIZE(Handles))
     {
         Reply->Error = SMBFS_IO_ERROR;
-        return;
+        return TRUE;
     }
     Open = &Handles[Request->Id - 1];
     if (Request->Operation == SMBFS_ENUM && Open->Dir)
@@ -343,13 +343,23 @@ ServeRemote(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
         if (!Release(Open))
             Reply->Error = SMBFS_IO_ERROR;
     }
-    else if (Request->Operation == SMBFS_READ && Open->File &&
-             Request->Length <= sizeof(Reply->Data))
+    else if (Open->File && Request->Length <= SMBFS_DATA_SIZE &&
+             (Request->Operation == SMBFS_READ ||
+              (WriteEnabled && Request->Operation == SMBFS_WRITE)))
     {
-        Count = smb2_pread(Session, Open->File, Reply->Data,
-                           min(Request->Length, smb2_get_max_read_size(Session)), Request->Offset);
+        smb2_set_error(Session, "");
+        Count = smb2_transfer_batch(&Session, Open->File,
+                                    Request->Operation == SMBFS_READ ? Reply->Data : NULL,
+                                    Request->Operation == SMBFS_WRITE ? Request->Data : NULL,
+                                    Request->Length, Request->Offset);
+        if (!Session)
+        {
+            ZeroMemory(Handles, sizeof(Handles));
+            WSACleanup();
+            return FALSE;
+        }
         if (Count < 0)
-            Reply->Error = SMBFS_IO_ERROR;
+            Reply->Error = LastIoError();
         else
         {
             Reply->Id = Request->Id;
@@ -361,20 +371,6 @@ ServeRemote(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
         Reply->Id = Request->Id;
         switch (Request->Operation)
         {
-            case SMBFS_WRITE:
-                if (Request->Length > sizeof(Request->Data))
-                {
-                    Reply->Error = SMBFS_IO_ERROR;
-                    break;
-                }
-                smb2_set_error(Session, "");
-                Count = smb2_pwrite(Session, Open->File, Request->Data, Request->Length,
-                                    Request->Offset);
-                if (Count < 0)
-                    Reply->Error = LastIoError();
-                else
-                    Reply->Size = Count;
-                break;
             case SMBFS_FLUSH:
                 smb2_set_error(Session, "");
                 if (smb2_fsync(Session, Open->File))
@@ -390,4 +386,5 @@ ServeRemote(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
     }
     else
         Reply->Error = SMBFS_IO_ERROR;
+    return TRUE;
 }

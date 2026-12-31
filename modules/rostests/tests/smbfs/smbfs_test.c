@@ -42,8 +42,8 @@ TestWrites(void)
     static const WCHAR Source[] = L"Z:\\smbfs-qa\\new.bin";
     static const WCHAR Renamed[] = L"Z:\\smbfs-qa\\renamed.bin";
     static const BYTE Patch[] = "SMBFS-QA";
-    const DWORD PatchOffset = 65536 - 3;
-    static BYTE Data[65573];
+    const DWORD PatchOffset = 4 * 65536 - 3;
+    static BYTE Data[4 * 65536 + 37];
     BYTE Original[sizeof(Patch)];
     LARGE_INTEGER Offset;
     HANDLE File;
@@ -62,7 +62,7 @@ TestWrites(void)
     CHECK(SetFilePointerEx(File, Offset, NULL, FILE_BEGIN));
     CHECK(WriteFile(File, Patch, sizeof(Patch), &Count, NULL) && Count == sizeof(Patch));
 
-    /* Read from zero so the 64 KiB request boundary splits the patch. */
+    /* Read from zero so the 256 KiB batch boundary splits the patch. */
     Offset.QuadPart = 0;
     CHECK(SetFilePointerEx(File, Offset, NULL, FILE_BEGIN));
     ZeroMemory(Data, sizeof(Data));
@@ -100,7 +100,8 @@ TestWrites(void)
 
     File = CreateNew(L"Z:\\proof.bin");
     CHECK(File != INVALID_HANDLE_VALUE);
-    CHECK(WriteFile(File, Data, sizeof(Data), &Count, NULL) && Count == sizeof(Data));
+    /* Preserve the fixture's documents\\example.bin comparison. */
+    CHECK(WriteFile(File, Data, 65573, &Count, NULL) && Count == 65573);
     CHECK(FlushFileBuffers(File));
     CHECK(CloseHandle(File));
     puts("SMBFS WRITE PASS");
