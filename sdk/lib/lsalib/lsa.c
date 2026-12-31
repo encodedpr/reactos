@@ -35,10 +35,18 @@ LsaCallAuthenticationPackage(IN HANDLE LsaHandle,
                              OUT PULONG ReturnBufferLength,
                              OUT PNTSTATUS ProtocolStatus)
 {
-    LSA_API_MSG ApiMessage;
+    LSA_API_MSG ApiMessage = {0};
     NTSTATUS Status;
 
     DPRINT1("LsaCallAuthenticationPackage()\n");
+
+    /* A failed dispatch has no package reply. Leave no stale outputs behind. */
+    if (ProtocolReturnBuffer)
+        *ProtocolReturnBuffer = NULL;
+    if (ReturnBufferLength)
+        *ReturnBufferLength = 0;
+    if (ProtocolStatus)
+        *ProtocolStatus = STATUS_SUCCESS;
 
     ApiMessage.ApiNumber = LSASS_REQUEST_CALL_AUTHENTICATION_PACKAGE;
     ApiMessage.h.u1.s1.DataLength = LSA_PORT_DATA_SIZE(ApiMessage.CallAuthenticationPackage);
@@ -64,9 +72,14 @@ LsaCallAuthenticationPackage(IN HANDLE LsaHandle,
         return ApiMessage.Status;
     }
 
-    *ProtocolReturnBuffer = ApiMessage.CallAuthenticationPackage.Reply.ProtocolReturnBuffer;
-    *ReturnBufferLength = ApiMessage.CallAuthenticationPackage.Reply.ReturnBufferLength;
-    *ProtocolStatus = ApiMessage.CallAuthenticationPackage.Reply.ProtocolStatus;
+    if (ProtocolReturnBuffer)
+        *ProtocolReturnBuffer = ApiMessage.CallAuthenticationPackage.Reply.ProtocolReturnBuffer;
+    else if (ApiMessage.CallAuthenticationPackage.Reply.ProtocolReturnBuffer)
+        LsaFreeReturnBuffer(ApiMessage.CallAuthenticationPackage.Reply.ProtocolReturnBuffer);
+    if (ReturnBufferLength)
+        *ReturnBufferLength = ApiMessage.CallAuthenticationPackage.Reply.ReturnBufferLength;
+    if (ProtocolStatus)
+        *ProtocolStatus = ApiMessage.CallAuthenticationPackage.Reply.ProtocolStatus;
 
     return Status;
 }
