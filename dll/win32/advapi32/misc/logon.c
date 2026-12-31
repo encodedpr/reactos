@@ -7,6 +7,7 @@
  */
 
 #include <advapi32.h>
+#include <userenv.h>
 WINE_DEFAULT_DEBUG_CHANNEL(advapi);
 
 /* GLOBALS *****************************************************************/
@@ -1034,6 +1035,124 @@ CreateProcessAsUserW(
                                      lpProcessAttributes,
                                      lpThreadAttributes,
                                      lpProcessInformation);
+}
+
+
+/*
+ * @implemented
+ */
+BOOL WINAPI
+CreateProcessWithTokenW(
+    HANDLE Token,
+    DWORD LogonFlags,
+    LPCWSTR ApplicationName,
+    LPWSTR CommandLine,
+    DWORD CreationFlags,
+    LPVOID Environment,
+    LPCWSTR CurrentDirectory,
+    LPSTARTUPINFOW StartupInfo,
+    LPPROCESS_INFORMATION ProcessInformation)
+{
+    const ACCESS_MASK Required = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY;
+    OBJECT_BASIC_INFORMATION Object;
+    STARTUPINFOW Startup;
+    PRIVILEGE_SET Privileges = {1, PRIVILEGE_SET_ALL_NECESSARY};
+    TOKEN_TYPE Type;
+    HANDLE Caller;
+    DWORD Size, Session, Error;
+    BOOL Allowed, Success;
+    NTSTATUS Status;
+    LPVOID Block = NULL;
+
+    if (!ProcessInformation || !StartupInfo || (!ApplicationName && !CommandLine))
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    ZeroMemory(ProcessInformation, sizeof(*ProcessInformation));
+
+    /* Neither profile lifetime nor network-only logons can be emulated by
+     * launching with the supplied token as the primary token. */
+    if (LogonFlags)
+    {
+        SetLastError((LogonFlags == LOGON_WITH_PROFILE ||
+                      LogonFlags == LOGON_NETCREDENTIALS_ONLY) ?
+                     ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!GetTokenInformation(Token, TokenType, &Type, sizeof(Type), &Size))
+        return FALSE;
+    if (Type != TokenPrimary)
+    {
+        SetLastError(ERROR_BAD_TOKEN_TYPE);
+        return FALSE;
+    }
+    Status = NtQueryObject(Token, ObjectBasicInformation, &Object, sizeof(Object), NULL);
+    if (!NT_SUCCESS(Status))
+    {
+        SetLastError(RtlNtStatusToDosError(Status));
+        return FALSE;
+    }
+    if ((Object.GrantedAccess & Required) != Required)
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &Caller))
+    {
+        if (GetLastError() != ERROR_NO_TOKEN ||
+            !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &Caller))
+            return FALSE;
+    }
+    Privileges.Privilege[0].Luid.LowPart = SE_IMPERSONATE_PRIVILEGE;
+    Success = PrivilegeCheck(Caller, &Privileges, &Allowed);
+    Error = GetLastError();
+    CloseHandle(Caller);
+    if (!Success || !Allowed)
+    {
+        SetLastError(Success ? ERROR_PRIVILEGE_NOT_HELD : Error);
+        return FALSE;
+    }
+
+    /* CreateProcessAsUserW would otherwise launch into the token's session. */
+    if (!GetTokenInformation(Token, TokenSessionId, &Session, sizeof(Session), &Size))
+        return FALSE;
+    if (Session != NtCurrentPeb()->SessionId)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+
+    if (!Environment)
+    {
+        /* An unloaded user hive can lack per-user settings. Never inherit
+         * the caller's environment when starting a different user. */
+        if (!CreateEnvironmentBlock(&Block, Token, FALSE) &&
+            (GetLastError() != ERROR_FILE_NOT_FOUND ||
+             !CreateEnvironmentBlock(&Block, NULL, FALSE)))
+            return FALSE;
+        Environment = Block;
+        CreationFlags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+
+    /* A headless logon must not inherit an inaccessible interactive desktop. */
+    if (!StartupInfo->lpDesktop && (CreationFlags & (CREATE_NO_WINDOW | DETACHED_PROCESS)) &&
+        StartupInfo->cb == sizeof(Startup))
+    {
+        Startup = *StartupInfo;
+        Startup.lpDesktop = L"";
+        StartupInfo = &Startup;
+    }
+
+    Success = CreateProcessAsUserW(Token, ApplicationName, CommandLine, NULL, NULL,
+                                   FALSE, CreationFlags, Environment, CurrentDirectory,
+                                   StartupInfo, ProcessInformation);
+    Error = GetLastError();
+    if (Block)
+        DestroyEnvironmentBlock(Block);
+    if (!Success)
+        SetLastError(Error);
+    return Success;
 }
 
 
