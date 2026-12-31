@@ -101,6 +101,11 @@ SURFACE_vCleanup(PVOID ObjectBody)
             /* Free a pool allocation */
             EngFreeMem(pvBits);
         }
+        else if (psurf->hSecure)
+        {
+            /* D3DKMTCreateDCFromMemory borrows the caller's buffer. */
+            EngUnsecureMem(psurf->hSecure);
+        }
     }
 
     /* Free palette */

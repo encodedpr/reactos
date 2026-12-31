@@ -291,7 +291,7 @@ UserSendMouseInput(MOUSEINPUT *pmi, BOOL bInjected)
     /* Update cursor position */
     if (dwFlags & MOUSEEVENTF_MOVE)
     {
-        UserSetCursorPos(ptCursor.x, ptCursor.y, bInjected, pmi->dwExtraInfo, TRUE);
+        UserSetCursorPos(ptCursor.x, ptCursor.y, bInjected, pmi->dwExtraInfo, TRUE, FALSE);
     }
 
     if (IS_KEY_DOWN(gafAsyncKeyState, VK_SHIFT))

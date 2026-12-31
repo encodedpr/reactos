@@ -1699,7 +1699,8 @@ static void shader_glsl_load_fog_uniform(const struct wined3d_context_gl *contex
     tmpvalue.d = state->render_states[WINED3D_RS_FOGDENSITY];
     GL_EXTCALL(glUniform1f(prog->ps.fog_density_location, tmpvalue.f));
     get_fog_start_end(&context_gl->c, state, &start, &end);
-    scale = 1.0f / (end - start);
+    /* Equal table fog limits describe a step. Avoid an infinite uniform. */
+    scale = start == end ? FLT_MAX : 1.0f / (end - start);
     GL_EXTCALL(glUniform1f(prog->ps.fog_end_location, end));
     GL_EXTCALL(glUniform1f(prog->ps.fog_scale_location, scale));
     checkGLcall("fog emulation uniforms");
@@ -9409,7 +9410,7 @@ static GLuint shader_glsl_generate_ffp_vertex_shader(struct shader_glsl_priv *pr
                     shader_addline(buffer, "ffp_varying_fogcoord = gl_Position.z;\n");
                 else
                     /* Need to undo the [0.0 - 1.0] -> [-1.0 - 1.0] transformation from D3D to GL coordinates. */
-                    shader_addline(buffer, "ffp_varying_fogcoord = gl_Position.z * 0.5 + 0.5;\n");
+                    shader_addline(buffer, "ffp_varying_fogcoord = (gl_Position.z + gl_Position.w) * 0.5;\n");
             }
             else if (settings->transformed)
             {

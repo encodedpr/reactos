@@ -235,7 +235,7 @@ IntSystemSetCursor(PCURICON_OBJECT pcurNew)
     return pcurOld;
 }
 
-BOOL UserSetCursorPos( INT x, INT y, DWORD flags, ULONG_PTR dwExtraInfo, BOOL Hook)
+BOOL UserSetCursorPos( INT x, INT y, DWORD flags, ULONG_PTR dwExtraInfo, BOOL Hook, BOOL ForceMove)
 {
     PWND DesktopWindow;
     PSYSTEM_CURSORINFO CurInfo;
@@ -261,8 +261,8 @@ BOOL UserSetCursorPos( INT x, INT y, DWORD flags, ULONG_PTR dwExtraInfo, BOOL Ho
     if (y >= rcClip.bottom) y = rcClip.bottom - 1;
     if (y < rcClip.top)     y = rcClip.top;
 
-    /* Nothing to do if position did not actually change */
-    if (x == gpsi->ptCursor.x && y == gpsi->ptCursor.y)
+    /* SetCursorPos queues a move even at the current position. Mouse clicks do not. */
+    if (!ForceMove && x == gpsi->ptCursor.x && y == gpsi->ptCursor.y)
         return TRUE;
 
     pt.x = x;
@@ -737,7 +737,7 @@ UserClipCursor(
             CurInfo->rcClip.bottom = CurInfo->rcClip.top;
 
         /* Make sure cursor is in clipping region */
-        UserSetCursorPos(gpsi->ptCursor.x, gpsi->ptCursor.y, 0, 0, FALSE);
+        UserSetCursorPos(gpsi->ptCursor.x, gpsi->ptCursor.y, 0, 0, FALSE, FALSE);
     }
     else
     {

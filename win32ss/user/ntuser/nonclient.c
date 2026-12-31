@@ -245,7 +245,7 @@ DefWndStartSizeMove(PWND Wnd, WPARAM wParam, POINT *capturePoint)
        }
        *capturePoint = pt;
     }
-    UserSetCursorPos(pt.x, pt.y, 0, 0, FALSE);
+    UserSetCursorPos(pt.x, pt.y, 0, 0, FALSE, FALSE);
     co_IntSendMessage(UserHMGetHandle(Wnd), WM_SETCURSOR, (WPARAM)UserHMGetHandle(Wnd), MAKELONG(hittest, WM_MOUSEMOVE));
     return hittest;
 }
@@ -491,7 +491,7 @@ DefWndDoSizeMove(PWND pwnd, WORD wParam)
 
       if (msg.message == WM_KEYDOWN)
       {
-          UserSetCursorPos(pt.x, pt.y, 0, 0, FALSE);
+          UserSetCursorPos(pt.x, pt.y, 0, 0, FALSE, FALSE);
       }
       else
       {
@@ -531,7 +531,7 @@ DefWndDoSizeMove(PWND pwnd, WORD wParam)
                       pr->left = mouseRect.right - width;
                       pr->right = pr->left + width;
                   }
-                  UserSetCursorPos(pt.x, pr->top + capcy / 2, 0, 0, FALSE);
+                  UserSetCursorPos(pt.x, pr->top + capcy / 2, 0, 0, FALSE, FALSE);
                   snap = FALSE;
                   dx = dy = 0; /* Don't offset this move */
                   if (DragFullWindows)

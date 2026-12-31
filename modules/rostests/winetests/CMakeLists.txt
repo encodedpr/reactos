@@ -33,6 +33,7 @@ add_subdirectory(credui)
 add_subdirectory(crypt32)
 add_subdirectory(cryptnet)
 add_subdirectory(cryptui)
+add_subdirectory(d3d9)
 add_subdirectory(d3dcompiler_43)
 #add_subdirectory(d3drm) #OpenGL 2.0+ Required
 #add_subdirectory(d3dx9_36) #OpenGL 2.0+ Required

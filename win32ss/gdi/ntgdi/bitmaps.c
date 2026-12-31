@@ -796,6 +796,8 @@ BITMAP_GetObject(SURFACE *psurf, INT Count, LPVOID buffer)
         {
             /* Fill rest of DIBSECTION */
             PDIBSECTION pds = buffer;
+            /* D3DKMT wraps caller memory without a section or GDI allocation. */
+            BOOL FromMemory = !psurf->hDIBSection && !(psurf->SurfObj.fjBitmap & BMF_USERMEM);
 
             pds->dsBmih.biSize = sizeof(BITMAPINFOHEADER);
             pds->dsBmih.biWidth = pds->dsBm.bmWidth;
@@ -812,7 +814,7 @@ BITMAP_GetObject(SURFACE *psurf, INT Count, LPVOID buffer)
                    break;
 
                 case BMF_16BPP:
-                    if (psurf->ppal->flFlags & PAL_RGB16_555)
+                    if (!FromMemory && (psurf->ppal->flFlags & PAL_RGB16_555))
                         pds->dsBmih.biCompression = BI_RGB;
                     else
                         pds->dsBmih.biCompression = BI_BITFIELDS;
@@ -843,7 +845,7 @@ BITMAP_GetObject(SURFACE *psurf, INT Count, LPVOID buffer)
                     ASSERT(FALSE); /* This shouldn't happen */
             }
 
-            pds->dsBmih.biSizeImage = psurf->SurfObj.cjBits;
+            pds->dsBmih.biSizeImage = FromMemory ? 0 : psurf->SurfObj.cjBits;
             pds->dsBmih.biXPelsPerMeter = 0;
             pds->dsBmih.biYPelsPerMeter = 0;
             pds->dsBmih.biClrUsed = psurf->ppal->NumColors;
@@ -851,6 +853,8 @@ BITMAP_GetObject(SURFACE *psurf, INT Count, LPVOID buffer)
             pds->dsBitfields[0] = psurf->ppal->RedMask;
             pds->dsBitfields[1] = psurf->ppal->GreenMask;
             pds->dsBitfields[2] = psurf->ppal->BlueMask;
+            if (FromMemory && pds->dsBmih.biCompression == BI_RGB)
+                RtlZeroMemory(pds->dsBitfields, sizeof(pds->dsBitfields));
             pds->dshSection = psurf->hDIBSection;
             pds->dsOffset = psurf->dwOffset;
 

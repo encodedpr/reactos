@@ -2870,7 +2870,7 @@ co_WinPosShowWindow(PWND Wnd, INT Cmd)
              (IsChildVisible(Wnd) ? "TRUE" : "FALSE"), (Swp & SWP_STATECHANGED ? "TRUE" : "FALSE"),
              (ShowFlag ? "TRUE" : "FALSE"),LOWORD(Swp));
    co_WinPosSetWindowPos( Wnd,
-                          0 != (Wnd->ExStyle & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_TOP,
+                          HWND_TOP,
                           NewPos.left,
                           NewPos.top,
                           NewPos.right, // NewPos.right - NewPos.left, when minimized and restore, the window becomes smaller.
