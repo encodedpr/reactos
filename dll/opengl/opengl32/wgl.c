@@ -19,7 +19,7 @@ LIST_ENTRY ContextListHead;
 /* FIXME: suboptimal */
 static
 struct wgl_dc_data*
-get_dc_data_ex(HDC hdc, INT format, UINT size, PIXELFORMATDESCRIPTOR *descr)
+get_dc_data_ex(HDC hdc, BOOL describe)
 {
     HWND hwnd = NULL;
     struct wgl_dc_data* data;
@@ -36,6 +36,9 @@ get_dc_data_ex(HDC hdc, INT format, UINT size, PIXELFORMATDESCRIPTOR *descr)
     if(objType == OBJ_DC)
     {
         hwnd = WindowFromDC(hdc);
+        /* GetDC(NULL) supports format queries without a window to set a format on. */
+        if (!hwnd && describe && GetDeviceCaps(hdc, TECHNOLOGY) == DT_RASDISPLAY)
+            hwnd = GetDesktopWindow();
         if(!hwnd)
             return NULL;
         id.hwnd = hwnd;
@@ -76,11 +79,17 @@ get_dc_data_ex(HDC hdc, INT format, UINT size, PIXELFORMATDESCRIPTOR *descr)
     data->icd_data = IntGetIcdData(hdc);
     /* Get the number of available formats for this DC once and for all */
     if(data->icd_data)
-        data->nb_icd_formats = data->icd_data->DrvDescribePixelFormat(hdc, format, size, descr);
+        data->nb_icd_formats = data->icd_data->DrvDescribePixelFormat(hdc, 0, 0, NULL);
     else
         data->nb_icd_formats = 0;
     TRACE("ICD %S has %u formats for HDC %x.\n", data->icd_data ? data->icd_data->DriverName : NULL, data->nb_icd_formats, hdc);
     data->nb_sw_formats = sw_DescribePixelFormat(hdc, 0, 0, NULL);
+#ifdef HAVE_MESA3D
+    /* Softpipe reserves the following indices for WGL pbuffer-only formats.
+     * Memory DCs still use the built-in bitmap formats. */
+    if (hwnd && data->nb_icd_formats && !_wcsicmp(data->icd_data->DriverName, L"Softpipe"))
+        data->nb_sw_formats = 0;
+#endif
     data->next = dc_data_list;
     dc_data_list = data;
     LeaveCriticalSection(&dc_data_cs);
@@ -91,7 +100,7 @@ static
 struct wgl_dc_data*
 get_dc_data(HDC hdc)
 {
-    return get_dc_data_ex(hdc, 0, 0, NULL);
+    return get_dc_data_ex(hdc, FALSE);
 }
 
 void release_dc_data(struct wgl_dc_data* dc_data)
@@ -122,7 +131,7 @@ struct wgl_context* get_context(HGLRC hglrc)
 
 INT WINAPI wglDescribePixelFormat(HDC hdc, INT format, UINT size, PIXELFORMATDESCRIPTOR *descr )
 {
-    struct wgl_dc_data* dc_data = get_dc_data_ex(hdc, format, size, descr);
+    struct wgl_dc_data* dc_data = get_dc_data_ex(hdc, TRUE);
     INT ret;
 
     if(!dc_data)
@@ -198,7 +207,9 @@ INT WINAPI wglChoosePixelFormat(HDC hdc, const PIXELFORMATDESCRIPTOR* ppfd)
     {
         if (!wglDescribePixelFormat( hdc, i, sizeof(format), &format )) continue;
 
-        if (ppfd->iPixelType != format.iPixelType)
+        /* As in Wine, only an explicit color-index request selects indexed formats. */
+        if ((ppfd->iPixelType == PFD_TYPE_COLORINDEX) !=
+            (format.iPixelType == PFD_TYPE_COLORINDEX))
         {
             TRACE( "pixel type mismatch for iPixelFormat=%d\n", i );
             continue;
@@ -250,6 +261,10 @@ INT WINAPI wglChoosePixelFormat(HDC hdc, const PIXELFORMATDESCRIPTOR* ppfd)
          * format selection even more complicated and second drivers with Stereo advertise
          * each format twice anyway.
          */
+
+        /* With both DONTCARE flags there may be no other selection criteria. */
+        if (!best_format)
+            goto found;
 
         /* Doublebuffer, see the comments above */
         if (!(ppfd->dwFlags & PFD_DOUBLEBUFFER_DONTCARE))
@@ -619,14 +634,59 @@ INT WINAPI wglGetPixelFormat(HDC hdc)
 
     if(!dc_data)
     {
-        SetLastError(ERROR_INVALID_HANDLE);
+        SetLastError(ERROR_INVALID_PIXEL_FORMAT);
         return 0;
     }
 
-    ret = dc_data->pixelformat;
+    /* WineD3D's private format must not consume the application's SetPixelFormat. */
+    ret = (dc_data->flags & WGL_DC_INTERNAL_FORMAT) ? 0 : dc_data->pixelformat;
     release_dc_data(dc_data);
     return ret;
 }
+
+typedef BOOL (WINAPI *PFN_MAKE_CURRENT_ARB)(HDC, HDC, HGLRC);
+
+static BOOL WINAPI MakeContextCurrentARB(HDC draw, HDC read, HGLRC hglrc)
+{
+    struct wgl_context *ctx = get_context(hglrc);
+    struct wgl_dc_data *data;
+    PFN_MAKE_CURRENT_ARB bind;
+
+    if (!hglrc && !draw && !read)
+        return !IntGetCurrentRC() || wglMakeCurrent(NULL, NULL);
+
+    if (!ctx || !ctx->icd_data || !(data = get_dc_data(read)))
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+
+    if (data->icd_data != ctx->icd_data || data->pixelformat != ctx->pixelformat)
+    {
+        release_dc_data(data);
+        SetLastError(ERROR_INVALID_PIXEL_FORMAT);
+        return FALSE;
+    }
+    release_dc_data(data);
+
+    bind = (PFN_MAKE_CURRENT_ARB)ctx->icd_data->DrvGetProcAddress("wglMakeContextCurrentARB");
+    if (!bind || !wglMakeCurrent(draw, hglrc))
+        return FALSE;
+
+    /* DrvSetContext installs the dispatch table. The extension can now split the DCs. */
+    if (read != draw && !bind(draw, read, hglrc))
+    {
+        DWORD error = GetLastError();
+        wglMakeCurrent(NULL, NULL);
+        SetLastError(error);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+#ifdef HAVE_MESA3D
+static BOOL WINAPI SetPixelFormatWINE(HDC hdc, INT format);
+#endif
 
 PROC WINAPI wglGetProcAddress(LPCSTR name)
 {
@@ -640,7 +700,18 @@ PROC WINAPI wglGetProcAddress(LPCSTR name)
 
     /* Forward */
     if(context->icd_data)
-        return context->icd_data->DrvGetProcAddress(name);
+    {
+        PROC proc;
+#ifdef HAVE_MESA3D
+        if (!strcmp(name, "wglSetPixelFormatWINE") &&
+            !_wcsicmp(context->icd_data->DriverName, L"Softpipe"))
+            return (PROC)SetPixelFormatWINE;
+#endif
+        proc = context->icd_data->DrvGetProcAddress(name);
+        if (proc && !strcmp(name, "wglMakeContextCurrentARB"))
+            return (PROC)MakeContextCurrentARB;
+        return proc;
+    }
     return sw_GetProcAddress(name);
 }
 
@@ -676,24 +747,27 @@ BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC hglrc)
             return FALSE;
         }
 
-        /* Set the thread ID */
-        if(InterlockedCompareExchange(&ctx->thread_id, thread_id, 0) != 0)
+        /* A thread may move its current context to another drawable, even on a recycled DC. */
+        if (InterlockedCompareExchange(&ctx->thread_id, thread_id, 0) && old_ctx != ctx)
         {
-            /* Already current for a thread. Maybe it's us ? */
             release_dc_data(dc_data);
-            if(ctx->thread_id != thread_id)
-                SetLastError(ERROR_BUSY);
-            return (ctx->thread_id == thread_id);
+            SetLastError(ERROR_BUSY);
+            return FALSE;
         }
 
-        if(old_ctx)
+        if (old_ctx && old_ctx != ctx)
         {
-            /* Unset it */
-            if(old_ctx->icd_data)
+            if (old_ctx->icd_data)
                 old_ctx->icd_data->DrvReleaseContext(old_ctx->dhglrc);
             else
                 sw_ReleaseContext(old_ctx->dhglrc);
             InterlockedExchange(&old_ctx->thread_id, 0);
+        }
+        else if (old_ctx && !ctx->icd_data)
+        {
+            if (IntGetCurrentDC() == hdc && IntGetCurrentDcData() == dc_data)
+                return TRUE;
+            sw_ReleaseContext(ctx->dhglrc);
         }
 
         /* Call the ICD or SW implementation */
@@ -705,6 +779,7 @@ BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC hglrc)
                 ERR("DrvSetContext failed!\n");
                 /* revert */
                 InterlockedExchange(&ctx->thread_id, 0);
+                IntMakeCurrent(NULL, NULL, NULL);
                 IntSetCurrentDispatchTable(NULL);
                 SetLastError(ERROR_INVALID_PARAMETER);
                 return FALSE;
@@ -811,7 +886,7 @@ int WINAPI wglSetLayerPaletteEntries(HDC hdc,
     return 0;
 }
 
-BOOL WINAPI wglSetPixelFormat(HDC hdc, INT format, const PIXELFORMATDESCRIPTOR *descr)
+static BOOL SetPixelFormatInternal(HDC hdc, INT format, BOOL internal)
 {
     struct wgl_dc_data* dc_data = get_dc_data(hdc);
     INT sw_format;
@@ -826,17 +901,26 @@ BOOL WINAPI wglSetPixelFormat(HDC hdc, INT format, const PIXELFORMATDESCRIPTOR *
         return FALSE;
     }
 
-    if(!format)
+    if (format <= 0)
     {
-        WARN("format == 0!\n");
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
-    if(dc_data->pixelformat)
+    if (internal && (!(dc_data->flags & WGL_DC_OBJ_DC) || !dc_data->icd_data ||
+                     _wcsicmp(dc_data->icd_data->DriverName, L"Softpipe") ||
+                     format > dc_data->nb_icd_formats))
+        return FALSE;
+
+    /* Like Wine's WGL_WINE_pixel_format_passthrough, never replace a public format. */
+    if (dc_data->pixelformat && !(dc_data->flags & WGL_DC_INTERNAL_FORMAT))
+        return format == dc_data->pixelformat;
+
+    if (format == dc_data->pixelformat)
     {
-        TRACE("DC format already set, %i.\n", dc_data->pixelformat);
-        return (format == dc_data->pixelformat);
+        if (!internal)
+            dc_data->flags &= ~WGL_DC_INTERNAL_FORMAT;
+        return TRUE;
     }
 
     if(format <= dc_data->nb_icd_formats)
@@ -847,6 +931,10 @@ BOOL WINAPI wglSetPixelFormat(HDC hdc, INT format, const PIXELFORMATDESCRIPTOR *
         {
             TRACE("Success!\n");
             dc_data->pixelformat = format;
+            if (internal)
+                dc_data->flags |= WGL_DC_INTERNAL_FORMAT;
+            else
+                dc_data->flags &= ~WGL_DC_INTERNAL_FORMAT;
         }
         return ret;
     }
@@ -869,6 +957,18 @@ BOOL WINAPI wglSetPixelFormat(HDC hdc, INT format, const PIXELFORMATDESCRIPTOR *
     TRACE("Invalid pixel format!\n");
     SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
+}
+
+#ifdef HAVE_MESA3D
+static BOOL WINAPI SetPixelFormatWINE(HDC hdc, INT format)
+{
+    return SetPixelFormatInternal(hdc, format, TRUE);
+}
+#endif
+
+BOOL WINAPI wglSetPixelFormat(HDC hdc, INT format, const PIXELFORMATDESCRIPTOR *descr)
+{
+    return SetPixelFormatInternal(hdc, format, FALSE);
 }
 
 BOOL WINAPI wglShareLists(HGLRC hglrcSrc, HGLRC hglrcDst)

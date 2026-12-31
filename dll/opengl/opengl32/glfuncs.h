@@ -269,7 +269,9 @@ USE_GL_FUNC(DrawPixels, (GLsizei width, GLsizei height, GLenum format, GLenum ty
 USE_GL_FUNC(GetBooleanv, (GLenum pname, GLboolean *params), (pname,params), 258, 8)
 USE_GL_FUNC(GetClipPlane, (GLenum plane, GLdouble *equation), (plane,equation), 259, 8)
 USE_GL_FUNC(GetDoublev, (GLenum pname, GLdouble *params), (pname,params), 260, 8)
+#ifndef GL_SKIP_GET_ERROR
 USE_GL_FUNC_RET(GetError, GLenum, (void), (), 261, 0)
+#endif
 USE_GL_FUNC(GetFloatv, (GLenum pname, GLfloat *params), (pname,params), 262, 8)
 USE_GL_FUNC(GetIntegerv, (GLenum pname, GLint *params), (pname,params), 263, 8)
 USE_GL_FUNC(GetLightfv, (GLenum light, GLenum pname, GLfloat *params), (light,pname,params), 264, 12)

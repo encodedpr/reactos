@@ -48,9 +48,10 @@ static PVOID APIENTRY wglGetCurrentValue()
     return IntGetCurrentICDPrivate();
 }
 
-static DHGLRC APIENTRY wglGetDHGLRC(struct wgl_context* context)
+static DHGLRC APIENTRY wglGetDHGLRC(HGLRC hglrc)
 {
-    return context->dhglrc;
+    struct wgl_context* context = get_context(hglrc);
+    return context ? context->dhglrc : 0;
 }
 
 /* GDI entry points (win32k) */
@@ -58,19 +59,16 @@ extern INT APIENTRY GdiDescribePixelFormat(HDC hdc, INT ipfd, UINT cjpfd, PPIXEL
 extern BOOL APIENTRY GdiSetPixelFormat(HDC hdc, INT ipfd);
 extern BOOL APIENTRY GdiSwapBuffers(HDC hdc);
 
+static struct ICD_Data* LoadIcd(HDC hdc, const Drv_Opengl_Info *pDrvInfo);
+
 /* Retrieves the ICD data (driver version + relevant DLL entry points) for a device context */
 struct ICD_Data* IntGetIcdData(HDC hdc)
 {
     int ret;
-    DWORD dwInput, dwValueType, Version, DriverVersion, Flags;
+    DWORD dwInput, dwValueType;
     Drv_Opengl_Info DrvInfo;
-    pDrv_Opengl_Info pDrvInfo;
     struct ICD_Data* data;
-    HKEY OglKey = NULL;
-    HKEY DrvKey, CustomKey;
-    WCHAR DllName[MAX_PATH];
-    BOOL (WINAPI *DrvValidateVersion)(DWORD);
-    void (WINAPI *DrvSetCallbackProcs)(int nProcs, PROC* pProcs);
+    HKEY OglKey, CustomKey, DrvKey = NULL;
 
     /* The following code is ReactOS specific and allows us to easily load an arbitrary ICD:
      * It checks HKCU\Software\ReactOS\OpenGL for a custom ICD and will always load it
@@ -105,59 +103,70 @@ struct ICD_Data* IntGetIcdData(HDC hdc)
         if(ret != ERROR_SUCCESS)
             goto custom_end;
 
-        ret = RegOpenKeyExW(OglKey, CustomDrvInfo.DriverName, 0, KEY_READ, &OglKey);
+        ret = RegOpenKeyExW(OglKey, CustomDrvInfo.DriverName, 0, KEY_READ, &DrvKey);
+        RegCloseKey(OglKey);
+        OglKey = NULL;
         if(ret != ERROR_SUCCESS)
             goto custom_end;
 
         dwInput = sizeof(CustomDrvInfo.Version);
-        ret = RegQueryValueExW(OglKey, L"Version", 0, &dwValueType, (LPBYTE)&CustomDrvInfo.Version, &dwInput);
+        ret = RegQueryValueExW(DrvKey, L"Version", 0, &dwValueType, (LPBYTE)&CustomDrvInfo.Version, &dwInput);
         if((ret != ERROR_SUCCESS) || (dwValueType != REG_DWORD))
             goto custom_end;
 
-        dwInput = sizeof(DriverVersion);
-        ret = RegQueryValueExW(OglKey, L"DriverVersion", 0, &dwValueType, (LPBYTE)&CustomDrvInfo.DriverVersion, &dwInput);
+        dwInput = sizeof(CustomDrvInfo.DriverVersion);
+        ret = RegQueryValueExW(DrvKey, L"DriverVersion", 0, &dwValueType, (LPBYTE)&CustomDrvInfo.DriverVersion, &dwInput);
+        if((ret != ERROR_SUCCESS) || (dwValueType != REG_DWORD))
+            goto custom_end;
         CustomDriverState = OGL_CD_CUSTOM_ICD;
 
         /* Always announce the fact that we're overriding the default driver */
         ERR("Overriding the default OGL ICD with %S\n", CustomDrvInfo.DriverName);
 
 custom_end:
-        if(OglKey)
-            RegCloseKey(OglKey);
-        RegCloseKey(CustomKey);
+        if(DrvKey)
+            RegCloseKey(DrvKey);
     }
 
-    /* If there's a custom ICD or ROSSWI was requested use it, otherwise proceed as usual */
-    if(CustomDriverState == OGL_CD_CUSTOM_ICD)
-    {
-        pDrvInfo = &CustomDrvInfo;
-    }
-    else if(CustomDriverState == OGL_CD_ROSSWI)
-    {
+    if (CustomDriverState == OGL_CD_CUSTOM_ICD)
+        return LoadIcd(hdc, &CustomDrvInfo);
+    if (CustomDriverState == OGL_CD_ROSSWI)
         return NULL;
-    }
-    else
+
+    /* Device-specific ICDs take precedence over the software renderer. */
+    dwInput = OPENGL_GETINFO;
+    if (ExtEscape(hdc, QUERYESCSUPPORT, sizeof(dwInput), (LPCSTR)&dwInput, 0, NULL) > 0)
     {
-        /* First, see if the driver supports this */
-        dwInput = OPENGL_GETINFO;
-        ret = ExtEscape(hdc, QUERYESCSUPPORT, sizeof(DWORD), (LPCSTR)&dwInput, 0, NULL);
-
-        /* Driver doesn't support opengl */
-        if(ret <= 0)
-            return NULL;
-
-        /* Query for the ICD DLL name and version */
         dwInput = OPENGL_GETINFO_DRVNAME;
-        ret = ExtEscape(hdc, OPENGL_GETINFO, sizeof(DWORD), (LPCSTR)&dwInput, sizeof(DrvInfo), (LPSTR)&DrvInfo);
-
-        if(ret <= 0)
+        ret = ExtEscape(hdc, OPENGL_GETINFO, sizeof(dwInput), (LPCSTR)&dwInput,
+                        sizeof(DrvInfo), (LPSTR)&DrvInfo);
+        if (ret > 0)
         {
-            ERR("Driver claims to support OPENGL_GETINFO escape code, but doesn't. ret: %X\n", ret);
-            return NULL;
+            data = LoadIcd(hdc, &DrvInfo);
+            if (data)
+                return data;
         }
-
-        pDrvInfo = &DrvInfo;
     }
+
+#ifdef HAVE_MESA3D
+    if (IsProcessorFeaturePresent(PF_XMMI64_INSTRUCTIONS_AVAILABLE))
+    {
+        static const Drv_Opengl_Info Softpipe = {2, 1, L"Softpipe"};
+        return LoadIcd(hdc, &Softpipe);
+    }
+#endif
+    return NULL;
+}
+
+static struct ICD_Data* LoadIcd(HDC hdc, const Drv_Opengl_Info *pDrvInfo)
+{
+    int ret;
+    DWORD dwInput, dwValueType, Version, DriverVersion, Flags;
+    struct ICD_Data* data;
+    HKEY OglKey, DrvKey;
+    WCHAR DllName[MAX_PATH];
+    BOOL (WINAPI *DrvValidateVersion)(DWORD);
+    void (WINAPI *DrvSetCallbackProcs)(int nProcs, PROC* pProcs);
 
     /* Protect the list while we are loading*/
     EnterCriticalSection(&icdload_cs);
@@ -255,6 +264,16 @@ custom_end:
     }
     /* No need for this anymore */
     RegCloseKey(OglKey);
+
+#ifdef HAVE_MESA3D
+    if (!_wcsicmp(DllName, L"mesa3d.dll"))
+    {
+        UINT len = GetSystemDirectoryW(DllName, ARRAYSIZE(DllName));
+        if (!len || len > ARRAYSIZE(DllName) - ARRAYSIZE(L"\\mesa3d.dll"))
+            goto end;
+        wcscat(DllName, L"\\mesa3d.dll");
+    }
+#endif
 
     /* So far so good, allocate data */
     data = HeapAlloc(GetProcessHeap(), 0, sizeof(*data));

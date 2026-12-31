@@ -29,6 +29,7 @@
 #include "icd.h"
 
 extern LIST_ENTRY ContextListHead;
+struct wgl_context* get_context(HGLRC hglrc);
 
 struct wgl_context
 {
@@ -44,6 +45,7 @@ struct wgl_context
 };
 
 #define WGL_DC_OBJ_DC 0x1
+#define WGL_DC_INTERNAL_FORMAT 0x2
 struct wgl_dc_data
 {
     /* Header */

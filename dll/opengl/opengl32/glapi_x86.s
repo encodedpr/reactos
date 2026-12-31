@@ -139,7 +139,6 @@ USE_GL_FUNC GenTextures, 328, 8
 USE_GL_FUNC GetBooleanv, 258, 8
 USE_GL_FUNC GetClipPlane, 259, 8
 USE_GL_FUNC GetDoublev, 260, 8
-USE_GL_FUNC GetError, 261, 0
 USE_GL_FUNC GetFloatv, 262, 8
 USE_GL_FUNC GetIntegerv, 263, 8
 USE_GL_FUNC GetLightfv, 264, 12

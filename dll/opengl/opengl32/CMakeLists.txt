@@ -7,6 +7,10 @@ add_definitions(
     -D_GLAPI_NO_EXPORTS # prevent _glapi_* from being declared __declspec(dllimport)
 )
 
+if(ENABLE_MESA3D)
+    add_definitions(-DHAVE_MESA3D)
+endif()
+
 if(OPENGL32_USE_TLS)
     add_definitions(-DOPENGL32_USE_TLS)
 endif()

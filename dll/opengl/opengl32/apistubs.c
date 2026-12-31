@@ -9,6 +9,13 @@
 
 
 
+GLenum GLAPIENTRY glGetError(void)
+{
+    const GLDISPATCHTABLE *dispatch = IntGetCurrentDispatchTable();
+
+    return dispatch ? dispatch->GetError() : GL_INVALID_OPERATION;
+}
+
 #ifndef __i386__
 
 #define USE_GL_FUNC(name, proto_args, call_args, offset, stack)         \
@@ -29,6 +36,7 @@ ret_type GLAPIENTRY gl##name proto_args                                         
     return Dispatch->name call_args ;                                           \
 }
 
+#define GL_SKIP_GET_ERROR
 #include "glfuncs.h"
 
 #endif //__i386__
