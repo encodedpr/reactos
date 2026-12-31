@@ -3305,7 +3305,7 @@ RxCommonRead(
                 _SEH2_LEAVE;
             }
 
-            ExAcquireResourceSharedLite(Fcb->Header.PagingIoResource, TRUE);
+            RxAcquirePagingIoResourceShared(RxContext, Fcb, TRUE);
             CcFlushCache(FileObject->SectionObjectPointer, &ByteOffset, ReadLength, &Irp->IoStatus);
             RxReleasePagingIoResource(RxContext, Fcb);
 
@@ -3330,6 +3330,7 @@ RxCommonRead(
                 _SEH2_LEAVE;
             }
 
+            RxTrackPagingIoResource(Fcb, 2, __LINE__, __FILE__);
             if (!CanWait)
             {
                 LowIoContext->Resource = Fcb->Header.PagingIoResource;
@@ -8266,8 +8267,10 @@ RxQueryEaInfo(
     PRX_CONTEXT RxContext,
     PFILE_EA_INFORMATION EaInfo)
 {
-    UNIMPLEMENTED;
-    return STATUS_NOT_IMPLEMENTED;
+    if (RxContext->Info.LengthRemaining < (LONG)sizeof(*EaInfo))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    return RxpQueryInfoMiniRdr(RxContext, FileEaInformation, EaInfo);
 }
 
 NTSTATUS
@@ -8275,8 +8278,10 @@ RxQueryInternalInfo(
     PRX_CONTEXT RxContext,
     PFILE_INTERNAL_INFORMATION InternalInfo)
 {
-    UNIMPLEMENTED;
-    return STATUS_NOT_IMPLEMENTED;
+    if (RxContext->Info.LengthRemaining < (LONG)sizeof(*InternalInfo))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    return RxpQueryInfoMiniRdr(RxContext, FileInternalInformation, InternalInfo);
 }
 
 /*

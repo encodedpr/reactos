@@ -8657,7 +8657,12 @@ RxTrackPagingIoResource(
     _In_ ULONG Line,
     _In_ PCSTR File)
 {
-    UNIMPLEMENTED;
+    PFCB Fcb = Instance;
+
+    /* Shared owners can overlap, so the recorded site is only a diagnostic hint. */
+    ASSERT(Type >= 1 && Type <= 3);
+    Fcb->PagingIoResourceFile = Type == 3 ? NULL : (PCHAR)File;
+    Fcb->PagingIoResourceLine = Type == 3 ? 0 : Line;
 }
 
 /*
