@@ -60,9 +60,10 @@ SeclCreateProcessWithLogonW(
     _Out_ SECL_RESPONSE *pResponse)
 {
     STARTUPINFOW StartupInfo;
-    PROCESS_INFORMATION ProcessInfo;
+    PROCESS_INFORMATION ProcessInfo = {0};
 
-    PROFILEINFOW ProfileInfo;
+    PROFILEINFOW ProfileInfo = {0};
+    HANDLE Duplicate;
     HANDLE hToken = NULL;
     HANDLE hTargetProcessHandle = NULL;
 
@@ -71,11 +72,11 @@ SeclCreateProcessWithLogonW(
 
     TRACE("SeclCreateProcessWithLogonW(%p %p %p)\n", hBinding, pRequest, pResponse);
 
+    ZeroMemory(pResponse, sizeof(*pResponse));
     if (pRequest != NULL)
     {
         TRACE("Username: '%S'\n", pRequest->Username);
         TRACE("Domain: '%S'\n", pRequest->Domain);
-        TRACE("Password: '%S'\n", pRequest->Password);
         TRACE("ApplicationName: '%S'\n", pRequest->ApplicationName);
         TRACE("CommandLine: '%S'\n", pRequest->CommandLine);
         TRACE("CurrentDirectory: '%S'\n", pRequest->CurrentDirectory);
@@ -93,8 +94,6 @@ SeclCreateProcessWithLogonW(
         WARN("OpenProcess() failed with Error %lu\n", dwError);
         goto done;
     }
-
-    ZeroMemory(&ProfileInfo, sizeof(ProfileInfo));
 
     /* Logon */
     rc = LogonUser(pRequest->Username,
@@ -132,9 +131,6 @@ SeclCreateProcessWithLogonW(
 
     /* FIXME: Get startup info from the caller */
 
-    /* Initialize the process information */
-    ZeroMemory(&ProcessInfo, sizeof(ProcessInfo));
-
     /* Create Process */
     rc = CreateProcessAsUserW(hToken,
                               pRequest->ApplicationName,
@@ -142,7 +138,7 @@ SeclCreateProcessWithLogonW(
                               NULL,  // lpProcessAttributes,
                               NULL,  // lpThreadAttributes,
                               FALSE, // bInheritHandles,
-                              pRequest->dwCreationFlags,
+                              pRequest->dwCreationFlags | CREATE_SUSPENDED,
                               pRequest->Environment,  // lpEnvironment,
                               pRequest->CurrentDirectory,
                               &StartupInfo,
@@ -154,28 +150,28 @@ SeclCreateProcessWithLogonW(
         goto done;
     }
 
-    /* Return process info to the caller */
-    if (pResponse != NULL)
-    {
-        DuplicateHandle(GetCurrentProcess(),
-                        ProcessInfo.hProcess,
-                        hTargetProcessHandle,
-                        (PHANDLE)&pResponse->hProcess,
-                        0,
-                        FALSE,
-                        DUPLICATE_SAME_ACCESS);
+    /* The client closes any handles already transferred on error. */
+    if (!DuplicateHandle(GetCurrentProcess(), ProcessInfo.hProcess,
+                         hTargetProcessHandle, &Duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        goto failed;
+    pResponse->hProcess = (DWORD_PTR)Duplicate;
 
-        DuplicateHandle(GetCurrentProcess(),
-                        ProcessInfo.hThread,
-                        hTargetProcessHandle,
-                        (PHANDLE)&pResponse->hThread,
-                        0,
-                        FALSE,
-                        DUPLICATE_SAME_ACCESS);
+    if (!DuplicateHandle(GetCurrentProcess(), ProcessInfo.hThread,
+                         hTargetProcessHandle, &Duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        goto failed;
+    pResponse->hThread = (DWORD_PTR)Duplicate;
 
-        pResponse->dwProcessId = ProcessInfo.dwProcessId;
-        pResponse->dwThreadId = ProcessInfo.dwThreadId;
-    }
+    if (!(pRequest->dwCreationFlags & CREATE_SUSPENDED) &&
+        ResumeThread(ProcessInfo.hThread) == (DWORD)-1)
+        goto failed;
+
+    pResponse->dwProcessId = ProcessInfo.dwProcessId;
+    pResponse->dwThreadId = ProcessInfo.dwThreadId;
+    goto done;
+
+failed:
+    dwError = GetLastError();
+    TerminateProcess(ProcessInfo.hProcess, ERROR_PROCESS_ABORTED);
 
 done:
     if (hTargetProcessHandle)
@@ -193,6 +189,5 @@ done:
     if (hToken != NULL)
         CloseHandle(hToken);
 
-    if (pResponse != NULL)
-        pResponse->dwError = dwError;
+    pResponse->dwError = dwError;
 }

@@ -3744,8 +3744,15 @@ CreateProcessWithLogonW(
     SECL_RESPONSE Response;
     RPC_STATUS Status;
 
-    TRACE("CreateProcessWithLogonW(%s %s %s 0x%08x %s %s 0x%08x %p %s %p %p)\n", debugstr_w(lpUsername), debugstr_w(lpDomain),
-    debugstr_w(lpPassword), dwLogonFlags, debugstr_w(lpApplicationName),
+    if (!lpProcessInformation || !lpStartupInfo)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    ZeroMemory(lpProcessInformation, sizeof(*lpProcessInformation));
+
+    TRACE("CreateProcessWithLogonW(%s %s 0x%08x %s %s 0x%08x %p %s %p %p)\n", debugstr_w(lpUsername), debugstr_w(lpDomain),
+    dwLogonFlags, debugstr_w(lpApplicationName),
     debugstr_w(lpCommandLine), dwCreationFlags, lpEnvironment, debugstr_w(lpCurrentDirectory),
     lpStartupInfo, lpProcessInformation);
 
@@ -3763,17 +3770,12 @@ CreateProcessWithLogonW(
     }
 
     /* Set the binding handle that will be used to bind to the server. */
-    Status = RpcBindingFromStringBindingW(pszStringBinding,
-                                          &hBinding);
+    Status = RpcBindingFromStringBindingW(pszStringBinding, &hBinding);
+    RpcStringFreeW(&pszStringBinding);
     if (Status != RPC_S_OK)
     {
-        WARN("RpcBindingFromStringBinding returned 0x%x\n", Status);
-    }
-
-    Status = RpcStringFreeW(&pszStringBinding);
-    if (Status != RPC_S_OK)
-    {
-        WARN("RpcStringFree returned 0x%x\n", Status);
+        SetLastError(Status);
+        return FALSE;
     }
 
     Request.Username = (LPWSTR)lpUsername;
@@ -3810,32 +3812,26 @@ CreateProcessWithLogonW(
     }
     RpcExcept(EXCEPTION_EXECUTE_HANDLER)
     {
-        WARN("Exception: %lx\n", RpcExceptionCode());
+        Response.dwError = RpcExceptionCode();
     }
     RpcEndExcept;
 
-    if (hBinding)
+    RpcBindingFree(&hBinding);
+    if (Response.dwError || !Response.hProcess || !Response.hThread)
     {
-        Status = RpcBindingFree(&hBinding);
-        if (Status != RPC_S_OK)
-        {
-            WARN("RpcBindingFree returned 0x%x\n", Status);
-        }
-
-        hBinding = NULL;
+        if (Response.hProcess)
+            CloseHandle((HANDLE)Response.hProcess);
+        if (Response.hThread)
+            CloseHandle((HANDLE)Response.hThread);
+        SetLastError(Response.dwError ? Response.dwError : ERROR_INVALID_HANDLE);
+        return FALSE;
     }
 
-    TRACE("Response.hProcess %p\n", Response.hProcess);
-    TRACE("Response.hThread %p\n", Response.hThread);
-    TRACE("Response.dwProcessId %lu\n", Response.dwProcessId);
-    TRACE("Response.dwThreadId %lu\n", Response.dwThreadId);
-    TRACE("Response.dwError %lu\n", Response.dwError);
-    if (Response.dwError != ERROR_SUCCESS)
-        SetLastError(Response.dwError);
-
-    TRACE("CreateProcessWithLogonW() done\n");
-
-    return (Response.dwError == ERROR_SUCCESS);
+    lpProcessInformation->hProcess = (HANDLE)Response.hProcess;
+    lpProcessInformation->hThread = (HANDLE)Response.hThread;
+    lpProcessInformation->dwProcessId = Response.dwProcessId;
+    lpProcessInformation->dwThreadId = Response.dwThreadId;
+    return TRUE;
 }
 
 BOOL WINAPI CreateProcessWithTokenW(HANDLE token, DWORD logon_flags, LPCWSTR application_name, LPWSTR command_line,
