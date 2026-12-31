@@ -132,6 +132,8 @@ SepRmNotifyLogonWorker(
         !RtlEqualLuid(&SessionNotify->LogonId, &SeAnonymousAuthenticationId))
     {
         LSAP_RM_API_MESSAGE Message = {0};
+        LARGE_INTEGER Delay;
+        ULONG Attempt;
         NTSTATUS Status;
 
         Message.Header.u1.s1.TotalLength =
@@ -139,7 +141,19 @@ SepRmNotifyLogonWorker(
         Message.Header.u1.s1.DataLength = Message.Header.u1.s1.TotalLength - sizeof(PORT_MESSAGE);
         Message.ApiNumber = LsapLogonTerminatedApi;
         Message.u.LogonLuid = SessionNotify->LogonId;
-        Status = ZwRequestPort(SepLsaCommandPort, &Message.Header);
+        /* LPC can run out of message storage before enqueueing. Retry only
+         * that send, without repeating filesystem callbacks. */
+        for (Attempt = 0; Attempt < 3; ++Attempt)
+        {
+            if (Attempt != 0)
+            {
+                Delay.QuadPart = -100000LL * Attempt; /* 10 ms, then 20 ms */
+                KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+            }
+            Status = ZwRequestPort(SepLsaCommandPort, &Message.Header);
+            if (Status != STATUS_NO_MEMORY && Status != STATUS_INSUFFICIENT_RESOURCES)
+                break;
+        }
         if (!NT_SUCCESS(Status))
             DPRINT1("Unable to notify LSASS of logon termination: %lx\n", Status);
     }
