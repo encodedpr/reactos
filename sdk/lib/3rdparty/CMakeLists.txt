@@ -2,6 +2,7 @@
 add_subdirectory(adns)
 add_subdirectory(cardlib)
 add_subdirectory(freetype)
+add_subdirectory(jitterentropy)
 add_subdirectory(libmpg123)
 add_subdirectory(libsamplerate)
 add_subdirectory(libsmb2 EXCLUDE_FROM_ALL)

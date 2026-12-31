@@ -248,6 +248,16 @@ Used Version: git commit d9c6040
 License: MIT (https://spdx.org/licenses/MIT.html)
 URL: https://github.com/microsoft/Windows-Driver-Frameworks
 
+Title: Jitterentropy Library
+Path: sdk/lib/3rdparty/jitterentropy
+Used Version: 3.8.0-prerelease (4e8fe9964d8e97967145d2b833efe420dd275e9e)
+License: BSD-3-Clause OR GPL-2.0-only
+URL: https://github.com/smuellerDD/jitterentropy-library
+ReactOS notes: The arch cache, scheduler and timer adapters carry platform
+guards for cache detection, intrinsics and profileapi.h. Keep the original
+notices when syncing. Some files label the BSD option BSD-2-Clause in SPDX
+while their full notices and LICENSE list three conditions.
+
 Title: libmpg123 (used by l3codeca.acm)
 Path: sdk/lib/3rdparty/libmpg123
 Used Version: 1.26.1
