@@ -65,7 +65,7 @@ TestUser(PSECPKG_USER_FUNCTION_TABLE User)
     ok_ntstatus(User->InstanceInit(SECPKG_INTERFACE_VERSION, &Functions, NULL), STATUS_SUCCESS);
 
     /* A positive Win32 error would let an unverified message pass NT_SUCCESS. */
-    ok_ntstatus(User->VerifySignature(0, &Message, 0, &Quality), SEC_E_UNSUPPORTED_FUNCTION);
+    ok_ntstatus(User->VerifySignature(0, &Message, 0, &Quality), SEC_E_INVALID_HANDLE);
     ok_ntstatus(User->FormatCredentials(&Data, &Data), SEC_E_UNSUPPORTED_FUNCTION);
     ok_ntstatus(User->MarshallSupplementalCreds(0, NULL, &Size, &Output),
                 SEC_E_UNSUPPORTED_FUNCTION);
@@ -97,11 +97,11 @@ TestClient(PSECPKG_FUNCTION_TABLE Lsa, LSA_SEC_HANDLE Cred)
     Caller = 1;
     ok_ntstatus(Status, SEC_E_INVALID_HANDLE);
     ok(Context == 0 && !memcmp(Bytes, Original, sizeof(Bytes)), "Accepted a foreign handle\n");
-    Status = Lsa->InitLsaModeContext(Cred, 0, NULL, ISC_REQ_CONFIDENTIALITY,
+    Status = Lsa->InitLsaModeContext(Cred, 0, NULL, ISC_REQ_DATAGRAM,
                                      SECURITY_NATIVE_DREP, NULL, &Context, &Output,
                                      &Attributes, &Expiry, &Mapped, &Data);
     ok_ntstatus(Status, SEC_E_UNSUPPORTED_FUNCTION);
-    ok(Context == 0 && !memcmp(Bytes, Original, sizeof(Bytes)), "Silently dropped confidentiality\n");
+    ok(Context == 0 && !memcmp(Bytes, Original, sizeof(Bytes)), "Accepted datagram mode\n");
     Buffers[1].BufferType = SECBUFFER_TOKEN | SECBUFFER_READONLY;
     Status = Lsa->InitLsaModeContext(Cred, 0, NULL, 0, SECURITY_NATIVE_DREP, NULL,
                                      &Context, &Output, &Attributes, &Expiry, &Mapped, &Data);
@@ -154,7 +154,7 @@ TestClient(PSECPKG_FUNCTION_TABLE Lsa, LSA_SEC_HANDLE Cred)
         ok_ntstatus(Lsa->DeleteContext(Second), STATUS_SUCCESS);
     Status = Lsa->InitLsaModeContext(Cred, Context, NULL, 0, SECURITY_NATIVE_DREP, NULL,
                                      &Context, &Output, &Attributes, &Expiry, &Mapped, &Data);
-    ok_ntstatus(Status, SEC_E_UNSUPPORTED_FUNCTION);
+    ok_ntstatus(Status, SEC_E_INVALID_TOKEN);
     ok_ntstatus(Lsa->DeleteContext(Context), STATUS_SUCCESS);
     ok_ntstatus(Lsa->DeleteContext(Context), SEC_E_INVALID_HANDLE);
 }
@@ -305,7 +305,7 @@ TestLsa(PSECPKG_FUNCTION_TABLE Lsa, PSECPKG_USER_FUNCTION_TABLE User)
     ok_ntstatus(Lsa->Initialize(1, &Parameters, &Functions), STATUS_ALREADY_REGISTERED);
     Status = Lsa->SpAcquireCredentialsHandle(NULL, SECPKG_CRED_OUTBOUND, NULL, &Identity,
                                               NULL, NULL, &Cred, &Expiry);
-    ok_ntstatus(Status, SEC_E_UNSUPPORTED_FUNCTION);
+    ok_ntstatus(Status, SEC_E_NO_CREDENTIALS);
     ok(!Cred, "Substituted the default identity\n");
     Caller = 0;
     Status = Lsa->SpAcquireCredentialsHandle(NULL, SECPKG_CRED_OUTBOUND, NULL, NULL,
@@ -315,8 +315,10 @@ TestLsa(PSECPKG_FUNCTION_TABLE Lsa, PSECPKG_USER_FUNCTION_TABLE User)
     ok(Cred == 0, "Issued a credential without a caller\n");
     Status = Lsa->SpAcquireCredentialsHandle(NULL, SECPKG_CRED_INBOUND, NULL, NULL,
                                               NULL, NULL, &Cred, &Expiry);
-    ok_ntstatus(Status, SEC_E_UNSUPPORTED_FUNCTION);
-    ok(Cred == 0, "Issued an unsupported credential\n");
+    ok_ntstatus(Status, STATUS_SUCCESS);
+    if (Status == STATUS_SUCCESS)
+        ok_ntstatus(Lsa->FreeCredentialsHandle(Cred), STATUS_SUCCESS);
+    Cred = 0;
     FailAllocation = TRUE;
     Status = Lsa->SpAcquireCredentialsHandle(NULL, SECPKG_CRED_OUTBOUND, NULL, NULL,
                                               NULL, NULL, &Cred, &Expiry);
