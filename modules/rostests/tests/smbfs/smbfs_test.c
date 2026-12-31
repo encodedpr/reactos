@@ -29,7 +29,7 @@ Open(PCWSTR Path, DWORD Access)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
     static const WCHAR Hello[] = L"Z:\\hello.txt";
     static const char Text[] = "Hello from SMBFS!\r\n";
@@ -40,6 +40,10 @@ main(void)
     DWORD Count, Error, Index, Files = 0, Dirs = 0, Entries = 0;
     LARGE_INTEGER Offset;
     static BYTE Buffer[65573];
+    BOOL Remote = argc == 2 && !strcmp(argv[1], "--remote");
+
+    if (argc != 1 && !Remote)
+        return 2;
 
     CHECK(GetDriveTypeW(L"Z:\\") == DRIVE_REMOTE);
     CHECK(GetVolumeInformationW(L"Z:\\", Label, MAX_PATH, NULL, NULL, NULL, NULL, 0));
@@ -116,6 +120,27 @@ main(void)
     CHECK(Open(Hello, GENERIC_WRITE) == INVALID_HANDLE_VALUE);
     Error = GetLastError();
     CHECK(Error == ERROR_ACCESS_DENIED || Error == ERROR_WRITE_PROTECT);
+    if (Remote)
+    {
+        DWORD Total = 0;
+        Search = FindFirstFileW(L"Z:\\documents\\*.dat", &Entry);
+        CHECK(Search != INVALID_HANDLE_VALUE);
+        CHECK(!wcscmp(Entry.cFileName, L"caf\x00e9.dat"));
+        CHECK(FindClose(Search));
+        File = Open(L"Z:\\documents\\caf\x00e9.dat", GENERIC_READ);
+        CHECK(File != INVALID_HANDLE_VALUE);
+        CHECK(GetFileSizeEx(File, &Offset) && Offset.QuadPart == 262181);
+        do
+        {
+            CHECK(ReadFile(File, Buffer, sizeof(Buffer), &Count, NULL));
+            CHECK(Count <= 262181 - Total);
+            for (Index = 0; Index < Count; ++Index, ++Total)
+                CHECK(Buffer[Index] == (BYTE)(Total * 31 + (Total >> 8) + 11));
+        } while (Count);
+        CHECK(Total == 262181);
+        CHECK(CloseHandle(File));
+        puts("SMBFS verified 262181 remote bytes");
+    }
     puts("SMBFS PASS");
     fflush(stdout);
     return 0;

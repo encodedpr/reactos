@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Synthetic read-only SMBFS redirector
+ * PURPOSE:     Read-only SMBFS redirector
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  * CONTRIBUTOR: Samuel Serapion (2026)
  */
@@ -34,6 +34,35 @@ static VOID
 SmbUnlock(PKMUTEX Mutex)
 {
     KeReleaseMutex(Mutex, FALSE);
+}
+
+static BOOLEAN
+ValidReply(const SMBFS_REPLY *Input)
+{
+    ULONG Index;
+
+    if (Input->Error != SMBFS_OK)
+        return Input->Error <= SMBFS_SHARING;
+    if (Request.Operation == SMBFS_READ)
+        return Input->Id == Request.Id && Input->Size <= Request.Length;
+    if (Request.Operation == SMBFS_CLOSE)
+        return Input->Id == Request.Id;
+    if (!Input->Id)
+        return TRUE; /* Missing path or end of enumeration. */
+    if (Input->Size > MAXLONGLONG ||
+        (Input->Attributes != FILE_ATTRIBUTE_DIRECTORY &&
+         Input->Attributes != FILE_ATTRIBUTE_READONLY))
+        return FALSE;
+
+    for (Index = 0; Index < RTL_NUMBER_OF(Input->Name); ++Index)
+    {
+        WCHAR Ch = Input->Name[Index];
+        if (!Ch)
+            return Index != 0 || Request.Operation == SMBFS_LOOKUP;
+        if (Ch == L'\\' || Ch == L'/' || Ch == L':')
+            return FALSE;
+    }
+    return FALSE;
 }
 
 static NTSTATUS NTAPI
@@ -114,13 +143,18 @@ Control(PRX_CONTEXT Context)
              Io->ParamsFor.IoCtl.InputBufferLength == sizeof(Reply))
     {
         SMBFS_REPLY *Input = Io->ParamsFor.IoCtl.pInputBuffer;
-        if (Pending && Input->Serial == Request.Serial)
+        /* Reject late opens so the worker tears down any unclaimed handles. */
+        if (!Pending || Input->Serial != Request.Serial)
+            Status = STATUS_IO_TIMEOUT;
+        else if (!ValidReply(Input))
+            Status = STATUS_DATA_ERROR;
+        else
         {
             Reply = *Input;
             Pending = FALSE;
             KeSetEvent(&Done, IO_NO_INCREMENT, FALSE);
+            Status = STATUS_SUCCESS;
         }
-        Status = STATUS_SUCCESS;
     }
     SmbUnlock(&State);
     return Status;
@@ -155,17 +189,30 @@ SmbMounted(SMBFS_OPEN *Open)
 }
 
 static NTSTATUS
+WorkerStatus(ULONG Error)
+{
+    switch (Error)
+    {
+        case SMBFS_DENIED:   return STATUS_ACCESS_DENIED;
+        case SMBFS_IO_ERROR: return STATUS_IO_DEVICE_ERROR;
+        case SMBFS_BUSY:     return STATUS_DEVICE_BUSY;
+        case SMBFS_BAD_NAME: return STATUS_OBJECT_NAME_INVALID;
+        case SMBFS_SHARING:  return STATUS_SHARING_VIOLATION;
+        default:             return STATUS_DATA_ERROR;
+    }
+}
+
+static NTSTATUS
 Exchange(SMBFS_OPEN *Open, ULONG Operation, PUNICODE_STRING Name, ULONGLONG Offset,
          SMBFS_ENTRY *Entry, PVOID Data, PULONG Length)
 {
     NTSTATUS Status = STATUS_NETWORK_NAME_DELETED;
     LARGE_INTEGER Timeout;
-    ULONG Index;
 
     if (Name && (Name->Length >= sizeof(Request.Path) || (Name->Length & 1)))
         return STATUS_OBJECT_NAME_INVALID;
 
-    Timeout.QuadPart = -50000000;
+    Timeout.QuadPart = -30 * 10000000LL;
     if (KeWaitForSingleObject(&Queue, Executive, KernelMode, FALSE, &Timeout) != STATUS_SUCCESS)
         return STATUS_IO_TIMEOUT;
     SmbLock(&State);
@@ -187,45 +234,39 @@ Exchange(SMBFS_OPEN *Open, ULONG Operation, PUNICODE_STRING Name, ULONGLONG Offs
     KeSetEvent(&RequestReady, IO_NO_INCREMENT, FALSE);
     SmbUnlock(&State);
 
-    Status = KeWaitForSingleObject(&Done, Executive, KernelMode, FALSE, &Timeout);
+    KeWaitForSingleObject(&Done, Executive, KernelMode, FALSE, &Timeout);
     SmbLock(&State);
-    Pending = FALSE;
     if (!Owner || Open->Generation != Generation)
-        Status = STATUS_NETWORK_NAME_DELETED;
-    else if (Status != STATUS_SUCCESS || Reply.Serial != Request.Serial)
+        goto Exit;
+    /* A reply accepted under State at the timeout boundary still belongs to us. */
+    if (Pending || Reply.Serial != Request.Serial)
     {
+        Pending = FALSE;
         KeClearEvent(&RequestReady);
         Status = STATUS_IO_TIMEOUT;
+        goto Exit;
     }
+
+    Status = STATUS_SUCCESS;
+    if (Reply.Error)
+        Status = WorkerStatus(Reply.Error);
     else if (Operation == SMBFS_READ)
     {
-        if (Reply.Id != Open->Id || Reply.Size > Request.Length)
-            Status = STATUS_DATA_ERROR;
-        else
-        {
-            *Length = Reply.Size;
-            RtlCopyMemory(Data, Reply.Data, Reply.Size);
-        }
+        *Length = (ULONG)Reply.Size;
+        RtlCopyMemory(Data, Reply.Data, *Length);
     }
     else if (!Reply.Id)
         Status = Operation == SMBFS_ENUM ? STATUS_NO_MORE_FILES : STATUS_OBJECT_NAME_NOT_FOUND;
-    else
+    else if (Operation == SMBFS_LOOKUP)
     {
-        for (Index = 0; Index < RTL_NUMBER_OF(Reply.Name) && Reply.Name[Index]; ++Index)
-        {
-            if (Reply.Name[Index] == L'\\' || Reply.Name[Index] == L'/' ||
-                Reply.Name[Index] == L':')
-                break;
-        }
-        if (Index == RTL_NUMBER_OF(Reply.Name) || Reply.Name[Index] ||
-            (!Index && Operation == SMBFS_ENUM) ||
-            (Reply.Attributes != FILE_ATTRIBUTE_DIRECTORY &&
-             Reply.Attributes != FILE_ATTRIBUTE_READONLY))
-        {
-            Status = STATUS_DATA_ERROR;
-            goto Exit;
-        }
-        Entry->Id = Reply.Id;
+        Open->Id = Reply.Id;
+        Open->FileId = Reply.FileId;
+        Open->Attributes = Reply.Attributes;
+        Open->Size = Reply.Size;
+    }
+    else if (Operation == SMBFS_ENUM)
+    {
+        Entry->FileId = Reply.FileId;
         Entry->Attributes = Reply.Attributes;
         Entry->Size = Reply.Size;
         RtlCopyMemory(Entry->Name, Reply.Name, sizeof(Entry->Name));
@@ -242,6 +283,17 @@ SmbEnumerate(SMBFS_OPEN *Open, ULONG Index, SMBFS_ENTRY *Entry)
     return Exchange(Open, SMBFS_ENUM, NULL, Index, Entry, NULL, NULL);
 }
 
+static VOID
+ReleaseOpen(SMBFS_OPEN *Open)
+{
+    /* Cleanup and close both run with the FCB held exclusively. */
+    if (Open->Id)
+    {
+        Exchange(Open, SMBFS_CLOSE, NULL, 0, NULL, NULL, NULL);
+        Open->Id = 0;
+    }
+}
+
 static NTSTATUS NTAPI
 OpenFile(PRX_CONTEXT Context)
 {
@@ -249,7 +301,6 @@ OpenFile(PRX_CONTEXT Context)
     PMRX_SRV_OPEN Server = Context->pRelevantSrvOpen;
     PMRX_FCB Fcb = Context->pFcb;
     SMBFS_OPEN Open = {0};
-    SMBFS_ENTRY Entry;
     FCB_INIT_PACKET Packet;
     ULONG Links = 1;
     LARGE_INTEGER Size, Time = {0};
@@ -276,34 +327,35 @@ OpenFile(PRX_CONTEXT Context)
     if (!NT_SUCCESS(Status))
         return Status;
 
-    Status = Exchange(&Open, SMBFS_LOOKUP, Server->pAlreadyPrefixedName, 0, &Entry, NULL, NULL);
+    Status = Exchange(&Open, SMBFS_LOOKUP, Server->pAlreadyPrefixedName, 0, NULL, NULL, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
 
-    Directory = BooleanFlagOn(Entry.Attributes, FILE_ATTRIBUTE_DIRECTORY);
+    Directory = BooleanFlagOn(Open.Attributes, FILE_ATTRIBUTE_DIRECTORY);
     if (!Directory && (Params->CreateOptions & FILE_DIRECTORY_FILE))
-        return STATUS_NOT_A_DIRECTORY;
-    if (Directory && (Params->CreateOptions & FILE_NON_DIRECTORY_FILE))
-        return STATUS_FILE_IS_A_DIRECTORY;
-
-    if (!RxIsFcbAcquiredExclusive(Fcb))
-    {
+        Status = STATUS_NOT_A_DIRECTORY;
+    else if (Directory && (Params->CreateOptions & FILE_NON_DIRECTORY_FILE))
+        Status = STATUS_FILE_IS_A_DIRECTORY;
+    else if (!RxIsFcbAcquiredExclusive(Fcb))
         Status = RxAcquireExclusiveFcbResourceInMRx(Fcb);
-        if (!NT_SUCCESS(Status))
-            return Status;
-    }
-    Context->pFobx = RxCreateNetFobx(Context, Server);
-    if (!Context->pFobx)
-        return STATUS_INSUFFICIENT_RESOURCES;
 
-    Open.Id = Entry.Id;
-    Open.Attributes = Entry.Attributes;
-    Open.Size = Entry.Size;
+    if (NT_SUCCESS(Status))
+    {
+        Context->pFobx = RxCreateNetFobx(Context, Server);
+        if (!Context->pFobx)
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (!NT_SUCCESS(Status))
+    {
+        ReleaseOpen(&Open);
+        return Status;
+    }
+
     *(SMBFS_OPEN *)Context->pFobx->Context = Open;
     if (!Fcb->OpenCount)
     {
-        Size.QuadPart = Entry.Size;
-        RxFormInitPacket(Packet, &Entry.Attributes, &Links, &Time, &Time, &Time, &Time,
+        Size.QuadPart = Open.Size;
+        RxFormInitPacket(Packet, &Open.Attributes, &Links, &Time, &Time, &Time, &Time,
                          &Size, &Size, &Size);
         RxFinishFcbInitialization(Fcb, RDBSS_STORAGE_NTC(Directory ? FileTypeDirectory
                                                                    : FileTypeFile), &Packet);
@@ -337,21 +389,22 @@ ReadFile(PRX_CONTEXT Context)
     if (!Buffer)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    Count = min(Count, Open->Size - (ULONG)Offset);
+    if (Open->Size - Offset < Count)
+        Count = (ULONG)(Open->Size - Offset);
     while (Total < Count)
     {
         if (BooleanFlagOn(Context->Flags, RX_CONTEXT_FLAG_CANCELLED))
             return STATUS_CANCELLED;
         Length = Count - Total;
         Status = Exchange(Open, SMBFS_READ, NULL, Offset + Total, NULL, Buffer + Total, &Length);
-        if (!NT_SUCCESS(Status))
+        if (!NT_SUCCESS(Status) && !Total)
             return Status;
-        if (!Length)
-            return STATUS_DATA_ERROR;
+        if (!NT_SUCCESS(Status) || !Length)
+            break;
         Total += Length;
     }
     Context->IoStatusBlock.Information = Total;
-    return STATUS_SUCCESS;
+    return Total ? STATUS_SUCCESS : STATUS_END_OF_FILE;
 }
 
 static NTSTATUS NTAPI
@@ -420,6 +473,8 @@ SeparateOpen(PRX_CONTEXT Context)
 static NTSTATUS NTAPI
 CloseOpen(PRX_CONTEXT Context)
 {
+    if (Context->pFobx)
+        ReleaseOpen(Context->pFobx->Context);
     return STATUS_SUCCESS;
 }
 

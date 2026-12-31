@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS
  * LICENSE:     GPL-2.0-or-later
- * PURPOSE:     Synthetic read-only SMBFS redirector
+ * PURPOSE:     Read-only SMBFS redirector
  * COPYRIGHT:   Copyright 2026 ReactOS contributors
  * CONTRIBUTOR: Samuel Serapion (2026)
  */
@@ -13,13 +13,15 @@
 
 typedef struct
 {
-    ULONG Id, Attributes, Size, Index, Generation;
+    ULONG Id, Attributes, Index, Generation;
+    ULONGLONG Size, FileId;
 } SMBFS_OPEN;
 
 typedef struct
 {
-    ULONG Id, Attributes, Size;
-    WCHAR Name[64];
+    ULONG Attributes;
+    ULONGLONG Size, FileId;
+    WCHAR Name[RTL_NUMBER_OF(((SMBFS_REPLY *)0)->Name)];
 } SMBFS_ENTRY;
 
 BOOLEAN SmbMounted(SMBFS_OPEN *Open);

@@ -8,6 +8,8 @@
 
 #include "smbfs_driver.h"
 
+#define TAG_SMBFS_ENTRY 'EbmS'
+
 static BOOLEAN
 SmbPrepareInfo(PRX_CONTEXT Context, LONG Size)
 {
@@ -52,7 +54,7 @@ SmbQueryFile(PRX_CONTEXT Context)
         case FileInternalInformation:
             if (!SmbPrepareInfo(Context, sizeof(FILE_INTERNAL_INFORMATION)))
                 return STATUS_BUFFER_TOO_SMALL;
-            ((PFILE_INTERNAL_INFORMATION)Buffer)->IndexNumber.QuadPart = Open->Id;
+            ((PFILE_INTERNAL_INFORMATION)Buffer)->IndexNumber.QuadPart = Open->FileId;
             break;
 
         case FileEaInformation:
@@ -141,13 +143,12 @@ SmbQueryVolume(PRX_CONTEXT Context)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI
-SmbQueryDirectory(PRX_CONTEXT Context)
+static NTSTATUS
+SmbQueryEntry(PRX_CONTEXT Context, SMBFS_ENTRY *Entry)
 {
     SMBFS_OPEN *Open = Context->pFobx->Context;
     FILE_INFORMATION_CLASS Class = Context->Info.FileInformationClass;
     PVOID Buffer = Context->Info.Buffer;
-    SMBFS_ENTRY Entry;
     UNICODE_STRING Name;
     ULONG Header, Index;
     NTSTATUS Status;
@@ -186,16 +187,16 @@ SmbQueryDirectory(PRX_CONTEXT Context)
     {
         if (BooleanFlagOn(Context->Flags, RX_CONTEXT_FLAG_CANCELLED))
             return STATUS_CANCELLED;
-        /* The synthetic root has two children, then the worker must report EOF. */
-        Status = SmbEnumerate(Open, Index, &Entry);
+        Status = SmbEnumerate(Open, Index, Entry);
         if (Status == STATUS_NO_MORE_FILES && Context->QueryDirectory.InitialQuery)
             return STATUS_NO_SUCH_FILE;
         if (!NT_SUCCESS(Status))
             return Status;
-        if (Index >= 2)
+        /* Bound scans even if a broken worker never reports end of directory. */
+        if (Index >= 65536)
             return STATUS_DATA_ERROR;
 
-        RtlInitUnicodeString(&Name, Entry.Name);
+        RtlInitUnicodeString(&Name, Entry->Name);
         if (FsRtlIsNameInExpression(&Context->pFobx->UnicodeQueryTemplate, &Name, TRUE, NULL))
             break;
     }
@@ -214,16 +215,30 @@ SmbQueryDirectory(PRX_CONTEXT Context)
         /* All the directory information classes share the prefix through FileNameLength. */
         PFILE_DIRECTORY_INFORMATION Info = Buffer;
         Info->FileIndex = Index;
-        Info->EndOfFile.QuadPart = Entry.Size;
-        Info->AllocationSize.QuadPart = Entry.Size;
-        Info->FileAttributes = Entry.Attributes;
+        Info->EndOfFile.QuadPart = Entry->Size;
+        Info->AllocationSize.QuadPart = Entry->Size;
+        Info->FileAttributes = Entry->Attributes;
         Info->FileNameLength = Name.Length;
         if (Class == FileIdFullDirectoryInformation)
-            ((PFILE_ID_FULL_DIR_INFORMATION)Buffer)->FileId.QuadPart = Entry.Id;
+            ((PFILE_ID_FULL_DIR_INFORMATION)Buffer)->FileId.QuadPart = Entry->FileId;
         if (Class == FileIdBothDirectoryInformation)
-            ((PFILE_ID_BOTH_DIR_INFORMATION)Buffer)->FileId.QuadPart = Entry.Id;
+            ((PFILE_ID_BOTH_DIR_INFORMATION)Buffer)->FileId.QuadPart = Entry->FileId;
     }
     RtlCopyMemory((PUCHAR)Buffer + Header, Name.Buffer, Name.Length);
     Open->Index = Index + 1;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI
+SmbQueryDirectory(PRX_CONTEXT Context)
+{
+    SMBFS_ENTRY *Entry;
+    NTSTATUS Status;
+
+    Entry = ExAllocatePoolWithTag(PagedPool, sizeof(*Entry), TAG_SMBFS_ENTRY);
+    if (!Entry)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Status = SmbQueryEntry(Context, Entry);
+    ExFreePoolWithTag(Entry, TAG_SMBFS_ENTRY);
+    return Status;
 }
