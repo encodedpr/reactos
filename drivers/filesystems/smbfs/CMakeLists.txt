@@ -1,0 +1,6 @@
+add_library(smbfs_driver MODULE driver.c info.c)
+set_target_properties(smbfs_driver PROPERTIES OUTPUT_NAME smbfs)
+target_compile_definitions(smbfs_driver PRIVATE RDBSS_TRACKER)
+set_module_type(smbfs_driver kernelmodedriver)
+target_link_libraries(smbfs_driver ntoskrnl_vista rdbsslib rxce copysup memcmp ${PSEH_LIB})
+add_importlibs(smbfs_driver ntoskrnl hal)

@@ -1,0 +1,122 @@
+/*
+ * PROJECT:     ReactOS Tests
+ * LICENSE:     GPL-2.0-or-later
+ * PURPOSE:     Exercise the synthetic read-only SMBFS drive through Win32
+ * COPYRIGHT:   Copyright 2026 ReactOS contributors
+ * CONTRIBUTOR: Samuel Serapion (2026)
+ */
+
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+
+#define CHECK(Expr) do { if (!(Expr)) return Failed(__LINE__, #Expr, GetLastError()); } while (0)
+
+static int
+Failed(int Line, const char *Expression, DWORD Error)
+{
+    printf("SMBFS FAIL line %d: %s (last error %lu)\n", Line, Expression, Error);
+    fflush(stdout);
+    return 1;
+}
+
+static HANDLE
+Open(PCWSTR Path, DWORD Access)
+{
+    return CreateFileW(Path, Access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+int
+main(void)
+{
+    static const WCHAR Hello[] = L"Z:\\hello.txt";
+    static const char Text[] = "Hello from SMBFS!\r\n";
+    WCHAR Label[MAX_PATH];
+    WIN32_FIND_DATAW Entry;
+    BY_HANDLE_FILE_INFORMATION Info, Other;
+    HANDLE Search, First, Second, File;
+    DWORD Count, Error, Index, Files = 0, Dirs = 0, Entries = 0;
+    LARGE_INTEGER Offset;
+    static BYTE Buffer[65573];
+
+    CHECK(GetDriveTypeW(L"Z:\\") == DRIVE_REMOTE);
+    CHECK(GetVolumeInformationW(L"Z:\\", Label, MAX_PATH, NULL, NULL, NULL, NULL, 0));
+    CHECK(!wcscmp(Label, L"SMBFS"));
+
+    Search = FindFirstFileW(L"Z:\\*", &Entry);
+    CHECK(Search != INVALID_HANDLE_VALUE);
+    do
+    {
+        CHECK(++Entries <= 4);
+        if (!wcscmp(Entry.cFileName, L"hello.txt"))
+        {
+            CHECK(!(Entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY));
+            ++Files;
+        }
+        else if (!wcscmp(Entry.cFileName, L"documents"))
+        {
+            CHECK(Entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+            ++Dirs;
+        }
+        else
+            CHECK(!wcscmp(Entry.cFileName, L".") || !wcscmp(Entry.cFileName, L".."));
+    } while (FindNextFileW(Search, &Entry));
+    CHECK(GetLastError() == ERROR_NO_MORE_FILES);
+    CHECK(FindClose(Search));
+    CHECK(Files == 1 && Dirs == 1);
+
+    Search = FindFirstFileW(L"Z:\\documents\\*.bin", &Entry);
+    CHECK(Search != INVALID_HANDLE_VALUE);
+    CHECK(!wcscmp(Entry.cFileName, L"example.bin"));
+    CHECK(Entry.nFileSizeHigh == 0 && Entry.nFileSizeLow == 65573);
+    CHECK(!FindNextFileW(Search, &Entry) && GetLastError() == ERROR_NO_MORE_FILES);
+    CHECK(FindClose(Search));
+    Search = FindFirstFileW(L"Z:\\*.bin", &Entry);
+    CHECK(Search == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(Open(L"Z:\\missing.txt", GENERIC_READ) == INVALID_HANDLE_VALUE);
+    CHECK(GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    First = Open(Hello, GENERIC_READ);
+    CHECK(First != INVALID_HANDLE_VALUE);
+    Second = Open(Hello, GENERIC_READ);
+    CHECK(Second != INVALID_HANDLE_VALUE);
+    CHECK(GetFileInformationByHandle(First, &Info));
+    CHECK(GetFileInformationByHandle(Second, &Other));
+    CHECK(Info.nFileIndexHigh || Info.nFileIndexLow);
+    CHECK(Info.nFileIndexHigh == Other.nFileIndexHigh && Info.nFileIndexLow == Other.nFileIndexLow);
+    CHECK(Info.nFileSizeHigh == 0 && Info.nFileSizeLow == sizeof(Text) - 1);
+    CHECK(ReadFile(First, Buffer, 5, &Count, NULL));
+    CHECK(Count == 5 && !memcmp(Buffer, Text, Count));
+    CHECK(ReadFile(Second, Buffer, sizeof(Buffer), &Count, NULL));
+    CHECK(Count == sizeof(Text) - 1 && !memcmp(Buffer, Text, Count));
+    CHECK(ReadFile(Second, Buffer, sizeof(Buffer), &Count, NULL) && Count == 0);
+    CHECK(CloseHandle(Second));
+    CHECK(ReadFile(First, Buffer, sizeof(Buffer), &Count, NULL));
+    CHECK(Count == sizeof(Text) - 6 && !memcmp(Buffer, Text + 5, Count));
+    CHECK(CloseHandle(First));
+
+    File = Open(L"Z:\\documents\\example.bin", GENERIC_READ);
+    CHECK(File != INVALID_HANDLE_VALUE);
+    CHECK(GetFileSizeEx(File, &Offset) && Offset.QuadPart == sizeof(Buffer));
+    CHECK(ReadFile(File, Buffer, sizeof(Buffer), &Count, NULL));
+    CHECK(Count == sizeof(Buffer));
+    for (Index = 0; Index < Count; ++Index)
+        CHECK(Buffer[Index] == Index % 251);
+    ZeroMemory(Buffer, sizeof(Buffer));
+    Offset.QuadPart = 65530;
+    CHECK(SetFilePointerEx(File, Offset, NULL, FILE_BEGIN));
+    CHECK(ReadFile(File, Buffer, sizeof(Buffer), &Count, NULL));
+    CHECK(Count == 65573 - Offset.LowPart);
+    for (Index = 0; Index < Count; ++Index)
+        CHECK(Buffer[Index] == (Offset.LowPart + Index) % 251);
+    CHECK(CloseHandle(File));
+
+    CHECK(Open(Hello, GENERIC_WRITE) == INVALID_HANDLE_VALUE);
+    Error = GetLastError();
+    CHECK(Error == ERROR_ACCESS_DENIED || Error == ERROR_WRITE_PROTECT);
+    puts("SMBFS PASS");
+    fflush(stdout);
+    return 0;
+}
