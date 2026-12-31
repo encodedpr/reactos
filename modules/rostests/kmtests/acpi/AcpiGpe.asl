@@ -7,7 +7,8 @@
  * Compile with iasl AcpiGpe.asl and add -acpitable file=AcpiGpe.aml to QEMU.
  * Reserve I/O 0x506-0x50B for test-only register pairs. For a write trace,
  * attach one isa-debugcon per byte with readback=0. IRQ 5 must be free.
- * For an S1-only guest disable S3 and supply a root _S1 package.
+ * To test S1 or S2, supply the matching root _S1 or _S2 package.
+ * Disable S3 for the single-state profiles. No sleep transition is needed.
  * With S3 present expect 0x08 at 0x507, 0x509 and 0x50B.
  * Never load this table on physical hardware.
  */
@@ -482,6 +483,33 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (_HID, "PNP0C0E")
             Name (_UID, "KMIRQ4")
             Name (_PRW, Package () { Package () { \_SB.GPEB, 7 }, 3, \_SB.PWRA, \_SB.PWRD })
+        }
+
+        // FADT GPEs 3 and 4 test the exact _PRW depth independently of S3.
+        Device (KMBD)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPED")
+            Name (_PRW, Package () { 3, 1 })
+            Name (ARMD, Zero)
+            Name (CALL, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) Increment (CALL) }
+            Method (KMCT, 0) { Return (CALL) }
+            Method (KMTR, 0) { Notify (\_SB.KMBD, 2) Return (One) }
+            Method (KMST, 0) { Return (ARMD) }
+        }
+
+        Device (KMBE)
+        {
+            Name (_HID, "PNP0C0E")
+            Name (_UID, "KMGPEE")
+            Name (_PRW, Package () { 4, 2 })
+            Name (ARMD, Zero)
+            Name (CALL, Zero)
+            Method (_PSW, 1) { Store (Arg0, ARMD) Increment (CALL) }
+            Method (KMCT, 0) { Return (CALL) }
+            Method (KMTR, 0) { Notify (\_SB.KMBE, 2) Return (One) }
+            Method (KMST, 0) { Return (ARMD) }
         }
     }
 }

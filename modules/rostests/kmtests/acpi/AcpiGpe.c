@@ -12,7 +12,10 @@
 #include <wdmguid.h>
 
 #define SLEEP_BIT(State) (1UL << ((State) - PowerSystemWorking))
-#define BUTTON_COUNT 17
+/* The dedicated IRQ cases occupy indices 13 through 16. */
+#define S1_BUTTON 17
+#define S2_BUTTON 18
+#define BUTTON_COUNT (S2_BUTTON + 1)
 #define EJECT_CHILDREN (3UL << BUTTON_COUNT)
 #define EJECT_SUBTREE (EJECT_CHILDREN | (1UL << 7))
 #define ALL_BUTTONS ((1UL << BUTTON_COUNT) - 1)
@@ -143,14 +146,21 @@ CheckButton(PDEVICE_OBJECT Pdo, ULONG Index, ULONG SleepMask)
 {
     DEVICE_CAPABILITIES Caps = {0};
     SYSTEM_POWER_STATE Depth = PowerSystemSleeping3;
+    BOOLEAN SleepControl = Index == S1_BUTTON || Index == S2_BUTTON;
     BOOLEAN Capable, Armed;
     DEVICE_POWER_STATE ExpectedWake;
     ULONG State, Count;
     NTSTATUS Status;
 
+    /* Server 2003 R2 and Windows 7 SP1 require the exact _PRW sleep state. */
+    if (Index == S1_BUTTON)
+        Depth = PowerSystemSleeping1;
+    else if (Index == S2_BUTTON)
+        Depth = PowerSystemSleeping2;
+
     /* KMBC has a valid _PRW, but its last resource cannot turn on. */
     Capable = (SleepMask & SLEEP_BIT(Depth)) &&
-              (Index <= 2 || Index == 4 || Index == 10 || Index == 12 || Index == 16);
+              (Index <= 2 || Index == 4 || Index == 10 || Index == 12 || Index == 16 || SleepControl);
     Armed = Capable && Index != 12;
 
     State = EvalInteger(Pdo, "KMST");
@@ -176,7 +186,7 @@ CheckButton(PDEVICE_OBJECT Pdo, ULONG Index, ULONG SleepMask)
                "Button %lu: unsupported intermediate state\n", Index);
             ok_eq_ulong(Caps.DeviceState[Depth], ExpectedWake);
         }
-        if (Index == 2)
+        if (Index == 2 || SleepControl)
             CheckDefaultMap(&Caps, SleepMask);
         if (Index == 7)
         {
@@ -186,7 +196,7 @@ CheckButton(PDEVICE_OBJECT Pdo, ULONG Index, ULONG SleepMask)
         }
     }
 
-    if (Index <= 2 || Index == 4)
+    if (Index <= 2 || Index == 4 || SleepControl)
     {
         Count = EvalInteger(Pdo, "KMCT");
         if (!Armed)
@@ -293,6 +303,10 @@ FindButtons(PDEVICE_OBJECT *Pdos, PFILE_OBJECT *LeafFile)
                 Index = *Id - L'0';
             else if (*Id >= L'A' && *Id <= L'C')
                 Index = *Id - L'A' + 10;
+            else if (*Id == L'D')
+                Index = S1_BUTTON;
+            else if (*Id == L'E')
+                Index = S2_BUTTON;
             else
                 continue;
         }
