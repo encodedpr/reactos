@@ -122,7 +122,11 @@ ConvertGPT(
 #endif
 
     DiskInfo.PartitionStyle = PARTITION_STYLE_GPT;
-    CreateGUID(&DiskInfo.Gpt.DiskId);
+    if (!CreateGUID(&DiskInfo.Gpt.DiskId))
+    {
+        DPRINT1("Failed to generate a GPT disk identifier!\n");
+        return EXIT_SUCCESS;
+    }
     DiskInfo.Gpt.MaxPartitionCount = 128;
 
     Status = CreateDisk(CurrentDisk->DiskNumber, &DiskInfo);
