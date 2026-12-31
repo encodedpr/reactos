@@ -53,6 +53,29 @@ static SECURITY_STATUS SECUR32_makeSecHandle(PSecHandle phSec,
     return ret;
 }
 
+/* A continuation can return the same provider handle in a different output
+ * variable. Keep a single wrapper and a single DeleteSecurityContext owner. */
+static SECURITY_STATUS SECUR32_storeContext(PCtxtHandle context, PCtxtHandle result,
+ SecurePackage *package, PCtxtHandle inner)
+{
+    if (context)
+    {
+        PCtxtHandle current = (PCtxtHandle)context->dwLower;
+
+        if (!result || result == context)
+        {
+            *current = *inner;
+            return SEC_E_OK;
+        }
+        if (current->dwLower == inner->dwLower && current->dwUpper == inner->dwUpper)
+        {
+            *result = *context;
+            return SEC_E_OK;
+        }
+    }
+    return SECUR32_makeSecHandle(result, package, inner);
+}
+
 /***********************************************************************
  *		AcquireCredentialsHandleA (SECUR32.@)
  */
@@ -164,7 +187,11 @@ SECURITY_STATUS WINAPI FreeCredentialsHandle(
             ret = package->provider->fnTableW.FreeCredentialsHandle(cred);
         else
             ret = SEC_E_INVALID_HANDLE;
-        HeapFree(GetProcessHeap(), 0, cred);
+        if (ret == SEC_E_OK)
+        {
+            HeapFree(GetProcessHeap(), 0, cred);
+            phCredential->dwLower = phCredential->dwUpper = 0;
+        }
     }
     else
         ret = SEC_E_INVALID_HANDLE;
@@ -252,6 +279,8 @@ SECURITY_STATUS WINAPI InitializeSecurityContextA(
 
     if (phContext)
     {
+        if (!phContext->dwLower || (phCredential && phCredential->dwUpper != phContext->dwUpper))
+            return SEC_E_INVALID_HANDLE;
         package = (SecurePackage *)phContext->dwUpper;
         ctxt = (PCtxtHandle)phContext->dwLower;
     }
@@ -279,12 +308,15 @@ SECURITY_STATUS WINAPI InitializeSecurityContextA(
                  Reserved1, TargetDataRep, pInput, Reserved2, phNewContext ? &myCtxt : NULL,
                  pOutput, pfContextAttr, ptsExpiry);
             if ((ret == SEC_E_OK || ret == SEC_I_CONTINUE_NEEDED) &&
-                phNewContext && phNewContext != phContext)
+                phNewContext)
             {
                 SECURITY_STATUS ret2;
-                ret2 = SECUR32_makeSecHandle(phNewContext, package, &myCtxt);
+                ret2 = SECUR32_storeContext(phContext, phNewContext, package, &myCtxt);
                 if (ret2 != SEC_E_OK)
+                {
                     package->provider->fnTableA.DeleteSecurityContext(&myCtxt);
+                    ret = ret2;
+                }
             }
         }
         else
@@ -316,6 +348,8 @@ SECURITY_STATUS WINAPI InitializeSecurityContextW(
 
     if (phContext)
     {
+        if (!phContext->dwLower || (phCredential && phCredential->dwUpper != phContext->dwUpper))
+            return SEC_E_INVALID_HANDLE;
         package = (SecurePackage *)phContext->dwUpper;
         ctxt = (PCtxtHandle)phContext->dwLower;
     }
@@ -343,12 +377,15 @@ SECURITY_STATUS WINAPI InitializeSecurityContextW(
                  Reserved1, TargetDataRep, pInput, Reserved2, phNewContext ? &myCtxt : NULL,
                  pOutput, pfContextAttr, ptsExpiry);
             if ((ret == SEC_E_OK || ret == SEC_I_CONTINUE_NEEDED) &&
-                phNewContext && phNewContext != phContext)
+                phNewContext)
             {
                 SECURITY_STATUS ret2;
-                ret2 = SECUR32_makeSecHandle(phNewContext, package, &myCtxt);
+                ret2 = SECUR32_storeContext(phContext, phNewContext, package, &myCtxt);
                 if (ret2 != SEC_E_OK)
+                {
                     package->provider->fnTableW.DeleteSecurityContext(&myCtxt);
+                    ret = ret2;
+                }
             }
         }
         else
@@ -383,9 +420,11 @@ SECURITY_STATUS WINAPI AcceptSecurityContext(
             {
                 CtxtHandle myCtxt;
 
-                if(phContext)
+                if (phContext)
                 {
                     PCtxtHandle realCtxt = (PCtxtHandle)phContext->dwLower;
+                    if (!realCtxt || phContext->dwUpper != phCredential->dwUpper)
+                        return SEC_E_INVALID_HANDLE;
                     TRACE("realCtx: %p\n", realCtxt);
                     myCtxt.dwUpper = realCtxt->dwUpper;
                     myCtxt.dwLower = realCtxt->dwLower;
@@ -398,16 +437,13 @@ SECURITY_STATUS WINAPI AcceptSecurityContext(
                 {
                     SECURITY_STATUS ret2;
 
-                    /* Continuation and shutdown can reuse the caller's context. */
-                    if (phContext && (!phNewContext || phNewContext == phContext))
-                    {
-                        *(PCtxtHandle)phContext->dwLower = myCtxt;
-                        return ret;
-                    }
-                    ret2 = SECUR32_makeSecHandle(phNewContext, package, &myCtxt);
+                    ret2 = SECUR32_storeContext(phContext, phNewContext, package, &myCtxt);
                     if (ret2 != SEC_E_OK)
+                    {
                         package->provider->fnTableW.DeleteSecurityContext(
                          &myCtxt);
+                        ret = ret2;
+                    }
                 }
             }
             else
@@ -469,7 +505,11 @@ SECURITY_STATUS WINAPI DeleteSecurityContext(PCtxtHandle phContext)
             ret = package->provider->fnTableW.DeleteSecurityContext(ctxt);
         else
             ret = SEC_E_INVALID_HANDLE;
-        HeapFree(GetProcessHeap(), 0, ctxt);
+        if (ret == SEC_E_OK)
+        {
+            HeapFree(GetProcessHeap(), 0, ctxt);
+            phContext->dwLower = phContext->dwUpper = 0;
+        }
     }
     else
         ret = SEC_E_INVALID_HANDLE;

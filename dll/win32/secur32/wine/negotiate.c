@@ -64,11 +64,13 @@ static SECURITY_STATUS SEC_ENTRY nego_AcquireCredentialsHandleW(
     ret = ntlm_AcquireCredentialsHandleW( pszPrincipal, ntlmW, fCredentialUse,
                                           pLogonID, pAuthData, pGetKeyFn, pGetKeyArgument,
                                           phCredential, ptsExpiry );
+#ifndef __REACTOS__
     if (ret == SEC_E_OK)
     {
         NtlmCredentials *cred = (NtlmCredentials *)phCredential->dwLower;
         cred->no_cached_credentials = (pAuthData == NULL);
     }
+#endif
     return ret;
 }
 
@@ -80,6 +82,13 @@ static SECURITY_STATUS SEC_ENTRY nego_AcquireCredentialsHandleA(
     PLUID pLogonID, PVOID pAuthData, SEC_GET_KEY_FN pGetKeyFn,
     PVOID pGetKeyArgument, PCredHandle phCredential, PTimeStamp ptsExpiry )
 {
+#ifdef __REACTOS__
+    /* NTLM converts the identity according to its own encoding flag. */
+    if (pszPrincipal)
+        return SEC_E_UNSUPPORTED_FUNCTION;
+    return nego_AcquireCredentialsHandleW(NULL, NULL, fCredentialUse, pLogonID, pAuthData,
+                                           pGetKeyFn, pGetKeyArgument, phCredential, ptsExpiry);
+#else
     SECURITY_STATUS ret = SEC_E_INSUFFICIENT_MEMORY;
     SEC_WCHAR *user = NULL, *domain = NULL, *passwd = NULL, *package = NULL;
     SEC_WINNT_AUTH_IDENTITY_W *identityW = NULL;
@@ -154,6 +163,7 @@ done:
     HeapFree( GetProcessHeap(), 0, passwd );
     HeapFree( GetProcessHeap(), 0, identityW );
     return ret;
+#endif
 }
 
 /***********************************************************************
@@ -293,6 +303,7 @@ static SECURITY_STATUS SEC_ENTRY nego_QueryContextAttributesW(
         sizes->cbBlockSize       = 0;
         return SEC_E_OK;
     }
+#ifndef __REACTOS__
     case SECPKG_ATTR_NEGOTIATION_INFO:
     {
         SecPkgContext_NegotiationInfoW *info = (SecPkgContext_NegotiationInfoW *)pBuffer;
@@ -300,6 +311,7 @@ static SECURITY_STATUS SEC_ENTRY nego_QueryContextAttributesW(
         info->NegotiationState = SECPKG_NEGOTIATION_COMPLETE;
         return SEC_E_OK;
     }
+#endif
     default:
         return ntlm_QueryContextAttributesW( phContext, ulAttribute, pBuffer );
     }
@@ -324,6 +336,7 @@ static SECURITY_STATUS SEC_ENTRY nego_QueryContextAttributesA(PCtxtHandle phCont
         sizes->cbBlockSize       = 0;
         return SEC_E_OK;
     }
+#ifndef __REACTOS__
     case SECPKG_ATTR_NEGOTIATION_INFO:
     {
         SecPkgContext_NegotiationInfoA *info = (SecPkgContext_NegotiationInfoA *)pBuffer;
@@ -331,6 +344,7 @@ static SECURITY_STATUS SEC_ENTRY nego_QueryContextAttributesA(PCtxtHandle phCont
         info->NegotiationState = SECPKG_NEGOTIATION_COMPLETE;
         return SEC_E_OK;
     }
+#endif
     default:
         return ntlm_QueryContextAttributesA( phContext, ulAttribute, pBuffer );
     }
