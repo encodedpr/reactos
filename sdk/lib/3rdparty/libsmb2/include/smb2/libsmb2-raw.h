@@ -2,6 +2,9 @@
 /*
    Copyright (C) 2016 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
 
+   Modified 2026-12-30 to 2026-12-31 by Samuel Serapion for ReactOS:
+   declare synchronous single-command CREATE and SET_INFO for SMBFS.
+
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU Lesser General Public License as published by
    the Free Software Foundation; either version 2.1 of the License, or
@@ -149,6 +152,18 @@ struct smb2_pdu *smb2_cmd_tree_disconnect_reply_async(struct smb2_context *smb2,
 struct smb2_pdu *smb2_cmd_create_async(struct smb2_context *smb2,
                                        struct smb2_create_request *req,
                                        smb2_command_cb cb, void *cb_data);
+
+/*
+ * Synchronous single commands returning the final NT status.
+ * CREATE requires both outputs. On success the caller must close *fh
+ * with smb2_close(). On failure *fh is NULL and *action is unchanged.
+ * The PDU owns any create contexts. Only the file ID and action are copied.
+ */
+uint32_t smb2_cmd_create_sync(struct smb2_context *smb2,
+                              struct smb2_create_request *req,
+                              struct smb2fh **fh, uint32_t *action);
+uint32_t smb2_cmd_set_info_sync(struct smb2_context *smb2,
+                                struct smb2_set_info_request *req);
 
 struct smb2_pdu *smb2_cmd_create_reply_async(struct smb2_context *smb2,
                                        struct smb2_create_reply *rep,

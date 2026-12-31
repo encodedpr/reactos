@@ -2,6 +2,9 @@
 /*
    Copyright (C) 2016 by Ronnie Sahlberg <ronniesahlberg@gmail.com>
 
+   Modified 2026-12-30 to 2026-12-31 by Samuel Serapion for ReactOS:
+   synchronous single-command CREATE and SET_INFO for SMBFS.
+
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU Lesser General Public License as published by
    the Free Software Foundation; either version 2.1 of the License, or
@@ -149,6 +152,93 @@ static int wait_for_reply(struct smb2_context *smb2,
 	}
 
         return 0;
+}
+
+static void sync_cmd_cb(struct smb2_context *smb2, int status,
+                        void *command_data, void *private_data)
+{
+        struct sync_cb_data *data = private_data;
+        struct smb2_create_reply *out = data->ptr;
+        const struct smb2_create_reply *reply = command_data;
+
+        /* Passthrough mode also delivers interim replies on the same PDU. */
+        if (status == SMB2_STATUS_PENDING) {
+                return;
+        }
+        if (!status && out) {
+                if (reply) {
+                        memcpy(out->file_id, reply->file_id, SMB2_FD_SIZE);
+                        out->create_action = reply->create_action;
+                } else {
+                        status = SMB2_STATUS_INVALID_NETWORK_RESPONSE;
+                }
+        }
+        data->status = status;
+        data->is_finished = 1;
+}
+
+static uint32_t sync_cmd(struct smb2_context *smb2, struct smb2_pdu *pdu,
+                         struct sync_cb_data *data)
+{
+        if (!pdu) {
+                return SMB2_STATUS_UNSUCCESSFUL;
+        }
+        pdu->caller_frees_pdu = 1;
+        smb2_queue_pdu(smb2, pdu);
+        if (smb2->queue_rejected || wait_for_reply(smb2, data) < 0) {
+                sync_free_pending_pdu(smb2, pdu);
+                return SMB2_STATUS_UNSUCCESSFUL;
+        }
+        smb2_free_pdu(smb2, pdu);
+        return data->status;
+}
+
+uint32_t smb2_cmd_create_sync(struct smb2_context *smb2,
+                              struct smb2_create_request *req,
+                              struct smb2fh **fh, uint32_t *action)
+{
+        smb2_file_id id = { 0 };
+        struct smb2_create_reply reply;
+        struct sync_cb_data data = { 0, 0, &reply };
+        struct smb2_pdu *pdu;
+        uint32_t status;
+
+        if (!fh) {
+                return SMB2_STATUS_INVALID_PARAMETER;
+        }
+        *fh = NULL;
+        if (!smb2 || !req || !action ||
+            (req->create_context_length && !req->create_context)) {
+                return SMB2_STATUS_INVALID_PARAMETER;
+        }
+        *fh = smb2_fh_from_file_id(smb2, &id);
+        if (!*fh) {
+                return SMB2_STATUS_NO_MEMORY;
+        }
+        pdu = smb2_cmd_create_async(smb2, req, sync_cmd_cb, &data);
+        status = sync_cmd(smb2, pdu, &data);
+        if (status) {
+                free_smb2fh(smb2, *fh);
+                *fh = NULL;
+                return status;
+        }
+        memcpy(*smb2_get_file_id(*fh), reply.file_id, SMB2_FD_SIZE);
+        *action = reply.create_action;
+        return 0;
+}
+
+uint32_t smb2_cmd_set_info_sync(struct smb2_context *smb2,
+                                struct smb2_set_info_request *req)
+{
+        struct sync_cb_data data = { 0 };
+        struct smb2_pdu *pdu;
+
+        if (!smb2 || !req || (!req->input_data &&
+            (!smb2->passthrough || req->buffer_length))) {
+                return SMB2_STATUS_INVALID_PARAMETER;
+        }
+        pdu = smb2_cmd_set_info_async(smb2, req, sync_cmd_cb, &data);
+        return sync_cmd(smb2, pdu, &data);
 }
 
 static void sync_connect_cb(struct smb2_context *smb2, int status,

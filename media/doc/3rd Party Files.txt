@@ -266,6 +266,7 @@ Used Version: 7.0.0 (62a861a043fadb69ee375464efb17e94099f8f76)
 License: LGPL-2.1-or-later
 URL: https://github.com/sahlberg/libsmb2
 Modifications: ReactOS build of the core library for smbclient and smb2_test, with select-based polling
+               Samuel Serapion added synchronous CREATE and SET_INFO for SMBFS in 2026.
 
 Title: win-iconv
 Path: sdk/lib/3rdparty/libwin-iconv
