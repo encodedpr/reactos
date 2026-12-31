@@ -23,6 +23,12 @@
 #ifndef SMB2_MD5_H
 #define SMB2_MD5_H
 
+/* Advapi32 exports MD5 functions with an incompatible context layout. */
+#define MD5Init      smb2_md5_init
+#define MD5Update    smb2_md5_update
+#define MD5Final     smb2_md5_final
+#define MD5Transform smb2_md5_transform
+
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #endif
