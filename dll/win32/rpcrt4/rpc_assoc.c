@@ -527,10 +527,19 @@ RPC_STATUS RpcServerAssoc_UpdateContextHandle(RpcAssoc *assoc,
     EnterCriticalSection(&assoc->cs);
     if (UuidIsNil(&context_handle->uuid, &status))
     {
+        UUID uuid;
+
+        /* The server releases the call reference even if marshalling fails. */
+        context_handle->rundown_routine = rundown_routine;
+        status = UuidCreate(&uuid);
+        if (status != RPC_S_OK && status != RPC_S_UUID_LOCAL_ONLY)
+        {
+            LeaveCriticalSection(&assoc->cs);
+            return status;
+        }
+        context_handle->uuid = uuid;
         /* add a ref for the data being valid */
         context_handle->refs++;
-        UuidCreate(&context_handle->uuid);
-        context_handle->rundown_routine = rundown_routine;
         TRACE("allocated uuid %s for context handle %p\n",
               debugstr_guid(&context_handle->uuid), context_handle);
     }
