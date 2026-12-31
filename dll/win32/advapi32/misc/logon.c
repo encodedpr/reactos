@@ -132,9 +132,10 @@ CreateDefaultProcessSecurityCommon(
 {
     NTSTATUS Status;
     BOOL Success;
-    PACL Dacl;
+    DWORD Error;
+    PACL Dacl = NULL;
     PTOKEN_OWNER OwnerOfToken;
-    PTOKEN_PRIMARY_GROUP PrimaryGroupOfToken;
+    PTOKEN_PRIMARY_GROUP PrimaryGroupOfToken = NULL;
     SECURITY_DESCRIPTOR AbsoluteSd;
     ULONG DaclSize, TokenOwnerSize, PrimaryGroupSize, RelativeSDSize = 0;
     PSID OwnerSid = NULL, SystemSid = NULL, PrimaryGroupSid = NULL;
@@ -155,6 +156,7 @@ CreateDefaultProcessSecurityCommon(
     if (Status != STATUS_BUFFER_TOO_SMALL)
     {
         ERR("CreateDefaultProcessSecurityCommon(): Unexpected status code returned, must be STATUS_BUFFER_TOO_SMALL (Status 0x%08lx)\n", Status);
+        SetLastError(NT_SUCCESS(Status) ? ERROR_INVALID_DATA : RtlNtStatusToDosError(Status));
         return FALSE;
     }
 
@@ -165,6 +167,7 @@ CreateDefaultProcessSecurityCommon(
     if (OwnerOfToken == NULL)
     {
         ERR("CreateDefaultProcessSecurityCommon(): Failed to allocate buffer for token owner\n");
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
 
@@ -177,6 +180,7 @@ CreateDefaultProcessSecurityCommon(
     if (!NT_SUCCESS(Status))
     {
         ERR("CreateDefaultProcessSecurityCommon(): Failed to query the token owner (Status 0x%08lx)\n", Status);
+        SetLastError(RtlNtStatusToDosError(Status));
         Success = FALSE;
         goto Quit;
     }
@@ -190,6 +194,7 @@ CreateDefaultProcessSecurityCommon(
     if (Status != STATUS_BUFFER_TOO_SMALL)
     {
         ERR("CreateDefaultProcessSecurityCommon(): Unexpected status code returned, must be STATUS_BUFFER_TOO_SMALL (Status 0x%08lx)\n", Status);
+        SetLastError(NT_SUCCESS(Status) ? ERROR_INVALID_DATA : RtlNtStatusToDosError(Status));
         Success = FALSE;
         goto Quit;
     }
@@ -201,6 +206,7 @@ CreateDefaultProcessSecurityCommon(
     if (PrimaryGroupOfToken == NULL)
     {
         ERR("CreateDefaultProcessSecurityCommon(): Failed to allocate buffer for primary group token\n");
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         Success = FALSE;
         goto Quit;
     }
@@ -214,6 +220,7 @@ CreateDefaultProcessSecurityCommon(
     if (!NT_SUCCESS(Status))
     {
         ERR("CreateDefaultProcessSecurityCommon(): Failed to query the token owner (Status 0x%08lx)\n", Status);
+        SetLastError(RtlNtStatusToDosError(Status));
         Success = FALSE;
         goto Quit;
     }
@@ -246,6 +253,7 @@ CreateDefaultProcessSecurityCommon(
     if (Dacl == NULL)
     {
         ERR("CreateDefaultProcessSecurityCommon(): Failed to allocate buffer for DACL\n");
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         Success = FALSE;
         goto Quit;
     }
@@ -333,6 +341,7 @@ CreateDefaultProcessSecurityCommon(
     if (RelativeSD == NULL)
     {
         ERR("CreateDefaultProcessSecurityCommon(): Failed to allocate relative SD\n");
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         Success = FALSE;
         goto Quit;
     }
@@ -341,7 +350,6 @@ CreateDefaultProcessSecurityCommon(
     if (!MakeSelfRelativeSD(&AbsoluteSd, RelativeSD, &RelativeSDSize))
     {
         ERR("CreateDefaultProcessSecurityCommon(): Failed to allocate relative SD (error %lu)\n", GetLastError());
-        RtlFreeHeap(RtlGetProcessHeap(), 0, RelativeSD);
         Success = FALSE;
         goto Quit;
     }
@@ -351,6 +359,10 @@ CreateDefaultProcessSecurityCommon(
     Success = TRUE;
 
 Quit:
+    Error = GetLastError();
+    if (!Success && RelativeSD)
+        RtlFreeHeap(RtlGetProcessHeap(), 0, RelativeSD);
+
     /* Free all the stuff we have allocated */
     if (OwnerOfToken != NULL)
         RtlFreeHeap(RtlGetProcessHeap(), 0, OwnerOfToken);
@@ -364,6 +376,8 @@ Quit:
     if (Dacl != NULL)
         RtlFreeHeap(RtlGetProcessHeap(), 0, Dacl);
 
+    if (!Success)
+        SetLastError(Error);
     return Success;
 }
 
@@ -645,6 +659,7 @@ CreateProcessAsUserCommon(
 {
     NTSTATUS Status = STATUS_SUCCESS, StatusOnExit;
     BOOL Success;
+    DWORD Error;
     TOKEN_TYPE Type;
     ULONG ReturnLength;
     OBJECT_ATTRIBUTES ObjectAttributes;
@@ -722,6 +737,7 @@ CreateProcessAsUserCommon(
          * Create a security descriptor that will be common for the
          * newly created process on behalf of the context user.
          */
+        Status = STATUS_SUCCESS;
         if (!CreateDefaultProcessSecurityCommon(hToken, &DefaultSd))
         {
             ERR("Failed to create common security descriptor for the token for new process\n");
@@ -867,18 +883,11 @@ CreateProcessAsUserCommon(
 
         /* Close the duplicated token */
         NtClose(hTokenDup);
-        Success = TRUE;
     }
-
-    /*
-     * If the caller did not supply a token then just declare
-     * ourselves as job done. The newly created process will use
-     * the default security context at this point anyway.
-     */
-    TRACE("No token supplied, the process will use default security context\n");
     Success = TRUE;
 
 Quit:
+    Error = NT_SUCCESS(Status) ? GetLastError() : RtlNtStatusToDosError(Status);
     /*
      * If we successfully opened the thread token before
      * and stopped the impersonation then we have to assign
@@ -901,29 +910,31 @@ Quit:
          * with the original status code that could have been
          * returned by someone else above in this function code.
          */
-        ASSERT(NT_SUCCESS(StatusOnExit));
-
-        /* De-reference it */
+        if (!NT_SUCCESS(StatusOnExit))
+        {
+            Success = FALSE;
+            Error = RtlNtStatusToDosError(StatusOnExit);
+        }
         NtClose(OriginalImpersonationToken);
     }
 
-    /* Terminate the process and set the last error status */
-    if (!NT_SUCCESS(Status))
-    {
-        TerminateProcess(lpProcessInformation->hProcess, Status);
-        SetLastError(RtlNtStatusToDosError(Status));
-    }
-
-    /* Resume the main thread */
-    if (!(dwCreationFlags & CREATE_SUSPENDED))
-    {
-        ResumeThread(lpProcessInformation->hThread);
-    }
-
-    /* Free the security descriptor from memory */
-    if (DefaultSd != NULL)
-    {
+    if (DefaultSd)
         RtlFreeHeap(RtlGetProcessHeap(), 0, DefaultSd);
+
+    /* A Win32 helper can fail even when the last NT call succeeded. */
+    if (Success && !(dwCreationFlags & CREATE_SUSPENDED) &&
+        ResumeThread(lpProcessInformation->hThread) == (DWORD)-1)
+    {
+        Success = FALSE;
+        Error = GetLastError();
+    }
+    if (!Success)
+    {
+        TerminateProcess(lpProcessInformation->hProcess, ERROR_PROCESS_ABORTED);
+        CloseHandle(lpProcessInformation->hThread);
+        CloseHandle(lpProcessInformation->hProcess);
+        ZeroMemory(lpProcessInformation, sizeof(*lpProcessInformation));
+        SetLastError(Error ? Error : ERROR_ACCESS_DENIED);
     }
 
     return Success;
