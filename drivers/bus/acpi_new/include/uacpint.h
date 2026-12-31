@@ -226,6 +226,7 @@ typedef struct _UACPINT_PDO
     LIST_ENTRY              Link;
     uacpi_namespace_node   *Node;
     uacpi_namespace_node   *ScopeNode;
+    uacpi_namespace_node   *EjectTarget;
     BOOLEAN                 Present;
     BOOLEAN                 Reported;
     BOOLEAN                 Started;
@@ -663,6 +664,24 @@ NTAPI
 UacpiNtPdoDependenciesMet(
     _In_ PUACPINT_FDO Fdo,
     _In_ PUACPINT_PDO Pdo);
+
+BOOLEAN
+NTAPI
+UacpiNtNodeHasMethod(
+    _In_opt_ uacpi_namespace_node *Node,
+    _In_z_ const char *Name);
+
+VOID
+NTAPI
+UacpiNtSetPresent(
+    _Inout_ PUACPINT_PDO Pdo,
+    _In_ BOOLEAN Present);
+
+VOID
+NTAPI
+UacpiNtInvalidateBus(
+    _In_ PUACPINT_FDO Fdo,
+    _In_ uacpi_namespace_node *Scope);
 
 VOID
 NTAPI

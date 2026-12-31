@@ -197,6 +197,8 @@ NTAPI
 UacpiNtPdoReadDependencies(
     _Inout_ PUACPINT_PDO Pdo)
 {
+    uacpi_object *Ejd = NULL;
+    uacpi_bool IsDevice;
     ULONG Index;
 
     PAGED_CODE();
@@ -204,6 +206,17 @@ UacpiNtPdoReadDependencies(
     Pdo->DependCount = 0;
     if (!Pdo->Node)
         return;
+
+    /* Resolve _EJD before taking ChildLock for EjectionRelations. */
+    if (uacpi_likely_success(uacpi_eval(Pdo->Node, "_EJD", NULL, &Ejd)) && Ejd)
+    {
+        Pdo->EjectTarget = UacpiNtResolvePackageName(Pdo->Node, Ejd);
+        if (!Pdo->EjectTarget || Pdo->EjectTarget == Pdo->Node ||
+            uacpi_unlikely_error(uacpi_namespace_node_is(Pdo->EjectTarget, UACPI_OBJECT_DEVICE, &IsDevice)) ||
+            !IsDevice)
+            Pdo->EjectTarget = NULL;
+        uacpi_object_unref(Ejd);
+    }
 
     UacpiNtPdoAddDepList(Pdo, Pdo->Node);
 
@@ -285,6 +298,61 @@ UacpiNtPdoDependenciesMet(
     return TRUE;
 }
 
+/* Called with ChildLock held. A filtered scope reports children through its foreign PDO. */
+static
+PDEVICE_OBJECT
+NTAPI
+UacpiNtBusForScope(
+    _In_ PUACPINT_FDO Fdo,
+    _In_ uacpi_namespace_node *Scope)
+{
+    PLIST_ENTRY Entry;
+    PUACPINT_PDO Parent;
+    PUACPINT_FLT Filter;
+
+    if (UacpiNtIsRootScope(Scope) || Scope == uacpi_namespace_root())
+        return Fdo->PhysicalDeviceObject;
+
+    for (Entry = Fdo->ChildList.Flink; Entry != &Fdo->ChildList; Entry = Entry->Flink)
+    {
+        Parent = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
+        if (Parent->Node == Scope && Parent->Present && Parent->Reported && Parent->StackStarted)
+            return Parent->Shared.Self;
+    }
+
+    for (Entry = Fdo->FilterList.Flink; Entry != &Fdo->FilterList; Entry = Entry->Flink)
+    {
+        Filter = CONTAINING_RECORD(Entry, UACPINT_FLT, Link);
+        if (Filter->Node == Scope && Filter->StackStarted)
+            return Filter->ForeignPdo;
+    }
+
+    return NULL;
+}
+
+VOID
+NTAPI
+UacpiNtInvalidateBus(
+    _In_ PUACPINT_FDO Fdo,
+    _In_ uacpi_namespace_node *Scope)
+{
+    PDEVICE_OBJECT Bus = NULL;
+
+    /* An unreported PDO has no devnode. Ask the nearest live bus instead. */
+    ExAcquireFastMutex(&Fdo->ChildLock);
+    for (; Scope && !Bus; Scope = uacpi_namespace_node_parent(Scope))
+        Bus = UacpiNtBusForScope(Fdo, Scope);
+    if (Bus)
+        ObReferenceObject(Bus);
+    ExReleaseFastMutex(&Fdo->ChildLock);
+
+    if (Bus)
+    {
+        IoInvalidateDeviceRelations(Bus, BusRelations);
+        ObDereferenceObject(Bus);
+    }
+}
+
 /**
  * @brief Asks PnP to enumerate again every bus that holds a device back, now that one more provider started.
  */
@@ -295,9 +363,8 @@ UacpiNtReleaseDependents(
 {
     PDEVICE_OBJECT Buses[UACPINT_MAX_DEPENDS];
     PDEVICE_OBJECT Bus;
-    PUACPINT_PDO Pdo, Parent;
-    PUACPINT_FLT Filter;
-    PLIST_ENTRY Entry, Inner;
+    PUACPINT_PDO Pdo;
+    PLIST_ENTRY Entry;
     ULONG Count = 0, Index;
 
     ExAcquireFastMutex(&Fdo->ChildLock);
@@ -308,32 +375,7 @@ UacpiNtReleaseDependents(
         if (!Pdo->HeldBack)
             continue;
 
-        Bus = NULL;
-        if (UacpiNtIsRootScope(Pdo->ScopeNode))
-        {
-            Bus = Fdo->PhysicalDeviceObject;
-        }
-        else
-        {
-            for (Inner = Fdo->ChildList.Flink; Inner != &Fdo->ChildList; Inner = Inner->Flink)
-            {
-                Parent = CONTAINING_RECORD(Inner, UACPINT_PDO, Link);
-                if (Parent->Node == Pdo->ScopeNode)
-                {
-                    Bus = Parent->Shared.Self;
-                    break;
-                }
-            }
-
-            /* A child of a PCI device is enumerated through the filter over its PDO */
-            for (Inner = Fdo->FilterList.Flink; !Bus && Inner != &Fdo->FilterList; Inner = Inner->Flink)
-            {
-                Filter = CONTAINING_RECORD(Inner, UACPINT_FLT, Link);
-                if (Filter->Node == Pdo->ScopeNode)
-                    Bus = Filter->ForeignPdo;
-            }
-        }
-
+        Bus = UacpiNtBusForScope(Fdo, Pdo->ScopeNode);
         for (Index = 0; Bus && Index < Count; Index++)
         {
             if (Buses[Index] == Bus)

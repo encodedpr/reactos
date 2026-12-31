@@ -198,25 +198,27 @@ UacpiNtRouteNotify(
     _In_ uacpi_namespace_node *Node,
     _In_ ULONG Value)
 {
+    PUACPINT_FDO Fdo = GlobalAcpiFdo;
     PUACPINT_FLT Filter;
     PUACPINT_PDO Pdo;
 
+    if (!Fdo)
+        return;
+
     /* Completion can rearm or remove the device after the child lock is dropped. */
-    Pdo = UacpiNtLookupPdoByNode(GlobalAcpiFdo, Node, TRUE);
+    Pdo = UacpiNtLookupPdoByNode(Fdo, Node, TRUE);
     if (!Pdo)
     {
-        /* Not an ACPI PDO, it may be a filtered foreign PDO */
-        Filter = UacpiNtFindFilterByNode(GlobalAcpiFdo, Node, TRUE);
-        if (!Filter)
-            return;
-
-        if (Value == 2)
-            UacpiNtWakeComplete(&Filter->Wake);
-
-        if (Filter->NotifyRoutine)
-            Filter->NotifyRoutine(Filter->NotifyContext, Value);
-        ObDereferenceObject(Filter->Shared.Self);
-        return;
+        Filter = UacpiNtFindFilterByNode(Fdo, Node, TRUE);
+        if (Filter)
+        {
+            if (Value == 2)
+                UacpiNtWakeComplete(&Filter->Wake);
+            if (Filter->NotifyRoutine)
+                Filter->NotifyRoutine(Filter->NotifyContext, Value);
+            ObDereferenceObject(Filter->Shared.Self);
+        }
+        goto Rescan;
     }
 
     /* Notify can arrive during _PSW. Only inspect the IRP under the wake mutex. */
@@ -233,7 +235,16 @@ UacpiNtRouteNotify(
 
     if (Pdo->NotifyRoutine)
         Pdo->NotifyRoutine(Pdo->NotifyContext, Value);
+    /* Defer eject until PnP can remove the stack outside this notification. */
+    if (Value == 3 && Pdo->Present && Pdo->Reported && Pdo->StackStarted &&
+        UacpiNtNodeHasMethod(Node, "_EJ0"))
+        IoRequestDeviceEject(Pdo->Shared.Self);
     ObDereferenceObject(Pdo->Shared.Self);
+
+Rescan:
+    /* A Device Check may name a device with no PDO yet. */
+    if (Value == 0 || Value == 1)
+        UacpiNtInvalidateBus(Fdo, Value == 0 ? Node : uacpi_namespace_node_parent(Node));
 }
 
 /* uacpi_finish_handling_gpe takes a mutex, so the re-enable runs here */

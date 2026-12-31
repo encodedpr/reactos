@@ -209,6 +209,18 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
             Method (KMST, 0) { Return (ARMD) }
+
+            // A transitive eject dependent enumerated by another bus.
+            Device (KMB5)
+            {
+                Name (_HID, "PNP0C0E")
+                Name (_UID, "KMGPE5")
+                Name (_EJD, "\\_SB.KMB8")
+                Name (_PRW, Package () { Package () { \_SB.FAL1, 4 }, 3 })
+                Name (ARMD, Zero)
+                Method (_PSW, 1) { Store (Arg0, ARMD) }
+                Method (KMST, 0) { Return (ARMD) }
+            }
         }
 
         // Dedicated interrupt
@@ -227,22 +239,13 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Method (KMST, 0) { Return (ARMD) }
         }
 
-        // Second resource-less device
-        Device (KMB5)
-        {
-            Name (_HID, "PNP0C0E")
-            Name (_UID, "KMGPE5")
-            Name (_PRW, Package () { Package () { \_SB.FAL1, 4 }, 3 })
-            Name (ARMD, Zero)
-            Method (_PSW, 1) { Store (Arg0, ARMD) }
-            Method (KMST, 0) { Return (ARMD) }
-        }
-
         // Invalid block reference
         Device (KMB6)
         {
             Name (_HID, "PNP0C0E")
             Name (_UID, "KMGPE6")
+            Name (PRES, 0x0F)
+            Method (_STA, 0) { Return (PRES) }
             Name (_PRW, Package () { Package () { One, 3 }, 3 })
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
@@ -254,6 +257,24 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
         {
             Name (_HID, "PNP0C0E")
             Name (_UID, "KMGPE7")
+            Name (PRES, 0x0F)
+            Name (LKST, One)
+            Name (ATMP, Zero)
+            Name (PSTA, Zero)
+            Method (_PS3, 0) { Store (3, PSTA) }
+            Method (_PS0, 0) { Store (Zero, PSTA) }
+            Name (_RMV, One)
+            Method (_STA, 0) { Return (PRES) }
+            Method (_LCK, 1) { Store (Arg0, LKST) }
+            Method (_EJ0, 1)
+            {
+                // Simulate a latch that refuses the first request.
+                Increment (ATMP)
+                If (LAnd (LGreater (ATMP, One), LAnd (LEqual (Arg0, One), LEqual (LKST, Zero))))
+                {
+                    Store (Zero, PRES)
+                }
+            }
             Name (_PRW, Package () { Package () { \_SB.GPEB }, 3 })
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
@@ -277,6 +298,7 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
         {
             Name (_HID, "PNP0C0E")
             Name (_UID, "KMGPE8")
+            Name (_EJD, "\\_SB.KMB7")
             Name (_PRW, Package () { Package () { \_SB.FAL0, 254 }, 3 })
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
@@ -292,6 +314,37 @@ DefinitionBlock ("", "SSDT", 2, "REACT ", "KMGPE   ", 1)
             Name (ARMD, Zero)
             Method (_PSW, 1) { Store (Arg0, ARMD) }
             Method (KMST, 0) { Return (ARMD) }
+            Method (KMAT, 0) { Return (\_SB.KMB7.ATMP) }
+            Method (KMLK, 0) { Return (\_SB.KMB7.LKST) }
+            Method (KMP0, 0) { Return (\_SB.KMB7.PSTA) }
+            Method (KMIN, 0)
+            {
+                Store (0x0F, \_SB.KMB6.PRES)
+                Notify (\_SB.KMB6, One)
+                Return (One)
+            }
+            Method (KMRP, 0)
+            {
+                Store (0x0F, \_SB.KMB7.PRES)
+                Notify (\_SB.KMB7, One)
+                Return (One)
+            }
+            Method (KMHP, 0)
+            {
+                Store (Zero, \_SB.KMB7.PRES)
+                Notify (\_SB.KMB7, One)
+                Return (One)
+            }
+            Method (KMEJ, 0) { Notify (\_SB.KMB7, 3) Return (One) }
+            Method (KMON, 0) { Return (\_SB.KMB7._STA ()) }
+            // KMI4 has no devnode on S3 systems because MISS never starts.
+            Method (KMHB, 0) { Notify (\_SB.KMI4, Zero) Return (One) }
+            Method (KMHR, 0)
+            {
+                Store (Zero, \_SB.KMB6.PRES)
+                Notify (\_SB.KMB6, One)
+                Return (One)
+            }
             // Read the platform namespace independently of the driver's reported map.
             Method (KMSS, 0)
             {

@@ -1946,6 +1946,11 @@ IopQueryRemoveDevice(IN PDEVICE_OBJECT DeviceObject)
 }
 
 static
+VOID
+PiReleaseEjectedSubtree(
+    _In_ PDEVICE_NODE Root);
+
+static
 NTSTATUS
 IopQueryRemoveChildDevices(PDEVICE_NODE ParentDeviceNode, BOOLEAN Force)
 {
@@ -1954,12 +1959,27 @@ IopQueryRemoveChildDevices(PDEVICE_NODE ParentDeviceNode, BOOLEAN Force)
 
     for (Child = PiReferenceNextChild(ParentDeviceNode, NULL); Child; Child = Next)
     {
+        /* A missing bus cannot report its descendants absent. Mark them
+         * gone too so a later bus scan can restart retained child PDOs. */
+        BOOLEAN Gone = Force && (ParentDeviceNode->Flags & DNF_DEVICE_GONE);
+
         if (Child->State != DeviceNodeRemoved)
         {
+            if (Gone)
+            {
+                Child->Flags &= ~DNF_ENUMERATED;
+                Child->Flags |= DNF_DEVICE_GONE;
+            }
             PiSetDevNodeState(Child, DeviceNodeAwaitingQueuedRemoval);
             Status = IopPrepareDeviceForRemoval(Child->PhysicalDeviceObject, Force);
             if (!NT_SUCCESS(Status))
                 break;
+            if (Gone)
+                IopSendSurpriseRemoval(Child->PhysicalDeviceObject);
+        }
+        else if (Gone && (Child->Flags & DNF_LOCKED_FOR_EJECT))
+        {
+            PiReleaseEjectedSubtree(Child);
         }
         Next = PiReferenceNextChild(ParentDeviceNode, Child);
         ObDereferenceObject(Child->PhysicalDeviceObject);

@@ -124,7 +124,7 @@ UacpiNtPdoQueryCapabilities(
     PIO_STACK_LOCATION IoStack = IoGetCurrentIrpStackLocation(Irp);
     PDEVICE_CAPABILITIES Capabilities = IoStack->Parameters.DeviceCapabilities.Capabilities;
     uacpi_u32 Sta;
-    uacpi_u64 Sun;
+    uacpi_u64 Sun, Removable;
 
     if (!Capabilities || Capabilities->Version < 1)
         return STATUS_UNSUCCESSFUL;
@@ -133,6 +133,8 @@ UacpiNtPdoQueryCapabilities(
     Capabilities->RawDeviceOK = UacpiNtPdoIsRawDevice(Pdo);
     Capabilities->SurpriseRemovalOK = FALSE;
     Capabilities->Removable = FALSE;
+    Capabilities->EjectSupported = FALSE;
+    Capabilities->LockSupported = FALSE;
     Capabilities->UniqueID = FALSE;
 
     UacpiNtPowerBuildStateMap(Pdo, Capabilities);
@@ -142,6 +144,12 @@ UacpiNtPdoQueryCapabilities(
 
     if (!Pdo->Node)
         return STATUS_SUCCESS;
+
+    Capabilities->EjectSupported = UacpiNtNodeHasMethod(Pdo->Node, "_EJ0");
+    Capabilities->LockSupported = UacpiNtNodeHasMethod(Pdo->Node, "_LCK");
+    Capabilities->Removable = Capabilities->EjectSupported;
+    if (uacpi_likely_success(uacpi_eval_simple_integer(Pdo->Node, "_RMV", &Removable)))
+        Capabilities->Removable = (Removable != 0);
 
     if (uacpi_likely_success(uacpi_eval_simple_integer(Pdo->Node, "_SUN", &Sun)))
         Capabilities->UINumber = (ULONG)Sun;
@@ -322,9 +330,23 @@ UacpiNtPdoBusInformation(VOID)
     return BusInformation;
 }
 
-/* Runs a one argument control method such as _EJ0 or _LCK */
+/* Evaluating a named integer can succeed without executing any firmware. */
+BOOLEAN
+NTAPI
+UacpiNtNodeHasMethod(
+    _In_opt_ uacpi_namespace_node *Node,
+    _In_z_ const char *Name)
+{
+    uacpi_namespace_node *Child;
+    uacpi_bool IsMethod;
+
+    return Node && uacpi_likely_success(uacpi_namespace_node_find(Node, Name, &Child)) &&
+           uacpi_likely_success(uacpi_namespace_node_is(Child, UACPI_OBJECT_METHOD, &IsMethod)) &&
+           IsMethod;
+}
+
 static
-VOID
+NTSTATUS
 NTAPI
 UacpiNtPdoEvalWithInteger(
     _In_ PUACPINT_PDO Pdo,
@@ -333,18 +355,60 @@ UacpiNtPdoEvalWithInteger(
 {
     uacpi_object_array Arguments;
     uacpi_object *Argument;
+    uacpi_status Status;
 
-    if (!Pdo->Node)
-        return;
+    if (!UacpiNtNodeHasMethod(Pdo->Node, Method))
+        return STATUS_NOT_SUPPORTED;
 
     Argument = uacpi_object_create_integer(Value);
     if (!Argument)
-        return;
+        return STATUS_INSUFFICIENT_RESOURCES;
 
     Arguments.objects = &Argument;
     Arguments.count = 1;
-    uacpi_eval(Pdo->Node, Method, &Arguments, NULL);
+    Status = uacpi_eval(Pdo->Node, Method, &Arguments, NULL);
     uacpi_object_unref(Argument);
+    return uacpi_likely_success(Status) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+static
+NTSTATUS
+NTAPI
+UacpiNtPdoEject(
+    _Inout_ PUACPINT_PDO Pdo)
+{
+    NTSTATUS Status;
+    uacpi_u32 Sta;
+    BOOLEAN Unlock;
+
+    if (!UacpiNtNodeHasMethod(Pdo->Node, "_EJ0"))
+        return STATUS_NOT_SUPPORTED;
+
+    Unlock = UacpiNtNodeHasChild(Pdo->Node, "_LCK");
+    if (Unlock)
+    {
+        Status = UacpiNtPdoEvalWithInteger(Pdo, "_LCK", 0);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    Status = UacpiNtPdoEvalWithInteger(Pdo, "_EJ0", 1);
+    if (NT_SUCCESS(Status) && UacpiNtNodeHasChild(Pdo->Node, "_STA") &&
+        (uacpi_unlikely_error(uacpi_eval_sta(Pdo->Node, &Sta)) || (Sta & UACPINT_STA_PRESENT)))
+    {
+        Status = STATUS_UNSUCCESSFUL;
+    }
+    if (!NT_SUCCESS(Status))
+    {
+        /* PnP will restart the retained stack after a refused eject. */
+        if (Unlock)
+            UacpiNtPdoEvalWithInteger(Pdo, "_LCK", 1);
+        return Status;
+    }
+
+    UacpiNtSetPresent(Pdo, FALSE);
+    UacpiNtInvalidateBus(Pdo->Parent, Pdo->ScopeNode);
+    return STATUS_SUCCESS;
 }
 
 /* The PDO is the bottom of the stack, every IRP is completed here */
@@ -361,6 +425,13 @@ UacpiNtPdoPnp(
     switch (IoStack->MinorFunction)
     {
         case IRP_MN_START_DEVICE:
+            /* REMOVE may have powered down this retained PDO before _EJ0 failed. */
+            if (!Pdo->DStateKnown && Pdo->CurrentDState == PowerDeviceD3)
+            {
+                Status = UacpiNtPowerSetDeviceState(Pdo, PowerDeviceD0);
+                if (!NT_SUCCESS(Status))
+                    break;
+            }
             UacpiNtWakeStart(&Pdo->Wake);
             Pdo->Started = TRUE;
             UacpiNtDriversStartDevice(Pdo);
@@ -386,19 +457,25 @@ UacpiNtPdoPnp(
             break;
 
         case IRP_MN_SURPRISE_REMOVAL:
-            UacpiNtGpioRegionDeviceState(Pdo->Node, FALSE);
-            Pdo->StackStarted = FALSE;
-            UacpiNtWakeTeardown(&Pdo->Wake);
-            UacpiNtDriversRemoveDevice(Pdo);
-            Status = STATUS_SUCCESS;
-            break;
-
         case IRP_MN_REMOVE_DEVICE:
             UacpiNtGpioRegionDeviceState(Pdo->Node, FALSE);
             Pdo->StackStarted = FALSE;
             UacpiNtWakeTeardown(&Pdo->Wake);
             UacpiNtDriversRemoveDevice(Pdo);
-            UacpiNtResArbiterTeardown(Pdo);
+            if (IoStack->MinorFunction == IRP_MN_REMOVE_DEVICE && Pdo->Started && Pdo->Present &&
+                (Pdo->EjectTarget || UacpiNtNodeHasMethod(Pdo->Node, "_EJ0")) &&
+                (!Pdo->DStateKnown || Pdo->CurrentDState != PowerDeviceD3))
+            {
+                UacpiNtPowerSetDeviceState(Pdo, PowerDeviceD3);
+            }
+            UacpiNtPowerResReleaseDelta(Pdo, Pdo->HeldResources, 0);
+            Pdo->DStateKnown = FALSE;
+            Pdo->Started = FALSE;
+            if (IoStack->MinorFunction == IRP_MN_REMOVE_DEVICE)
+            {
+                Pdo->Reported = FALSE;
+                UacpiNtResArbiterTeardown(Pdo);
+            }
             Status = STATUS_SUCCESS;
             break;
 
@@ -415,6 +492,8 @@ UacpiNtPdoPnp(
                 Status = UacpiNtPdoTargetRelation(Pdo, Irp);
             else if (IoStack->Parameters.QueryDeviceRelations.Type == BusRelations)
                 Status = UacpiNtPdoBusRelations(Pdo, Irp);
+            else if (Pdo->Node && IoStack->Parameters.QueryDeviceRelations.Type == EjectionRelations)
+                Status = UacpiNtMergeChildRelations(Pdo->Parent, Pdo->Node, Irp);
             break;
 
         case IRP_MN_QUERY_RESOURCES:
@@ -475,13 +554,13 @@ UacpiNtPdoPnp(
             break;
 
         case IRP_MN_EJECT:
-            UacpiNtPdoEvalWithInteger(Pdo, "_EJ0", 1);
-            Status = STATUS_SUCCESS;
+            Status = UacpiNtPdoEject(Pdo);
+            if (NT_SUCCESS(Status))
+                Irp->IoStatus.Information = 0;
             break;
 
         case IRP_MN_SET_LOCK:
-            UacpiNtPdoEvalWithInteger(Pdo, "_LCK", IoStack->Parameters.SetLock.Lock ? 1 : 0);
-            Status = STATUS_SUCCESS;
+            Status = UacpiNtPdoEvalWithInteger(Pdo, "_LCK", IoStack->Parameters.SetLock.Lock);
             break;
 
         default:

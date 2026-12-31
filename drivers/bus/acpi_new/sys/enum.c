@@ -3,6 +3,7 @@
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Namespace enumeration into PDOs and device IDs
  * COPYRIGHT:   Copyright 2026 Justin Miller <justin.miller@reactos.org>
+ *              Copyright 2026 Samuel Serapion
  */
 
 #include <uacpint.h>
@@ -309,7 +310,10 @@ UacpiNtGetOrCreatePdo(
     Pdo = UacpiNtFindPdoByNode(Fdo, Node);
     if (Pdo)
     {
-        Pdo->Present = TRUE;
+        /* A successful _EJ0 is authoritative when firmware supplies no presence test. */
+        if (!Pdo->Present && !UacpiNtNodeHasChild(Node, "_STA"))
+            return NULL;
+        UacpiNtSetPresent(Pdo, TRUE);
         return Pdo;
     }
 
@@ -406,6 +410,7 @@ UacpiNtBuildChildPdosForNode(
     uacpi_namespace_node *Child = NULL;
     uacpi_object_type Type;
     PUACPINT_PDO Stale;
+    uacpi_u32 Sta;
     CHAR Hid[16];
 
     if (!Parent)
@@ -427,11 +432,14 @@ UacpiNtBuildChildPdosForNode(
             continue;
         }
 
-        if (!UacpiNtNodeIsPresent(Child))
+        /* An AML error is not evidence that a previously reported device left. */
+        if (uacpi_unlikely_error(uacpi_eval_sta(Child, &Sta)))
+            continue;
+        if (!(Sta & UACPINT_STA_PRESENT))
         {
             Stale = UacpiNtFindPdoByNode(Fdo, Child);
             if (Stale)
-                Stale->Present = FALSE;
+                UacpiNtSetPresent(Stale, FALSE);
             continue;
         }
 
@@ -497,17 +505,96 @@ UacpiNtBuildRootPdos(
         UacpiNtBuildChildPdosForNode(Fdo, uacpi_namespace_get_predefined(UacpiNtRootScopes[Index]));
 }
 
+/* Follow _EJD under ChildLock. Advance the budget once per hop so malformed
+ * firmware cannot loop forever. A NULL target asks about any absent device. */
+static
+BOOLEAN
+NTAPI
+UacpiNtDependsOnEjectTarget(
+    _In_ PUACPINT_PDO Pdo,
+    _In_opt_ PUACPINT_PDO Target)
+{
+    PLIST_ENTRY Head = &Pdo->Parent->ChildList;
+    PLIST_ENTRY Entry, Budget;
+    PUACPINT_PDO Next;
+
+    for (Budget = Head->Flink; Pdo->EjectTarget && Budget != Head; Budget = Budget->Flink)
+    {
+        for (Entry = Head->Flink; Entry != Head; Entry = Entry->Flink)
+        {
+            Next = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
+            if (Next->Node == Pdo->EjectTarget)
+                break;
+        }
+        if (Entry == Head)
+            break;
+        if (Target ? Next == Target : !Next->Present)
+            return TRUE;
+        Pdo = Next;
+    }
+    return FALSE;
+}
+
+VOID
+NTAPI
+UacpiNtSetPresent(
+    _Inout_ PUACPINT_PDO Pdo,
+    _In_ BOOLEAN Present)
+{
+    PUACPINT_FDO Fdo = Pdo->Parent;
+    PLIST_ENTRY Entry;
+    PUACPINT_PDO Other;
+
+    ExAcquireFastMutex(&Fdo->ChildLock);
+    if (Pdo->Present != Present)
+    {
+        Pdo->Present = Present;
+        /* A sibling on another bus needs its own omission and replug scans. */
+        for (Entry = Fdo->ChildList.Flink; Entry != &Fdo->ChildList; Entry = Entry->Flink)
+        {
+            Other = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
+            if (Other->ScopeNode == Pdo->ScopeNode || !UacpiNtDependsOnEjectTarget(Other, Pdo))
+                continue;
+
+            ObReferenceObject(Other->Shared.Self);
+            ExReleaseFastMutex(&Fdo->ChildLock);
+            UacpiNtInvalidateBus(Fdo, Other->ScopeNode);
+            ExAcquireFastMutex(&Fdo->ChildLock);
+            ObDereferenceObject(Other->Shared.Self);
+        }
+    }
+    ExReleaseFastMutex(&Fdo->ChildLock);
+}
+
 static
 BOOLEAN
 NTAPI
 UacpiNtPdoBelongsTo(
     _In_ PUACPINT_PDO Pdo,
-    _In_opt_ uacpi_namespace_node *Parent)
+    _In_opt_ uacpi_namespace_node *Parent,
+    _In_ BOOLEAN Ejection)
 {
+    uacpi_namespace_node *Scope;
+
     if (!Pdo->Present)
         return FALSE;
 
-    return Parent ? (Pdo->ScopeNode == Parent) : UacpiNtIsRootScope(Pdo->ScopeNode);
+    if (Ejection)
+    {
+        /* _EJD names the target on the dependent. PnP already visits children. */
+        if (!Pdo->Reported || Pdo->EjectTarget != Parent)
+            return FALSE;
+        for (Scope = Pdo->ScopeNode; Scope; Scope = uacpi_namespace_node_parent(Scope))
+        {
+            if (Scope == Parent)
+                return FALSE;
+        }
+        return TRUE;
+    }
+
+    if (Parent ? Pdo->ScopeNode != Parent : !UacpiNtIsRootScope(Pdo->ScopeNode))
+        return FALSE;
+    return !UacpiNtDependsOnEjectTarget(Pdo, NULL);
 }
 
 /**
@@ -526,6 +613,7 @@ UacpiNtMergeChildRelations(
     PDEVICE_RELATIONS Relations;
     PUACPINT_PDO Pdo;
     PLIST_ENTRY Entry;
+    BOOLEAN Ejection = IoGetCurrentIrpStackLocation(Irp)->Parameters.QueryDeviceRelations.Type == EjectionRelations;
     ULONG ExistingCount = Existing ? Existing->Count : 0;
     ULONG Added = 0;
     ULONG Index;
@@ -536,9 +624,14 @@ UacpiNtMergeChildRelations(
     for (Entry = Fdo->ChildList.Flink; Entry != &Fdo->ChildList; Entry = Entry->Flink)
     {
         Pdo = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
-        if (UacpiNtPdoBelongsTo(Pdo, Parent))
+        if (UacpiNtPdoBelongsTo(Pdo, Parent, Ejection))
             Added++;
+    }
 
+    if (Ejection && !Added)
+    {
+        ExReleaseFastMutex(&Fdo->ChildLock);
+        return Irp->IoStatus.Status;
     }
 
     Size = FIELD_OFFSET(DEVICE_RELATIONS, Objects) +
@@ -561,16 +654,17 @@ UacpiNtMergeChildRelations(
     for (Entry = Fdo->ChildList.Flink; Entry != &Fdo->ChildList; Entry = Entry->Flink)
     {
         Pdo = CONTAINING_RECORD(Entry, UACPINT_PDO, Link);
-        if (!UacpiNtPdoBelongsTo(Pdo, Parent))
+        if (!UacpiNtPdoBelongsTo(Pdo, Parent, Ejection))
             continue;
 
         /* Once reported a device stays, dropping it would read as a removal */
-        if (!Pdo->Reported && !UacpiNtPdoDependenciesMet(Fdo, Pdo))
+        if (!Ejection && !Pdo->Reported && !UacpiNtPdoDependenciesMet(Fdo, Pdo))
         {
             Pdo->HeldBack = TRUE;
             continue;
         }
-        Pdo->HeldBack = FALSE;
+        if (!Ejection)
+            Pdo->HeldBack = FALSE;
 
         for (Index = 0; Index < ExistingCount; Index++)
         {
@@ -582,7 +676,8 @@ UacpiNtMergeChildRelations(
 
         ObReferenceObject(Pdo->Shared.Self);
         Relations->Objects[Relations->Count++] = Pdo->Shared.Self;
-        Pdo->Reported = TRUE;
+        if (!Ejection)
+            Pdo->Reported = TRUE;
     }
 
     ExReleaseFastMutex(&Fdo->ChildLock);

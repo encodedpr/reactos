@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactOS kernel mode tests
  * LICENSE:     SPDX-License-Identifier: GPL-2.0-or-later
- * PURPOSE:     Check wake capabilities and resources with the AcpiGpe.asl SSDT
+ * PURPOSE:     Check wake, eject and hot removal with the AcpiGpe.asl SSDT
  * COPYRIGHT:   Copyright 2026 Samuel Serapion
  */
 
@@ -80,12 +80,13 @@ WaitForValue(PDEVICE_OBJECT Pdo, PCSTR Method, ULONG Expected)
 }
 
 static NTSTATUS
-QueryCapabilities(PDEVICE_OBJECT Pdo, PDEVICE_CAPABILITIES Caps)
+QueryPnp(PDEVICE_OBJECT Pdo, PDEVICE_CAPABILITIES Caps, PDEVICE_RELATIONS *Relations)
 {
     IO_STATUS_BLOCK IoStatus;
     PIO_STACK_LOCATION Stack;
     KEVENT Event;
     PIRP Irp;
+    NTSTATUS Status;
 
     KeInitializeEvent(&Event, NotificationEvent, FALSE);
     Irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, Pdo, NULL, 0, NULL, &Event, &IoStatus);
@@ -95,12 +96,27 @@ QueryCapabilities(PDEVICE_OBJECT Pdo, PDEVICE_CAPABILITIES Caps)
     Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
     Irp->IoStatus.Information = 0;
     Stack = IoGetNextIrpStackLocation(Irp);
-    Caps->Size = sizeof(*Caps);
-    Caps->Version = 1;
-    Caps->Address = Caps->UINumber = MAXULONG;
-    Stack->MinorFunction = IRP_MN_QUERY_CAPABILITIES;
-    Stack->Parameters.DeviceCapabilities.Capabilities = Caps;
-    return SendIrp(Pdo, Irp, &Event, &IoStatus);
+    if (Caps)
+    {
+        Caps->Size = sizeof(*Caps);
+        Caps->Version = 1;
+        Caps->Address = Caps->UINumber = MAXULONG;
+        Stack->MinorFunction = IRP_MN_QUERY_CAPABILITIES;
+        Stack->Parameters.DeviceCapabilities.Capabilities = Caps;
+        return SendIrp(Pdo, Irp, &Event, &IoStatus);
+    }
+
+    Stack->MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS;
+    Stack->Parameters.QueryDeviceRelations.Type = EjectionRelations;
+    if (*Relations)
+    {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = (ULONG_PTR)*Relations;
+    }
+    Status = SendIrp(Pdo, Irp, &Event, &IoStatus);
+    if (NT_SUCCESS(Status))
+        *Relations = (PDEVICE_RELATIONS)IoStatus.Information;
+    return Status;
 }
 
 /* Server 2003 and Windows 7 leave absent S1-S3 entries unspecified.
@@ -140,7 +156,7 @@ CheckButton(PDEVICE_OBJECT Pdo, ULONG Index, ULONG SleepMask)
     State = EvalInteger(Pdo, "KMST");
     ok(State == Armed, "Button %lu: _PSW state %lu, expected %u\n", Index, State, Armed);
 
-    Status = QueryCapabilities(Pdo, &Caps);
+    Status = QueryPnp(Pdo, &Caps, NULL);
     ok_eq_hex(Status, STATUS_SUCCESS);
     if (NT_SUCCESS(Status))
     {
@@ -162,6 +178,12 @@ CheckButton(PDEVICE_OBJECT Pdo, ULONG Index, ULONG SleepMask)
         }
         if (Index == 2)
             CheckDefaultMap(&Caps, SleepMask);
+        if (Index == 7)
+        {
+            ok(Caps.EjectSupported, "Missing _EJ0 capability\n");
+            ok(Caps.LockSupported, "Missing _LCK capability\n");
+            ok(Caps.Removable, "Missing _RMV capability\n");
+        }
     }
 
     if (Index <= 2 || Index == 4)
@@ -180,6 +202,43 @@ CheckButton(PDEVICE_OBJECT Pdo, ULONG Index, ULONG SleepMask)
         State = EvalInteger(Pdo, "KMST");
         ok_eq_ulong(State, 1);
     }
+}
+
+static VOID
+CheckEjectionRelations(PDEVICE_OBJECT Target, PDEVICE_OBJECT Dependent, PDEVICE_OBJECT Existing)
+{
+    PDEVICE_RELATIONS Relations = NULL;
+    NTSTATUS Status;
+    ULONG i;
+
+    if (Existing)
+    {
+        /* A filter already supplied a relation and the same dependent. */
+        Relations = ExAllocatePoolWithTag(PagedPool, FIELD_OFFSET(DEVICE_RELATIONS, Objects[2]), 'epGK');
+        ok(Relations != NULL, "Could not allocate filter relations\n");
+        if (!Relations)
+            return;
+        Relations->Count = 2;
+        Relations->Objects[0] = Existing;
+        Relations->Objects[1] = Dependent;
+        ObReferenceObject(Existing);
+        ObReferenceObject(Dependent);
+    }
+
+    Status = QueryPnp(Target, NULL, &Relations);
+    ok_eq_hex(Status, STATUS_SUCCESS);
+    ok(Relations != NULL, "_EJD dependent missing from EjectionRelations\n");
+    if (!Relations)
+        return;
+
+    ok_eq_ulong(Relations->Count, Existing ? 2 : 1);
+    if (Existing && Relations->Count)
+        ok_eq_pointer(Relations->Objects[0], Existing);
+    if (Relations->Count)
+        ok_eq_pointer(Relations->Objects[Relations->Count - 1], Dependent);
+    for (i = 0; i < Relations->Count; i++)
+        ObDereferenceObject(Relations->Objects[i]);
+    ExFreePool(Relations);
 }
 
 /* With no PDO array, just check which test interfaces are still active. */
@@ -390,13 +449,15 @@ CheckPowerDevices(PDRIVER_OBJECT Driver, ULONG SleepMask)
                         DEVICE_CAPABILITIES Caps = {0};
 
                         trace("Checking fixed button power map\n");
+                        Caps.LockSupported = Caps.EjectSupported = TRUE;
                         Caps.DeviceD1 = Caps.DeviceD2 = TRUE;
                         Caps.WakeFromD0 = Caps.WakeFromD3 = TRUE;
-                        Status = QueryCapabilities(Device, &Caps);
+                        Status = QueryPnp(Device, &Caps, NULL);
                         ok_eq_hex(Status, STATUS_SUCCESS);
                         if (NT_SUCCESS(Status))
                         {
                             CheckDefaultMap(&Caps, SleepMask);
+                            ok(!Caps.LockSupported && !Caps.EjectSupported, "Fixed button eject flags\n");
                             ok(!Caps.DeviceD1 && !Caps.DeviceD2 &&
                                !Caps.WakeFromD0 && !Caps.WakeFromD3,
                                "Fixed button inherited unsupported power flags\n");
@@ -461,13 +522,13 @@ SetTestUsage(PDEVICE_OBJECT Pdo, BOOLEAN InPath)
 }
 
 /* Mark only the fixture parent busy. A veto must roll back the whole subtree. */
-static VOID
-CheckSoftwareEject(PDEVICE_OBJECT Target, PFILE_OBJECT Leaf, ULONG Before)
+static BOOLEAN
+CheckEjectVeto(PDEVICE_OBJECT Target, PFILE_OBJECT Leaf, ULONG Before)
 {
     LARGE_INTEGER Timeout;
     PVOID Registration;
     NTSTATUS Status, WaitStatus;
-    ULONG Seen, Attempt;
+    ULONG Seen;
 
     KeInitializeEvent(&EjectCancelled, NotificationEvent, FALSE);
     LeafQueries = 0;
@@ -476,7 +537,7 @@ CheckSoftwareEject(PDEVICE_OBJECT Target, PFILE_OBJECT Leaf, ULONG Before)
                                             &Registration);
     ok_eq_hex(Status, STATUS_SUCCESS);
     if (!NT_SUCCESS(Status))
-        return;
+        return FALSE;
 
     Status = SetTestUsage(Target, TRUE);
     ok_eq_hex(Status, STATUS_SUCCESS);
@@ -496,21 +557,66 @@ CheckSoftwareEject(PDEVICE_OBJECT Target, PFILE_OBJECT Leaf, ULONG Before)
             Status = STATUS_UNSUCCESSFUL;
     }
     IoUnregisterPlugPlayNotification(Registration);
-    if (!NT_SUCCESS(Status))
-        return;
+    return NT_SUCCESS(Status);
+}
 
-    trace("Leaf query cancelled after parent veto, retrying software eject\n");
-    IoRequestDeviceEject(Target);
-    Timeout.QuadPart = -20 * 10000;
+static VOID
+WaitForButtons(ULONG Expected)
+{
+    LARGE_INTEGER Delay;
+    ULONG Seen, Attempt;
+
+    Delay.QuadPart = -20 * 10000;
     for (Attempt = 0; Attempt < 150; Attempt++)
     {
         Seen = FindButtons(NULL, NULL);
-        if (!(Seen & EJECT_SUBTREE))
+        if (Seen == Expected)
             break;
-        KeDelayExecutionThread(KernelMode, FALSE, &Timeout);
+        KeDelayExecutionThread(KernelMode, FALSE, &Delay);
     }
-    /* Do not accept a lost monitor or an unrelated sibling disappearing. */
-    ok_eq_hex(Seen, Before & ~EJECT_SUBTREE);
+    ok_eq_hex(Seen, Expected);
+}
+
+static VOID
+CheckRemoval(PDEVICE_OBJECT Monitor, ULONG Before)
+{
+    ULONG State;
+    ULONG Removed = Before & ~(EJECT_SUBTREE | (1UL << 8) | (1UL << 5));
+
+    trace("Retrying after veto with a refused hardware eject\n");
+    State = EvalInteger(Monitor, "KMEJ");
+    ok_eq_ulong(State, 1);
+    WaitForValue(Monitor, "KMAT", 1);
+    WaitForButtons(Before);
+    ok_eq_ulong(EvalInteger(Monitor, "KMLK"), 1);
+    ok_eq_ulong(EvalInteger(Monitor, "KMP0"), 0);
+
+    trace("Ejecting the subtree and both _EJD dependents\n");
+    State = EvalInteger(Monitor, "KMEJ");
+    ok_eq_ulong(State, 1);
+    WaitForValue(Monitor, "KMON", 0);
+    WaitForButtons(Removed);
+
+    /* Force another root scan before replugging the eject target. */
+    State = EvalInteger(Monitor, "KMHB");
+    ok_eq_ulong(State, 1);
+    State = EvalInteger(Monitor, "KMHR");
+    ok_eq_ulong(State, 1);
+    WaitForButtons(Removed & ~(1UL << 6));
+    State = EvalInteger(Monitor, "KMIN");
+    ok_eq_ulong(State, 1);
+    WaitForButtons(Removed);
+    State = EvalInteger(Monitor, "KMRP");
+    ok_eq_ulong(State, 1);
+    WaitForButtons(Before);
+
+    trace("Surprise removal and reinsertion of the parent\n");
+    State = EvalInteger(Monitor, "KMHP");
+    ok_eq_ulong(State, 1);
+    WaitForButtons(Removed);
+    State = EvalInteger(Monitor, "KMRP");
+    ok_eq_ulong(State, 1);
+    WaitForButtons(Before);
 }
 
 START_TEST(AcpiGpe)
@@ -518,7 +624,7 @@ START_TEST(AcpiGpe)
     PDEVICE_OBJECT Pdos[BUTTON_COUNT] = {0};
     PFILE_OBJECT Leaf = NULL;
     ULONG Seen, Index, SleepMask;
-    BOOLEAN HasS3;
+    BOOLEAN HasS3, Retry = FALSE;
 
     Seen = FindButtons(Pdos, &Leaf);
     if (skip(Seen != 0, "Requires the AcpiGpe.asl test SSDT\n"))
@@ -545,16 +651,31 @@ START_TEST(AcpiGpe)
     if (Pdos[9])
         ok_eq_ulong(EvalInteger(Pdos[9], "KMPW"), HasS3);
 
+    if (Pdos[7] && Pdos[8])
+    {
+        CheckEjectionRelations(Pdos[7], Pdos[8], NULL);
+        if (Pdos[9])
+            CheckEjectionRelations(Pdos[7], Pdos[8], Pdos[9]);
+    }
+    if (Pdos[8] && Pdos[5])
+        CheckEjectionRelations(Pdos[8], Pdos[5], NULL);
     if (Leaf)
     {
         if (Pdos[7] && (Seen & EJECT_CHILDREN) == EJECT_CHILDREN)
-            CheckSoftwareEject(Pdos[7], Leaf, Seen);
+            Retry = CheckEjectVeto(Pdos[7], Leaf, Seen);
         ObDereferenceObject(Leaf);
     }
 
+    /* Release every target and dependent before testing actual removal. */
     for (Index = 0; Index < BUTTON_COUNT; Index++)
     {
-        if (Pdos[Index])
+        if (Index != 9 && Pdos[Index])
             ObDereferenceObject(Pdos[Index]);
+    }
+    if (Pdos[9])
+    {
+        if (Retry)
+            CheckRemoval(Pdos[9], Seen);
+        ObDereferenceObject(Pdos[9]);
     }
 }
