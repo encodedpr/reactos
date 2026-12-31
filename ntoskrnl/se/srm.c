@@ -25,6 +25,7 @@ typedef struct _SEP_LOGON_SESSION_TERMINATED_NOTIFICATION
 typedef struct _SEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT
 {
     LUID LogonId;
+    BOOLEAN NotifyFs;
     WORK_QUEUE_ITEM NotifyWorkItem;
 } SEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT, *PSEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT;
 
@@ -57,6 +58,8 @@ PVOID SepCommandPortViewRemoteBase;
 ULONG_PTR SepCommandPortViewBaseOffset;
 
 static HANDLE SepRmCommandMessagePort;
+/* SRM's reverse connection belongs to the System process. */
+static HANDLE SepLsaCommandPort;
 
 BOOLEAN SepAdtAuditingEnabled;
 ULONG SepAdtMinListLength = 0x2000;
@@ -95,55 +98,56 @@ PSEP_LOGON_SESSION_REFERENCES* const SepLogonSessions = _SepLogonSessions;
 _Function_class_(WORKER_THREAD_ROUTINE)
 static VOID
 NTAPI
-SepRmNotifyFsCallbacksWorker(
+SepRmNotifyLogonWorker(
     _In_ PVOID Parameter)
 {
     PSEP_LOGON_SESSION_TERMINATED_NOTIFICATION Notification;
     PSEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT SessionNotify = (PSEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT)Parameter;
     PAGED_CODE();
 
-    KeAcquireGuardedMutex(&SepRmDbLock);
-
-    for (Notification = SepLogonNotifications;
-         Notification != NULL;
-         Notification = Notification->Next)
+    if (SessionNotify->NotifyFs)
     {
-        Notification->CallbackRoutine(&SessionNotify->LogonId);
+        KeAcquireGuardedMutex(&SepRmDbLock);
+        for (Notification = SepLogonNotifications;
+             Notification != NULL;
+             Notification = Notification->Next)
+        {
+            Notification->CallbackRoutine(&SessionNotify->LogonId);
+        }
+        KeReleaseGuardedMutex(&SepRmDbLock);
     }
 
-    KeReleaseGuardedMutex(&SepRmDbLock);
+    /* Never block a token destructor on LSASS. Its delete request checks
+     * the reference count again if a new token raced this notification. */
+    if (SepLsaCommandPort &&
+        !RtlEqualLuid(&SessionNotify->LogonId, &SeSystemAuthenticationId) &&
+        !RtlEqualLuid(&SessionNotify->LogonId, &SeAnonymousAuthenticationId))
+    {
+        LSAP_RM_API_MESSAGE Message = {0};
+        NTSTATUS Status;
+
+        Message.Header.u1.s1.TotalLength =
+            FIELD_OFFSET(LSAP_RM_API_MESSAGE, u.LogonLuid) + sizeof(LUID);
+        Message.Header.u1.s1.DataLength = Message.Header.u1.s1.TotalLength - sizeof(PORT_MESSAGE);
+        Message.ApiNumber = LsapLogonTerminatedApi;
+        Message.u.LogonLuid = SessionNotify->LogonId;
+        Status = ZwRequestPort(SepLsaCommandPort, &Message.Header);
+        if (!NT_SUCCESS(Status))
+            DPRINT1("Unable to notify LSASS of logon termination: %lx\n", Status);
+    }
+
     ExFreePoolWithTag(SessionNotify, TAG_LOGON_TERMINATED);
 }
 
-/**
- * @brief
- * Alerts every registered filesystem of an impeding logon termination
- * that is about to occur soon.
- *
- * @param[in] Session
- * A pointer to the logon session that is about to be terminated, of
- * which the interested filesystems get acknowledged of this fact with
- * a notification.
- *
- * @remarks
- * Logon session termination can occur when a thread may die as the
- * process gets cleaned up. So service this operation with a Executive
- * worker thread.
- */
+/* Queue only a snapshot. The database entry may already be gone by
+ * the time the worker notifies LSASS and interested filesystems. */
 static
 VOID
 SepRmNotifyTerminatedLogonSession(
-    _In_ PSEP_LOGON_SESSION_REFERENCES Session)
+    _In_ LUID LogonId,
+    _In_ BOOLEAN NotifyFs)
 {
     PSEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT SessionNotify;
-
-    /* No filesystem has taken interest for this logon session */
-    if (!(Session->Flags & SEP_LOGON_SESSION_TERMINATION_NOTIFY))
-    {
-        DPRINT("No filesystem cares to be notified for this [%08x-%08x] logon ID, bail out!\n",
-               Session->LogonId.HighPart, Session->LogonId.LowPart);
-        return;
-    }
 
     SessionNotify = ExAllocatePoolZero(NonPagedPool,
                                        sizeof(*SessionNotify),
@@ -156,10 +160,11 @@ SepRmNotifyTerminatedLogonSession(
 
     /* Setup the worker thread and deploy it immediately as soon as possible */
     ExInitializeWorkItem(&SessionNotify->NotifyWorkItem,
-                         SepRmNotifyFsCallbacksWorker,
+                         SepRmNotifyLogonWorker,
                          SessionNotify);
 
-    SessionNotify->LogonId = Session->LogonId;
+    SessionNotify->LogonId = LogonId;
+    SessionNotify->NotifyFs = NotifyFs;
     ExQueueWorkItem(&SessionNotify->NotifyWorkItem, CriticalWorkQueue);
 }
 
@@ -713,7 +718,7 @@ SepRmDeleteLogonSession(
     /* Loop over the existing logon sessions */
     for (SessionToDelete = *LogonSession;
          SessionToDelete != NULL;
-         SessionToDelete = SessionToDelete->Next)
+         LogonSession = &SessionToDelete->Next, SessionToDelete = *LogonSession)
     {
         /*
          * Does the actual logon session exist in the
@@ -1122,7 +1127,8 @@ NTSTATUS
 SepRmDereferenceLogonSession(
     _In_ PLUID LogonLuid)
 {
-    ULONG RefCount;
+    LUID LogonId;
+    BOOLEAN NotifyFs;
     PDEVICE_MAP DeviceMap;
     PSEP_LOGON_SESSION_REFERENCES CurrentSession;
 
@@ -1140,29 +1146,26 @@ SepRmDereferenceLogonSession(
         /* Check if the LUID matches the new one */
         if (RtlEqualLuid(&CurrentSession->LogonId, LogonLuid))
         {
-            /* Dereference the session */
-            RefCount = --CurrentSession->ReferenceCount;
-            DPRINT("ReferenceCount: %lu\n", CurrentSession->ReferenceCount);
-
-            /* Release the database lock */
-            KeReleaseGuardedMutex(&SepRmDbLock);
-
-            /* We're done with the session */
-            if (RefCount == 0)
+            ASSERT(CurrentSession->ReferenceCount != 0);
+            if (--CurrentSession->ReferenceCount != 0)
             {
-                /* Get rid of the LUID device map */
-                DeviceMap = CurrentSession->pDeviceMap;
-                if (DeviceMap != NULL)
-                {
-                    CurrentSession->pDeviceMap = NULL;
-                    SepCleanupLUIDDeviceMapDirectory(LogonLuid);
-                    ObfDereferenceDeviceMap(DeviceMap);
-                }
-
-                /* Alert filesystems that a logon session is about to be deleted */
-                SepRmNotifyTerminatedLogonSession(CurrentSession);
+                KeReleaseGuardedMutex(&SepRmDbLock);
+                return STATUS_SUCCESS;
             }
 
+            /* LogonLuid itself may point into this database entry. */
+            LogonId = CurrentSession->LogonId;
+            NotifyFs = BooleanFlagOn(CurrentSession->Flags, SEP_LOGON_SESSION_TERMINATION_NOTIFY);
+            DeviceMap = CurrentSession->pDeviceMap;
+            CurrentSession->pDeviceMap = NULL;
+            KeReleaseGuardedMutex(&SepRmDbLock);
+
+            if (DeviceMap != NULL)
+            {
+                SepCleanupLUIDDeviceMapDirectory(&LogonId);
+                ObfDereferenceDeviceMap(DeviceMap);
+            }
+            SepRmNotifyTerminatedLogonSession(LogonId, NotifyFs);
             return STATUS_SUCCESS;
         }
     }
@@ -1297,6 +1300,8 @@ SepRmCommandServerThreadInit(VOID)
         DPRINT1("Security Rm Init: Connect to LSA Port failed 0x%lx\n", Status);
         goto Cleanup;
     }
+
+    SepLsaCommandPort = PortHandle;
 
     /* Remember section base and view offset */
     SepCommandPortViewBase = PortView.ViewBase;
