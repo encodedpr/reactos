@@ -17,6 +17,8 @@
  *  Boston, MA 02110-1301 USA
  */
 
+// ReactOS Router adaptation by Samuel Serapion, 2026-12-29.
+// Use ANGLE declarations with the x86 calling convention.
 #pragma once
 
 #if USE(EGL)

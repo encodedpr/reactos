@@ -57,6 +57,9 @@
 #include <WebCore/NavigationAction.h>
 #include <WebCore/NotImplemented.h>
 #include <WebCore/Page.h>
+#if USE(TEXTURE_MAPPER_GL)
+#include <WebCore/PlatformDisplay.h>
+#endif
 #include <WebCore/SecurityOrigin.h>
 #include <WebCore/PopupMenuWin.h>
 #include <WebCore/SearchPopupMenuWin.h>
@@ -736,6 +739,14 @@ void WebChromeClient::setLastSetCursorToCurrentCursor()
 {
     m_webView->setLastCursor(::GetCursor());
 }
+
+#if USE(TEXTURE_MAPPER_GL)
+ChromeClient::CompositingTriggerFlags WebChromeClient::allowedCompositingTriggers() const
+{
+    // Keep normal painting when EGL cannot initialize the display.
+    return PlatformDisplay::sharedDisplay().sharingGLContext() ? ChromeClient::allowedCompositingTriggers() : 0;
+}
+#endif
 
 void WebChromeClient::attachRootGraphicsLayer(Frame&, GraphicsLayer* graphicsLayer)
 {

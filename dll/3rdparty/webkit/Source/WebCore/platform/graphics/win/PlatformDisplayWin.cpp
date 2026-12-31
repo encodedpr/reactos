@@ -41,7 +41,7 @@ void PlatformDisplayWin::initializeEGLDisplay()
         EGL_FALSE,
         EGL_NONE,
     };
-    m_eglDisplay = eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY, attributes);
+    m_eglDisplay = eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, EGL_D3D11_ELSE_D3D9_DISPLAY_ANGLE, attributes);
 
     PlatformDisplay::initializeEGLDisplay();
 }

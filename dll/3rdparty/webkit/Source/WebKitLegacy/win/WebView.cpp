@@ -6969,6 +6969,7 @@ void WebView::setRootChildLayer(GraphicsLayer* layer)
     if (!m_acceleratedCompositingContext)
         return;
     m_acceleratedCompositingContext->setRootCompositingLayer(layer);
+    m_isAcceleratedCompositing = m_acceleratedCompositingContext->enabled();
 #endif
 }
 
