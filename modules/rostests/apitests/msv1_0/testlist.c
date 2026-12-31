@@ -8,10 +8,12 @@
 #define STANDALONE
 #include <apitest.h>
 
+extern void func_lifecycle(void);
 extern void func_initialize(void);
 
 const struct test winetest_testlist[] =
 {
     { "initialize", func_initialize },
+    { "lifecycle", func_lifecycle },
     { 0, 0 }
 };
