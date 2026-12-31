@@ -120,8 +120,24 @@ NTAPI
 LsaSpGetInfoW(
     _Out_ PSecPkgInfoW PackageInfo)
 {
-    TRACE("LsaGetInfo(0x%p)\n", PackageInfo);
-    return STATUS_NOT_IMPLEMENTED;
+    /* NTLM package metadata from Samuel Serapión's 2011 MSV1_0 SpGetInfo.
+     * The strings belong to the package and must outlive this call. */
+    static WCHAR Name[] = L"NTLM";
+    static WCHAR Comment[] = L"NTLM Security Package";
+    static const SecPkgInfoW Info =
+    {
+        SECPKG_FLAG_INTEGRITY | SECPKG_FLAG_PRIVACY | SECPKG_FLAG_TOKEN_ONLY |
+        SECPKG_FLAG_CONNECTION | SECPKG_FLAG_MULTI_REQUIRED | SECPKG_FLAG_IMPERSONATION |
+        SECPKG_FLAG_ACCEPT_WIN32_NAME | SECPKG_FLAG_NEGOTIABLE | SECPKG_FLAG_LOGON,
+        SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION,
+        RPC_C_AUTHN_WINNT,
+        1904, /* Maximum NTLM token size reported by Server 2003. */
+        Name,
+        Comment
+    };
+
+    *PackageInfo = Info;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
