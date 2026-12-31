@@ -38,3 +38,8 @@ extern const SMB_BACKEND Smb2;
 extern const SMB_BACKEND Smb1;
 #endif
 BOOL ReadPassword(char *Password);
+
+struct smb2_context;
+int ConnectShare(struct smb2_context **Session, char *Host, const char *Share,
+                 const char *User, const char *Domain, int Dialect, BOOL Encrypt);
+BOOL DisconnectShare(struct smb2_context *Session);

@@ -36,63 +36,6 @@ Usage(int Result)
     return Result;
 }
 
-BOOL
-ReadPassword(char *Password)
-{
-    HANDLE Input = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD Mode, Count, Length = 0;
-    char Ch;
-
-    if (GetConsoleMode(Input, &Mode))
-    {
-        WCHAR Wide[512];
-        DWORD Flags = (Mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & ~ENABLE_ECHO_INPUT;
-
-        if (!SetConsoleMode(Input, Flags))
-            return FALSE;
-        fprintf(stderr, "Password: ");
-        fflush(stderr);
-        if (ReadConsoleW(Input, Wide, ARRAYSIZE(Wide), &Count, NULL) &&
-            Count && Wide[Count - 1] == L'\n')
-        {
-            --Count;
-            if (Count && Wide[Count - 1] == L'\r')
-                --Count;
-            if (Count)
-                Length = WideCharToMultiByte(CP_UTF8, 0, Wide, Count, Password,
-                                             PASSWORD_SIZE - 1, NULL, NULL);
-        }
-        SecureZeroMemory(Wide, sizeof(Wide));
-        if (!SetConsoleMode(Input, Mode))
-            Length = 0;
-        fputc('\n', stderr);
-    }
-    else if (GetFileType(Input) != FILE_TYPE_CHAR)
-    {
-        DWORD Used = 0;
-        while (ReadFile(Input, &Ch, 1, &Count, NULL) && Count == 1)
-        {
-            if (Ch == '\n')
-            {
-                Length = Used;
-                if (Length && Password[Length - 1] == '\r')
-                    --Length;
-                break;
-            }
-            if (!Ch || Used == PASSWORD_SIZE - 1)
-                break;
-            Password[Used++] = Ch;
-        }
-    }
-    if (!Length || memchr(Password, 0, Length))
-    {
-        fputs("Expected a nonempty password line on stdin.\n", stderr);
-        return FALSE;
-    }
-    Password[Length] = 0;
-    return TRUE;
-}
-
 static int
 Transfer(const char *Local, const char *Remote, BOOL Upload)
 {

@@ -1,6 +1,6 @@
 option(SMBCLIENT_ENABLE_SMB1 "Include explicit NT1 support in smbclient" OFF)
 
-add_executable(smbclient smbclient.c smb2.c)
+add_executable(smbclient smbclient.c smb2.c session.c)
 if(SMBCLIENT_ENABLE_SMB1)
     target_sources(smbclient PRIVATE smb1.c)
     target_compile_definitions(smbclient PRIVATE WITH_SMB1)

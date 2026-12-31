@@ -19,7 +19,6 @@
 
 static struct smb2_context *Context;
 static struct smb2fh *File;
-static BOOL Connected;
 
 static BOOL
 Success(int Status)
@@ -79,60 +78,13 @@ static int
 Connect(char *Host, const char *Share, const char *User, const char *Domain, int Dialect,
         BOOL Encrypt)
 {
-    char Password[PASSWORD_SIZE] = {0};
-
-    Context = smb2_init_context();
-    if (!Context)
-        return 1;
-    smb2_set_timeout(Context, 20);
-    smb2_set_version(Context, Encrypt && Dialect == SMB2_VERSION_ANY ? SMB2_VERSION_ANY3 : Dialect);
-    if (Encrypt)
-        smb2_set_seal(Context, 1);
-    smb2_set_authentication(Context, SMB2_SEC_NTLMSSP);
-    smb2_set_user(Context, User ? User : "Guest");
-    if (User)
-    {
-        BOOL Valid;
-
-        if (Domain)
-            smb2_set_domain(Context, Domain);
-        smb2_set_sign(Context, 1);
-        Valid = ReadPassword(Password);
-        if (Valid)
-            smb2_set_password(Context, Password);
-        SecureZeroMemory(Password, sizeof(Password));
-        if (!Valid)
-            return 2;
-    }
-    if (smb2_connect_share(Context, Host, Share, NULL))
-    {
-        if (smb2_get_nterror(Context))
-            fprintf(stderr, "Connection failed (NT status %08x): %s\n",
-                    smb2_get_nterror(Context), smb2_get_error(Context));
-        else
-            fprintf(stderr, "Connection failed: %s\n", smb2_get_error(Context));
-        return 1;
-    }
-    Connected = TRUE;
-    printf("SMB dialect 0x%04x\n", smb2_get_dialect(Context));
-    if ((Dialect != SMB2_VERSION_ANY && smb2_get_dialect(Context) != Dialect) ||
-        (Encrypt && smb2_get_dialect(Context) < SMB2_VERSION_0300))
-    {
-        fputs("Unexpected dialect.\n", stderr);
-        return 1;
-    }
-    if (Encrypt)
-        puts("SMB3 encryption required");
-    return 0;
+    return ConnectShare(&Context, Host, Share, User, Domain, Dialect, Encrypt);
 }
 
 static BOOL
 Disconnect(void)
 {
-    BOOL Ok = !Connected || !smb2_disconnect_share(Context);
-    if (Context)
-        smb2_destroy_context(Context);
-    return Ok;
+    return DisconnectShare(Context);
 }
 
 static BOOL
