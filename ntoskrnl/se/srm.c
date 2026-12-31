@@ -29,6 +29,14 @@ typedef struct _SEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT
     WORK_QUEUE_ITEM NotifyWorkItem;
 } SEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT, *PSEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT;
 
+/* Only database entries own a reservation. Keep the debugger-visible
+ * references and the per-token copies unchanged. */
+typedef struct _SEP_RM_LOGON_SESSION
+{
+    SEP_LOGON_SESSION_REFERENCES References;
+    PSEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT Notify;
+} SEP_RM_LOGON_SESSION, *PSEP_RM_LOGON_SESSION;
+
 VOID
 NTAPI
 SepRmCommandServerThread(
@@ -139,33 +147,30 @@ SepRmNotifyLogonWorker(
     ExFreePoolWithTag(SessionNotify, TAG_LOGON_TERMINATED);
 }
 
-/* Queue only a snapshot. The database entry may already be gone by
- * the time the worker notifies LSASS and interested filesystems. */
+/* Caller holds SepRmDbLock. Reserve on the zero-to-one transition, when
+ * failure can still be reported. The last dereference cannot fail. */
 static
-VOID
-SepRmNotifyTerminatedLogonSession(
-    _In_ LUID LogonId,
-    _In_ BOOLEAN NotifyFs)
+NTSTATUS
+SepRmReferenceLogonSessionLocked(
+    _Inout_ PSEP_LOGON_SESSION_REFERENCES Session)
 {
-    PSEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT SessionNotify;
+    PSEP_RM_LOGON_SESSION Entry = CONTAINING_RECORD(Session, SEP_RM_LOGON_SESSION, References);
+    PSEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT Notify;
 
-    SessionNotify = ExAllocatePoolZero(NonPagedPool,
-                                       sizeof(*SessionNotify),
-                                       TAG_LOGON_TERMINATED);
-    if (SessionNotify == NULL)
+    if (Session->ReferenceCount == 0)
     {
-        DPRINT1("Failed to allocate memory pool to hold the logon session termination notify work item!\n");
-        return;
+        ASSERT(Entry->Notify == NULL);
+        Notify = ExAllocatePoolZero(NonPagedPool, sizeof(*Notify), TAG_LOGON_TERMINATED);
+        if (!Notify)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        Notify->LogonId = Session->LogonId;
+        ExInitializeWorkItem(&Notify->NotifyWorkItem, SepRmNotifyLogonWorker, Notify);
+        Entry->Notify = Notify;
     }
 
-    /* Setup the worker thread and deploy it immediately as soon as possible */
-    ExInitializeWorkItem(&SessionNotify->NotifyWorkItem,
-                         SepRmNotifyLogonWorker,
-                         SessionNotify);
-
-    SessionNotify->LogonId = LogonId;
-    SessionNotify->NotifyFs = NotifyFs;
-    ExQueueWorkItem(&SessionNotify->NotifyWorkItem, CriticalWorkQueue);
+    ++Session->ReferenceCount;
+    return STATUS_SUCCESS;
 }
 
 /**
@@ -626,7 +631,7 @@ SepRmCreateLogonSession(
 
     /* Allocate a new session structure */
     NewSession = ExAllocatePoolWithTag(PagedPool,
-                                       sizeof(SEP_LOGON_SESSION_REFERENCES),
+                                       sizeof(SEP_RM_LOGON_SESSION),
                                        TAG_LOGON_SESSION);
     if (NewSession == NULL)
     {
@@ -636,6 +641,7 @@ SepRmCreateLogonSession(
     /* Initialize it */
     NewSession->LogonId = *LogonLuid;
     NewSession->ReferenceCount = 0;
+    CONTAINING_RECORD(NewSession, SEP_RM_LOGON_SESSION, References)->Notify = NULL;
     NewSession->Flags = 0;
     NewSession->pDeviceMap = NULL;
     InitializeListHead(&NewSession->TokenList);
@@ -782,6 +788,7 @@ SepRmDeleteLogonSession(
         ObfDereferenceDeviceMap(SessionToDelete->pDeviceMap);
     }
 
+    ASSERT(CONTAINING_RECORD(SessionToDelete, SEP_RM_LOGON_SESSION, References)->Notify == NULL);
     /* Unlink the session from the bucket list */
     *LogonSession = SessionToDelete->Next;
 
@@ -806,14 +813,15 @@ Leave:
  *
  * @return
  * Returns STATUS_SUCCESS if the logon has been referenced.
- * STATUS_NO_SUCH_LOGON_SESSION is returned if the session couldn't be
- * found otherwise.
+ * Returns STATUS_NO_SUCH_LOGON_SESSION for a missing session or
+ * STATUS_INSUFFICIENT_RESOURCES if cleanup storage could not be reserved.
  */
 NTSTATUS
 SepRmReferenceLogonSession(
     _In_ PLUID LogonLuid)
 {
     PSEP_LOGON_SESSION_REFERENCES CurrentSession;
+    NTSTATUS Status;
 
     PAGED_CODE();
 
@@ -831,14 +839,9 @@ SepRmReferenceLogonSession(
         /* Check if the LUID matches the new one */
         if (RtlEqualLuid(&CurrentSession->LogonId, LogonLuid))
         {
-            /* Reference the session */
-            ++CurrentSession->ReferenceCount;
-            DPRINT("ReferenceCount: %lu\n", CurrentSession->ReferenceCount);
-
-            /* Release the database lock */
+            Status = SepRmReferenceLogonSessionLocked(CurrentSession);
             KeReleaseGuardedMutex(&SepRmDbLock);
-
-            return STATUS_SUCCESS;
+            return Status;
         }
     }
 
@@ -1127,8 +1130,8 @@ NTSTATUS
 SepRmDereferenceLogonSession(
     _In_ PLUID LogonLuid)
 {
-    LUID LogonId;
-    BOOLEAN NotifyFs;
+    PSEP_RM_LOGON_SESSION Entry;
+    PSEP_LOGON_SESSION_TERMINATED_NOTIFY_CONTEXT Notify;
     PDEVICE_MAP DeviceMap;
     PSEP_LOGON_SESSION_REFERENCES CurrentSession;
 
@@ -1153,19 +1156,22 @@ SepRmDereferenceLogonSession(
                 return STATUS_SUCCESS;
             }
 
-            /* LogonLuid itself may point into this database entry. */
-            LogonId = CurrentSession->LogonId;
-            NotifyFs = BooleanFlagOn(CurrentSession->Flags, SEP_LOGON_SESSION_TERMINATION_NOTIFY);
+            /* Detach the snapshot before deletion or a new first reference. */
+            Entry = CONTAINING_RECORD(CurrentSession, SEP_RM_LOGON_SESSION, References);
+            Notify = Entry->Notify;
+            ASSERT(Notify != NULL);
+            Entry->Notify = NULL;
+            Notify->NotifyFs = BooleanFlagOn(CurrentSession->Flags, SEP_LOGON_SESSION_TERMINATION_NOTIFY);
             DeviceMap = CurrentSession->pDeviceMap;
             CurrentSession->pDeviceMap = NULL;
             KeReleaseGuardedMutex(&SepRmDbLock);
 
             if (DeviceMap != NULL)
             {
-                SepCleanupLUIDDeviceMapDirectory(&LogonId);
+                SepCleanupLUIDDeviceMapDirectory(&Notify->LogonId);
                 ObfDereferenceDeviceMap(DeviceMap);
             }
-            SepRmNotifyTerminatedLogonSession(LogonId, NotifyFs);
+            ExQueueWorkItem(&Notify->NotifyWorkItem, CriticalWorkQueue);
             return STATUS_SUCCESS;
         }
     }
@@ -1523,10 +1529,12 @@ SeGetLogonIdDeviceMap(
     LocalMap = NULL;
 
     /* Reference the session so that it doesn't go away */
-    CurrentSession->ReferenceCount += 1;
+    Status = SepRmReferenceLogonSessionLocked(CurrentSession);
 
     /* Release the database lock */
     KeReleaseGuardedMutex(&SepRmDbLock);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     /* Create our object directory given the LUID */
     _snwprintf(Buffer,
