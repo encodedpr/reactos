@@ -152,6 +152,9 @@ sub new
     $targetIdlFilePath = shift;
     $idlAttributes = shift;
     $supplementalDependencies = shift;
+    # The supplemental dependency file already indexes the interfaces for this build.
+    my $paths = shift;
+    $idlFiles = $paths if $paths && %$paths;
 
     bless($reference, $object);
     return $reference;

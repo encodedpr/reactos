@@ -31,6 +31,8 @@
 
 namespace WebCore {
 
+using WTF::UUID; // Disambiguate the Windows RPC UUID typedef.
+
 template <>
 class ProcessQualified<UUID> {
 public:

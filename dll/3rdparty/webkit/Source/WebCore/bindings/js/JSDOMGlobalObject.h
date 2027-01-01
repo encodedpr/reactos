@@ -27,6 +27,7 @@
 #pragma once
 
 #include <JavaScriptCore/JSGlobalObject.h>
+#include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/WeakGCMap.h>
 #include <wtf/Forward.h>
 

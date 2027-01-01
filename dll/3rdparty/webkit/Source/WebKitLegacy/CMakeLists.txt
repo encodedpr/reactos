@@ -18,7 +18,7 @@ set(WebKitLegacy_SOURCES
 )
 
 set(WebKitLegacy_PRIVATE_INCLUDE_DIRECTORIES
-    "${CMAKE_BINARY_DIR}"
+    "${WebKit_BINARY_DIR}"
     "${WEBKITLEGACY_DIR}/Storage"
     "${WEBKITLEGACY_DIR}/WebCoreSupport"
     "${WebKitLegacy_DERIVED_SOURCES_DIR}"

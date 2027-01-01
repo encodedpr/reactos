@@ -25,7 +25,7 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
         set(ENABLE_WEBKIT OFF)
     endif ()
 
-    if (NOT DEFINED ENABLE_TOOLS AND EXISTS "${CMAKE_SOURCE_DIR}/Tools")
+    if (NOT DEFINED ENABLE_TOOLS AND EXISTS "${WebKit_SOURCE_DIR}/Tools")
         set(ENABLE_TOOLS ON)
     endif ()
 
@@ -168,9 +168,9 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
     # -----------------------------------------------------------------------------
     # Default output directories, which can be overwritten by ports
     #------------------------------------------------------------------------------
-    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${WebKit_BINARY_DIR}/lib)
+    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${WebKit_BINARY_DIR}/lib)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${WebKit_BINARY_DIR}/bin)
 
     # -----------------------------------------------------------------------------
     # Find common packages (used by all ports)
@@ -217,7 +217,7 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
     include(WebKitPackaging)
     include(WebKitMacros)
     include(WebKitFS)
-    include(WebKitCCache)
+    # ReactOS already manages compiler caching for the whole Ninja graph.
     include(WebKitCompilerFlags)
     include(WebKitStaticAnalysis)
     include(WebKitFeatures)
@@ -248,7 +248,7 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
         list(APPEND WK_POOLS "compile_pool_jobs=$ENV{WEBKIT_NINJA_COMPILE_MAX}")
         set(CMAKE_JOB_POOL_COMPILE compile_pool_jobs)
     endif ()
-    set_property(GLOBAL PROPERTY JOB_POOLS ${WK_POOLS})
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS ${WK_POOLS})
 
     # -----------------------------------------------------------------------------
     # Create derived sources directories

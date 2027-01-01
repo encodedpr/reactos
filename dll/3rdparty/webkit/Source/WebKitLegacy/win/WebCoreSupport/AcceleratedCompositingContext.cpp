@@ -57,25 +57,25 @@ AcceleratedCompositingContext::AcceleratedCompositingContext(WebView& webView)
 {
 }
 
-static IntSize getWebViewSize(WebView& webView)
-{
-    RECT r;
-    webView.frameRect(&r);
-    return IntSize(r.right - r.left, r.bottom - r.top);
-}
-
 void AcceleratedCompositingContext::initialize()
 {
     if (m_rootLayer)
         return;
 
-    IntSize pageSize = getWebViewSize(m_webView);
-
     m_window = m_webView.viewWindow();
-
-    if (!m_window)
+    RECT r;
+    if (!m_window || !::GetClientRect(m_window, &r))
         return;
 
+    // A root layer indicates successful initialization on subsequent calls.
+    if (!m_context)
+        m_context = GLContext::createContextForWindow(m_window);
+    if (!m_context || !m_context->canRenderToDefaultFramebuffer() || !m_context->makeContextCurrent()) {
+        m_context = nullptr;
+        return;
+    }
+
+    IntSize pageSize(r.right, r.bottom);
     m_rootLayer = GraphicsLayer::create(nullptr, *this);
     m_rootLayer->setDrawsContent(false);
     m_rootLayer->setSize(pageSize);
@@ -97,15 +97,6 @@ void AcceleratedCompositingContext::initialize()
 
     m_rootLayer->addChild(*m_nonCompositedContentLayer);
     m_nonCompositedContentLayer->setNeedsDisplay();
-
-    // The creation of the TextureMapper needs an active OpenGL context.
-    if (!m_context)
-        m_context = GLContext::createContextForWindow(m_window);
-
-    if (!m_context)
-        return;
-
-    m_context->makeContextCurrent();
 
     m_textureMapper = TextureMapperGL::create();
 
@@ -230,7 +221,7 @@ void AcceleratedCompositingContext::setRootCompositingLayer(GraphicsLayer* graph
 
     // Add the accelerated layer tree hierarchy.
     initialize();
-    if (!m_window)
+    if (!enabled())
         return;
 
     m_nonCompositedContentLayer->removeAllChildren();

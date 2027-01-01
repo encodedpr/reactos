@@ -400,7 +400,7 @@ list(APPEND WebKitLegacy_PRIVATE_LIBRARIES
     WebKitLegacyGUID
     WindowsCodecs
     Winmm
-    dxguid
+    dxguid.lib
 )
 
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} /SUBSYSTEM:WINDOWS /FORCE:MULTIPLE")

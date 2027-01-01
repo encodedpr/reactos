@@ -167,9 +167,10 @@ list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
 )
 
 list(APPEND WebCore_LIBRARIES
-    crypt32
-    iphlpapi
-    usp10
+    crypt32.lib
+    iphlpapi.lib
+    usp10.lib
+    ws2_32.lib
 )
 
 
@@ -214,14 +215,14 @@ if (ENABLE_VIDEO AND USE_MEDIA_FOUNDATION)
     #  LINK : warning LNK4199: /DELAYLOAD:mf.dll ignored; no imports found from mf.dll
     add_library(MediaFoundation INTERFACE)
     target_link_libraries(MediaFoundation INTERFACE
-        d3d9
-        delayimp
-        dxva2
-        evr
-        mf
-        mfplat
-        mfuuid
-        strmiids
+        d3d9.lib
+        delayimp.lib
+        dxva2.lib
+        evr.lib
+        mf.lib
+        mfplat.lib
+        mfuuid.lib
+        strmiids.lib
     )
     target_link_options(MediaFoundation INTERFACE
         /DELAYLOAD:d3d9.dll
@@ -245,7 +246,7 @@ endif ()
 
 list(APPEND WebCoreTestSupport_LIBRARIES
     Cairo::Cairo
-    shlwapi
+    shlwapi.lib
 )
 
 file(COPY

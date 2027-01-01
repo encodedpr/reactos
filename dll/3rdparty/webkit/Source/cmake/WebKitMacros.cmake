@@ -96,13 +96,13 @@ endmacro()
 macro(WEBKIT_FRAMEWORK_DECLARE _target)
     # add_library() without any source files triggers CMake warning
     # Addition of dummy "source" file does not result in any changes in generated build.ninja file
-    add_library(${_target} ${${_target}_LIBRARY_TYPE} "${CMAKE_BINARY_DIR}/cmakeconfig.h")
+    add_library(${_target} ${${_target}_LIBRARY_TYPE} "${WebKit_BINARY_DIR}/cmakeconfig.h")
 endmacro()
 
 macro(WEBKIT_LIBRARY_DECLARE _target)
     # add_library() without any source files triggers CMake warning
     # Addition of dummy "source" file does not result in any changes in generated build.ninja file
-    add_library(${_target} ${${_target}_LIBRARY_TYPE} "${CMAKE_BINARY_DIR}/cmakeconfig.h")
+    add_library(${_target} ${${_target}_LIBRARY_TYPE} "${WebKit_BINARY_DIR}/cmakeconfig.h")
 
     if (${_target}_LIBRARY_TYPE STREQUAL "OBJECT")
         list(APPEND ${_target}_INTERFACE_LIBRARIES $<TARGET_OBJECTS:${_target}>)
@@ -110,7 +110,7 @@ macro(WEBKIT_LIBRARY_DECLARE _target)
 endmacro()
 
 macro(WEBKIT_EXECUTABLE_DECLARE _target)
-    add_executable(${_target} "${CMAKE_BINARY_DIR}/cmakeconfig.h")
+    add_executable(${_target} "${WebKit_BINARY_DIR}/cmakeconfig.h")
 endmacro()
 
 # Private macro for setting the properties of a target.
@@ -390,7 +390,7 @@ macro(WEBKIT_WRAP_EXECUTABLE _target)
         set(_wrapped_target_name ${_target}Lib)
     endif ()
 
-    add_library(${_wrapped_target_name} SHARED "${CMAKE_BINARY_DIR}/cmakeconfig.h")
+    add_library(${_wrapped_target_name} SHARED "${WebKit_BINARY_DIR}/cmakeconfig.h")
 
     _WEBKIT_TARGET_LINK_FRAMEWORK(${_target})
     _WEBKIT_TARGET(${_target} ${_wrapped_target_name})

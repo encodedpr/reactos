@@ -105,8 +105,9 @@ my @args = (File::Spec->catfile($scriptDir, 'generate-bindings.pl'),
 push @args, map { ('--include', $_) } @idlDirectories;
 push @args, '--supplementalDependencyFile', $supplementalDependencyFile if $supplementalDependencyFile;
 
-my %directoryCache;
-buildDirectoryCache();
+# Use CMake's IDL list before walking the source tree under MSYS.
+my %directoryCache = map { basename($_) => $_ } @ppIDLFiles;
+my $scannedDirectories = 0;
 
 my @idlFilesToUpdate = grep &{sub {
     if (defined($oldSupplements{$_})
@@ -201,6 +202,10 @@ sub implicitDependencies
     close($fh) or die;
     my (undef, $deps) = split(/ : /, $firstLine);
     my @deps = split(/\s+/, $deps);
+    if (!$scannedDirectories && grep { !exists $directoryCache{$_} } @deps) {
+        buildDirectoryCache();
+        $scannedDirectories = 1;
+    }
     return map { $directoryCache{$_} or () } @deps;
 }
 

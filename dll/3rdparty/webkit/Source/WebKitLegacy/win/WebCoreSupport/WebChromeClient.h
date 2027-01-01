@@ -130,6 +130,9 @@ public:
     void setCursorHiddenUntilMouseMoves(bool) final;
     void setLastSetCursorToCurrentCursor() final;
 
+#if USE(TEXTURE_MAPPER_GL)
+    CompositingTriggerFlags allowedCompositingTriggers() const final;
+#endif
     // Pass 0 as the GraphicsLayer to detatch the root layer.
     void attachRootGraphicsLayer(WebCore::Frame&, WebCore::GraphicsLayer*) final;
     void attachViewOverlayGraphicsLayer(WebCore::GraphicsLayer*) final;

@@ -102,6 +102,7 @@ sub applyPreprocessor
     my @documentContent = <PP_OUT>;
     close PP_OUT;
     waitpid($pid, 0);
+    die "Preprocessing failed for $fileName (status $?)" if $?;
     return @documentContent;
 }
 

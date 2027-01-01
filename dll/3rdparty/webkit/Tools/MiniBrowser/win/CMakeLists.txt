@@ -1,5 +1,5 @@
 set(MiniBrowser_PRIVATE_INCLUDE_DIRECTORIES
-    ${CMAKE_BINARY_DIR}
+    ${WebKit_BINARY_DIR}
 )
 
 set(MiniBrowser_SOURCES
@@ -13,9 +13,9 @@ set(MiniBrowser_SOURCES
 
 set(MiniBrowser_PRIVATE_DEFINITIONS _UNICODE)
 set(MiniBrowser_PRIVATE_LIBRARIES
-    comctl32
-    shlwapi
-    user32
+    comctl32.lib
+    shlwapi.lib
+    user32.lib
 )
 set(MiniBrowser_FRAMEWORKS
     JavaScriptCore
@@ -56,13 +56,13 @@ if (ENABLE_WEBKIT)
         InjectedBundle.cpp
     )
     target_link_libraries(MiniBrowserInjectedBundle WebKit::WebKit)
-    target_include_directories(MiniBrowserInjectedBundle PRIVATE ${CMAKE_BINARY_DIR})
+    target_include_directories(MiniBrowserInjectedBundle PRIVATE ${WebKit_BINARY_DIR})
 endif ()
 
 WEBKIT_EXECUTABLE_DECLARE(MiniBrowser)
 WEBKIT_WRAP_EXECUTABLE(MiniBrowser
     SOURCES ${TOOLS_DIR}/win/DLLLauncher/DLLLauncherMain.cpp MiniBrowser.rc
-    LIBRARIES shlwapi
+    LIBRARIES shlwapi.lib
 )
 WEBKIT_EXECUTABLE(MiniBrowser)
 

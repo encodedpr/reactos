@@ -26,6 +26,7 @@
 #include "WebDocumentLoader.h"
 
 #include "WebKitDLL.h"
+#include <cstddef>
 
 using namespace WebCore;
 
@@ -40,6 +41,9 @@ WebDocumentLoader::WebDocumentLoader(const ResourceRequest& request, const Subst
 
 Ref<WebDocumentLoader> WebDocumentLoader::create(const ResourceRequest& request, const SubstituteData& data)
 {
+#if CPU(X86) && USE(SYSTEM_MALLOC)
+    static_assert(alignof(WebDocumentLoader) <= alignof(std::max_align_t));
+#endif
     return adoptRef(*new WebDocumentLoader(request, data));
 }
 

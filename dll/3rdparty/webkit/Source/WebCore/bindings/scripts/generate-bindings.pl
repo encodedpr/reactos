@@ -79,6 +79,27 @@ if (!$outputHeadersDirectory) {
     $outputHeadersDirectory = $outputDirectory;
 }
 
+my (%supplementalDependencies, %idlPaths);
+if ($supplementalDependencyFile) {
+    # The format of a supplemental dependency file:
+    #
+    # DOMWindow.idl P.idl Q.idl R.idl
+    # Document.idl S.idl
+    # Event.idl
+    # ...
+    #
+    # The above indicates that DOMWindow.idl is supplemented by P.idl, Q.idl and R.idl,
+    # Document.idl is supplemented by S.idl, and Event.idl is supplemented by no IDLs.
+    open FH, "< $supplementalDependencyFile" or die "Cannot open $supplementalDependencyFile\n";
+    while (my $line = <FH>) {
+        my ($idlFile, @followingIdlFiles) = split(/\s+/, $line);
+        next unless $idlFile;
+        $supplementalDependencies{fileparse($idlFile)} = [sort @followingIdlFiles];
+        $idlPaths{fileparse($_, ".idl")} = $_ for ($idlFile, @followingIdlFiles);
+    }
+    close FH;
+}
+
 generateBindings($_) for (@ARGV);
 
 sub generateBindings
@@ -90,26 +111,6 @@ sub generateBindings
         print "$generator: $targetIdlFile\n";
     }
     my $targetInterfaceName = fileparse($targetIdlFile, ".idl");
-
-    my $idlFound = 0;
-    my %supplementalDependencies;
-    if ($supplementalDependencyFile) {
-        # The format of a supplemental dependency file:
-        #
-        # DOMWindow.idl P.idl Q.idl R.idl
-        # Document.idl S.idl
-        # Event.idl
-        # ...
-        #
-        # The above indicates that DOMWindow.idl is supplemented by P.idl, Q.idl and R.idl,
-        # Document.idl is supplemented by S.idl, and Event.idl is supplemented by no IDLs.
-        open FH, "< $supplementalDependencyFile" or die "Cannot open $supplementalDependencyFile\n";
-        while (my $line = <FH>) {
-            my ($idlFile, @followingIdlFiles) = split(/\s+/, $line);
-            $supplementalDependencies{fileparse($idlFile)} = [sort @followingIdlFiles] if $idlFile;
-        }
-        close FH;
-    }
 
     my $input;
     {
@@ -128,6 +129,6 @@ sub generateBindings
     my $targetDocument = $targetParser->Parse($targetIdlFile, $defines, $preprocessor, $idlAttributes);
 
     # Generate desired output for the target IDL file.
-    my $codeGen = CodeGenerator->new(\@idlDirectories, $generator, $outputDirectory, $outputHeadersDirectory, $preprocessor, $writeDependencies, $verbose, $targetIdlFile, $idlAttributes, \%supplementalDependencies);
+    my $codeGen = CodeGenerator->new(\@idlDirectories, $generator, $outputDirectory, $outputHeadersDirectory, $preprocessor, $writeDependencies, $verbose, $targetIdlFile, $idlAttributes, \%supplementalDependencies, \%idlPaths);
     $codeGen->ProcessDocument($targetDocument, $defines);
 }

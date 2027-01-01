@@ -28,7 +28,7 @@ macro(find_package package)
     if (USE_APPLE_ICU AND "${package}" STREQUAL "ICU")
         set(_found_package ON)
 
-        set(ICU_INCLUDE_DIRS ${CMAKE_BINARY_DIR}/ICU/Headers)
+        set(ICU_INCLUDE_DIRS ${WebKit_BINARY_DIR}/ICU/Headers)
 
         # Apple just has a single tbd/dylib for ICU.
         find_library(ICU_I18N_LIBRARY icucore)

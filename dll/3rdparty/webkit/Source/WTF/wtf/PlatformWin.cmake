@@ -41,8 +41,8 @@ list(APPEND WTF_SOURCES
 
 list(APPEND WTF_LIBRARIES
     DbgHelp
-    shlwapi
-    winmm
+    shlwapi.lib
+    winmm.lib
 )
 
 if (USE_CF)

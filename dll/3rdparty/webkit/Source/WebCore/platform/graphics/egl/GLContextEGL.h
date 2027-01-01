@@ -36,6 +36,11 @@ struct wl_egl_window;
 struct wpe_renderer_backend_egl_offscreen_target;
 #endif
 
+#if OS(WINDOWS)
+// ANGLE declares these function pointers with __stdcall on x86.
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#else
 typedef intptr_t EGLAttrib;
 typedef unsigned EGLBoolean;
 typedef void *EGLClientBuffer;
@@ -59,6 +64,7 @@ typedef EGLImageKHR (*PFNEGLCREATEIMAGEKHRPROC) (EGLDisplay, EGLContext, EGLenum
 #endif
 #if !defined(PFNEGLDESTROYIMAGEKHRPROC)
 typedef EGLBoolean (*PFNEGLDESTROYIMAGEKHRPROC) (EGLDisplay, EGLImageKHR);
+#endif
 #endif
 
 namespace WebCore {

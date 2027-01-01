@@ -39,7 +39,7 @@ using PushSubscriptionIdentifier = ObjectIdentifier<PushSubscriptionIdentifierTy
 struct PushSubscriptionSetIdentifier {
     String bundleIdentifier;
     String pushPartition;
-    Markable<UUID> dataStoreIdentifier;
+    Markable<WTF::UUID> dataStoreIdentifier;
 
     bool operator==(const PushSubscriptionSetIdentifier&) const;
     void add(Hasher&, const PushSubscriptionSetIdentifier&);
