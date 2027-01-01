@@ -3,6 +3,7 @@
  * LICENSE:     See COPYING in the top level directory
  * PURPOSE:     Miniport functions
  * COPYRIGHT:   Copyright 2005 Hervé Poussineau <hpoussin@reactos.org>
+ *              Copyright 2026 Samuel Serapión Vega
  */
 
 #include "pciidex.h"
@@ -126,7 +127,7 @@ PciIdeXSetBusData(
      */
     KeAcquireSpinLock(&Controller->Lock, &OldIrql);
 
-    Status = PciIdeXGetBusData(DeviceExtension, Buffer, ConfigDataOffset, BufferLength);
+    Status = PciIdeXGetBusData(DeviceExtension, CurrentBuffer, ConfigDataOffset, BufferLength);
     if (!NT_SUCCESS(Status))
         goto Cleanup;
 
