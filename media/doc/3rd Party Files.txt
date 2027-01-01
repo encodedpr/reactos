@@ -317,6 +317,12 @@ Used Version: 2.1.2008.206
 License: GPL-2.0 (https://spdx.org/licenses/GPL-2.0.html)
 URL: https://vfd.sourceforge.net/
 
+Title: WebKit (WinCairo, WebKitLegacy and MiniBrowser)
+Path: dll/3rdparty/webkit
+Used Version: 260396@main (7ca0c691aba64dd3dfba3a207f0381e13873a5cf)
+License: BSD and LGPL, see individual files and bundled third-party licenses
+URL: https://github.com/WebKit/WebKit/tree/7ca0c691aba64dd3dfba3a207f0381e13873a5cf
+
 Title: libdxg - WDDM Headers
 Path: sdk/include/psdk/d3dukmdt.h
 Path: sdk/include/psdk/d3dkmdt.h
