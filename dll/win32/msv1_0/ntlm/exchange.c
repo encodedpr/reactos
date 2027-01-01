@@ -108,13 +108,29 @@ EqualDigest(const BYTE *Left, const BYTE *Right)
     return Difference == 0;
 }
 
+static VOID
+SetResponseKey(PNTLM_IDENTITY Id, const BYTE *Verifier)
+{
+    HMAC_MD5_CTX Hmac;
+    ULONG Index;
+
+    /* NTOWFv2 uppercases the user name only. */
+    HMACMD5Init(&Hmac, Verifier, 16);
+    for (Index = 0; Index < Id->UserLength / sizeof(WCHAR); ++Index)
+    {
+        WCHAR Upper = RtlUpcaseUnicodeChar(Id->User[Index]);
+        HMACMD5Update(&Hmac, (const BYTE *)&Upper, sizeof(Upper));
+    }
+    HMACMD5Update(&Hmac, (const BYTE *)Id->Domain, Id->DomainLength);
+    HMACMD5Final(&Hmac, Id->ResponseKey);
+    RtlSecureZeroMemory(&Hmac, sizeof(Hmac));
+}
+
 NTSTATUS
 NtlmSetIdentity(PNTLM_IDENTITY Id, const SEC_WINNT_AUTH_IDENTITY_W *Input)
 {
-    HMAC_MD5_CTX Hmac;
     UNICODE_STRING Password;
     BYTE Hash[16];
-    ULONG Index;
     NTSTATUS Status;
 
     if (!Input || Input->Flags != SEC_WINNT_AUTH_IDENTITY_UNICODE ||
@@ -128,25 +144,14 @@ NtlmSetIdentity(PNTLM_IDENTITY Id, const SEC_WINNT_AUTH_IDENTITY_W *Input)
     Status = SystemFunction007(&Password, Hash);
     if (NT_SUCCESS(Status))
     {
-        /* Only the user name is uppercased in NTOWFv2. Retain the exact domain. */
-        HMACMD5Init(&Hmac, Hash, sizeof(Hash));
-        for (Index = 0; Index < Input->UserLength; ++Index)
-        {
-            WCHAR Upper = RtlUpcaseUnicodeChar(Input->User[Index]);
-            HMACMD5Update(&Hmac, (const BYTE *)&Upper, sizeof(Upper));
-        }
         Id->UserLength = (USHORT)(Input->UserLength * sizeof(WCHAR));
         Id->DomainLength = (USHORT)(Input->DomainLength * sizeof(WCHAR));
         RtlCopyMemory(Id->User, Input->User, Id->UserLength);
         Id->User[Input->UserLength] = UNICODE_NULL;
         if (Id->DomainLength)
-        {
             RtlCopyMemory(Id->Domain, Input->Domain, Id->DomainLength);
-            HMACMD5Update(&Hmac, (const BYTE *)Id->Domain, Id->DomainLength);
-        }
         Id->Domain[Input->DomainLength] = UNICODE_NULL;
-        HMACMD5Final(&Hmac, Id->ResponseKey);
-        RtlSecureZeroMemory(&Hmac, sizeof(Hmac));
+        SetResponseKey(Id, Hash);
     }
     RtlSecureZeroMemory(Hash, sizeof(Hash));
     return Status;
@@ -285,7 +290,7 @@ ComputeResponse(const NTLM_IDENTITY *Id, const BYTE *Challenge, const BYTE *Blob
     HMAC_MD5_CTX Hmac;
 
     HMACMD5Init(&Hmac, Id->ResponseKey, sizeof(Id->ResponseKey));
-    HMACMD5Update(&Hmac, Challenge + 24, 8);
+    HMACMD5Update(&Hmac, Challenge, MSV1_0_CHALLENGE_LENGTH);
     HMACMD5Update(&Hmac, Blob, Size);
     HMACMD5Final(&Hmac, Proof);
     HMACMD5Init(&Hmac, Id->ResponseKey, sizeof(Id->ResponseKey));
@@ -390,11 +395,173 @@ NtlmAuthenticate(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In, P
         Write16(Pairs + FlagsOffset - 2, sizeof(ULONG));
     }
     Write32(Pairs + FlagsOffset, AV_MIC);
-    ComputeResponse(Id, State->Challenge, Blob, NtLength - 16, Nt, State->Key);
+    ComputeResponse(Id, State->Challenge + 24, Blob, NtLength - 16, Nt, State->Key);
     ComputeMic(State, State->Key, Auth, Size, Auth + 72);
     State->Flags = Flags;
     Out->cbBuffer = Size;
     return STATUS_SUCCESS;
+}
+
+/* Wine's local authentication path (Kai Blin and Hans Leidekker for CodeWeavers)
+ * also uses an empty identity and a transcript MIC. Only a one-use, matched
+ * local context can reach this path. No account secret is needed or returned. */
+NTSTATUS
+NtlmLocalAuthenticate(PNTLM_EXCHANGE Client, PNTLM_EXCHANGE Server, PSecBuffer Out)
+{
+    BYTE *Auth = Out->pvBuffer;
+    ULONG Offset;
+
+    if (!Auth || Out->cbBuffer < AUTH_HEADER)
+        return SEC_E_BUFFER_TOO_SMALL;
+    if (!RtlGenRandom(Server->Key, sizeof(Server->Key)))
+        return SEC_E_INTERNAL_ERROR;
+    Client->Flags = Server->Flags;
+    RtlCopyMemory(Client->Key, Server->Key, sizeof(Client->Key));
+    RtlZeroMemory(Auth, AUTH_HEADER);
+    RtlCopyMemory(Auth, "NTLMSSP", 8);
+    Write32(Auth + 8, 3);
+    for (Offset = 12; Offset <= 52; Offset += 8)
+        SetField(Auth + Offset, AUTH_HEADER, 0);
+    Write32(Auth + 60, Server->Flags);
+    SetVersion(Auth + 64);
+    ComputeMic(Server, Server->Key, Auth, AUTH_HEADER, Auth + 72);
+    Out->cbBuffer = AUTH_HEADER;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+NtlmLocalAccept(PNTLM_EXCHANGE Server, PSecBuffer In)
+{
+    const BYTE *Auth = In->pvBuffer;
+    BYTE Mic[16];
+    ULONG Offset;
+    BOOLEAN Match;
+
+    if (!CheckMessage(In, 3, AUTH_HEADER, AUTH_HEADER) || Read32(Auth + 60) != Server->Flags)
+        return SEC_E_INVALID_TOKEN;
+    for (Offset = 12; Offset <= 52; Offset += 8)
+        if (Read16(Auth + Offset) || Read32(Auth + Offset + 4) != AUTH_HEADER)
+            return SEC_E_INVALID_TOKEN;
+    ComputeMic(Server, Server->Key, Auth, AUTH_HEADER, Mic);
+    Match = EqualDigest(Mic, Auth + 72);
+    RtlSecureZeroMemory(Mic, sizeof(Mic));
+    return Match ? STATUS_SUCCESS : SEC_E_LOGON_DENIED;
+}
+
+/* Runs in MSV1_0 inside LSA after SAM lookup. Only the network logon profile
+ * leaves this boundary. Never return an account verifier to the requester. */
+NTSTATUS
+NtlmValidateNetwork(PLSA_SAM_PWD_DATA Data, PSAMPR_USER_INFO_BUFFER Account)
+{
+    PMSV1_0_LM20_LOGON Logon = Data->LogonInfo;
+    const BYTE *Response = (const BYTE *)Logon->CaseSensitiveChallengeResponse.Buffer;
+    ULONG Size = Logon->CaseSensitiveChallengeResponse.Length;
+    NTLM_IDENTITY Identity = {0};
+    BYTE Proof[16], Key[16];
+    const BYTE *Time;
+    ULONG FlagsOffset;
+    NTSTATUS Status;
+
+    if (!Account->All.NtPasswordPresent || !Account->All.NtOwfPassword.Buffer ||
+        Account->All.NtOwfPassword.Length != sizeof(ENCRYPTED_NT_OWF_PASSWORD) ||
+        !Response || Size < 52 || Size > MAX_TOKEN || Response[16] != 1 || Response[17] != 1 ||
+        !Logon->UserName.Length || Logon->UserName.Length >= sizeof(Identity.User) ||
+        Logon->LogonDomainName.Length >= sizeof(Identity.Domain) ||
+        !RtlEqualUnicodeString(&Logon->UserName, (PCUNICODE_STRING)&Account->All.UserName, TRUE))
+        return STATUS_LOGON_FAILURE;
+    Status = CheckTargetInfo(Response + 44, Size - 48, &Time, &FlagsOffset);
+    if (Status != STATUS_SUCCESS || !Time || !RtlEqualMemory(Response + 24, Time, sizeof(FILETIME)))
+        return STATUS_LOGON_FAILURE;
+
+    Identity.UserLength = Logon->UserName.Length;
+    Identity.DomainLength = Logon->LogonDomainName.Length;
+    RtlCopyMemory(Identity.User, Logon->UserName.Buffer, Identity.UserLength);
+    if (Identity.DomainLength)
+        RtlCopyMemory(Identity.Domain, Logon->LogonDomainName.Buffer, Identity.DomainLength);
+    SetResponseKey(&Identity, (const BYTE *)Account->All.NtOwfPassword.Buffer);
+    ComputeResponse(&Identity, Logon->ChallengeToClient, Response + 16, Size - 16, Proof, Key);
+    Status = STATUS_WRONG_PASSWORD;
+    if (EqualDigest(Proof, Response))
+    {
+        Data->LogonType = NetLogonNtKey;
+        RtlCopyMemory(&Data->UserSessionKey, Key, sizeof(Key));
+        Status = STATUS_SUCCESS;
+    }
+    RtlSecureZeroMemory(&Identity, sizeof(Identity));
+    RtlSecureZeroMemory(Proof, sizeof(Proof));
+    RtlSecureZeroMemory(Key, sizeof(Key));
+    return Status;
+}
+
+/* Use the normal LSA network logon path, including account restrictions.
+ * The caller still verifies the MIC before publishing an SSPI context. */
+static NTSTATUS
+ValidateWithLsa(const NTLM_EXCHANGE *State, const BYTE *Auth, BYTE *Key)
+{
+    struct
+    {
+        MSV1_0_LM20_LOGON Logon;
+        WCHAR User[257], Domain[256];
+        BYTE Response[MAX_TOKEN];
+    } Request = {0};
+    PMSV1_0_LM20_LOGON Logon = &Request.Logon;
+    PMSV1_0_LM20_LOGON_PROFILE Profile = NULL;
+    LSA_STRING Name, Origin;
+    TOKEN_SOURCE Source = { "NTLM" };
+    QUOTA_LIMITS Quotas;
+    ULONG Package, Size = 0;
+    LUID LogonId;
+    HANDLE Lsa, Token = NULL;
+    NTSTATUS Status, SubStatus;
+
+    if (!Read16(Auth + 36) || (Read16(Auth + 36) & 1) || (Read16(Auth + 28) & 1) ||
+        Read16(Auth + 36) >= sizeof(Request.User) || Read16(Auth + 28) >= sizeof(Request.Domain))
+        return SEC_E_INVALID_TOKEN;
+    Status = LsaConnectUntrusted(&Lsa);
+    if (!NT_SUCCESS(Status))
+        return SEC_E_NO_AUTHENTICATING_AUTHORITY;
+    RtlInitAnsiString(&Name, MSV1_0_PACKAGE_NAME);
+    RtlInitAnsiString(&Origin, "NTLM");
+    Status = LsaLookupAuthenticationPackage(Lsa, &Name, &Package);
+    if (!NT_SUCCESS(Status) || !AllocateLocallyUniqueId(&Source.SourceIdentifier))
+    {
+        LsaDeregisterLogonProcess(Lsa);
+        return SEC_E_NO_AUTHENTICATING_AUTHORITY;
+    }
+    Logon->MessageType = MsV1_0NetworkLogon;
+    Logon->ParameterControl = MSV1_0_RETURN_PROFILE_PATH;
+    Logon->UserName.Buffer = Request.User;
+    Logon->UserName.Length = Logon->UserName.MaximumLength = Read16(Auth + 36);
+    RtlCopyMemory(Request.User, Auth + Read32(Auth + 40), Logon->UserName.Length);
+    Logon->LogonDomainName.Buffer = Request.Domain;
+    Logon->LogonDomainName.Length = Logon->LogonDomainName.MaximumLength = Read16(Auth + 28);
+    if (Logon->LogonDomainName.Length)
+        RtlCopyMemory(Request.Domain, Auth + Read32(Auth + 32), Logon->LogonDomainName.Length);
+    RtlCopyMemory(Logon->ChallengeToClient, State->Challenge + 24, MSV1_0_CHALLENGE_LENGTH);
+    Logon->CaseSensitiveChallengeResponse.Buffer = (PCHAR)Request.Response;
+    Logon->CaseSensitiveChallengeResponse.Length = Read16(Auth + 20);
+    Logon->CaseSensitiveChallengeResponse.MaximumLength = Read16(Auth + 20);
+    RtlCopyMemory(Request.Response, Auth + Read32(Auth + 24), Read16(Auth + 20));
+    Status = LsaLogonUser(Lsa, &Origin, Network, Package, &Request, sizeof(Request), NULL,
+                          &Source, (PVOID *)&Profile, &Size, &LogonId, &Token, &Quotas, &SubStatus);
+    RtlSecureZeroMemory(&Request, sizeof(Request));
+    LsaDeregisterLogonProcess(Lsa);
+    if (NT_SUCCESS(Status) && Token && Profile && Size >= sizeof(*Profile) &&
+        Profile->MessageType == MsV1_0Lm20LogonProfile)
+    {
+        RtlCopyMemory(Key, Profile->UserSessionKey, MSV1_0_USER_SESSION_KEY_LENGTH);
+        Status = STATUS_SUCCESS;
+    }
+    else
+        Status = SEC_E_LOGON_DENIED;
+    if (Token)
+        CloseHandle(Token);
+    if (Profile)
+    {
+        RtlSecureZeroMemory(Profile, Size);
+        LsaFreeReturnBuffer(Profile);
+    }
+    return Status;
 }
 
 NTSTATUS
@@ -406,7 +573,7 @@ NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In)
     USHORT Length;
     NTSTATUS Status;
 
-    if (!Id || !Id->UserLength)
+    if (Id && !Id->UserLength)
         return SEC_E_NO_CREDENTIALS;
     if (!State->NegotiateLength || State->NegotiateLength > sizeof(State->Negotiate) ||
         State->ChallengeLength < CHALLENGE_HEADER ||
@@ -423,10 +590,10 @@ NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In)
     if (Read32(Auth + 60) != State->Flags || Read16(Auth + 52) ||
         Read16(Auth + 12) != 24 || (Read16(Auth + 44) & 1))
         return SEC_E_INVALID_TOKEN;
-    if (Read16(Auth + 36) != Id->UserLength || Read16(Auth + 28) != Id->DomainLength ||
+    if (Id && (Read16(Auth + 36) != Id->UserLength || Read16(Auth + 28) != Id->DomainLength ||
         !RtlEqualMemory(Auth + Read32(Auth + 40), Id->User, Id->UserLength) ||
         (Id->DomainLength &&
-         !RtlEqualMemory(Auth + Read32(Auth + 32), Id->Domain, Id->DomainLength)))
+         !RtlEqualMemory(Auth + Read32(Auth + 32), Id->Domain, Id->DomainLength))))
         return SEC_E_LOGON_DENIED;
 
     Length = Read16(Auth + 20);
@@ -449,10 +616,25 @@ NtlmAccept(PNTLM_EXCHANGE State, const NTLM_IDENTITY *Id, PSecBuffer In)
         !RtlEqualMemory(Info, State->Challenge + Read32(State->Challenge + 44), Size - 12))
         return SEC_E_LOGON_DENIED;
 
-    ComputeResponse(Id, State->Challenge, Blob, Length - 16, Proof, Key);
+    if (Id)
+    {
+        ComputeResponse(Id, State->Challenge + 24, Blob, Length - 16, Proof, Key);
+        if (!EqualDigest(Proof, Response))
+        {
+            RtlSecureZeroMemory(Proof, sizeof(Proof));
+            RtlSecureZeroMemory(Key, sizeof(Key));
+            return SEC_E_LOGON_DENIED;
+        }
+    }
+    else
+    {
+        Status = ValidateWithLsa(State, Auth, Key);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
     ComputeMic(State, Key, Auth, In->cbBuffer, Mic);
     Status = SEC_E_LOGON_DENIED;
-    if (EqualDigest(Proof, Response) && EqualDigest(Mic, Auth + 72))
+    if (EqualDigest(Mic, Auth + 72))
     {
         RtlCopyMemory(State->Key, Key, sizeof(Key));
         Status = STATUS_SUCCESS;

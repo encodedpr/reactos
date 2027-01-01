@@ -20,6 +20,7 @@ typedef struct _NTLM_PROTECTION
 {
     NTLM_DIRECTION Send;
     NTLM_DIRECTION Receive;
+    BYTE SessionKey[16];
     ULONG Flags;
 } NTLM_PROTECTION, *PNTLM_PROTECTION;
 

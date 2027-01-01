@@ -27,6 +27,8 @@ NtlmAllocate(
         return NULL;
     }
 
+    if (Size > MAXULONG - NTLM_ALLOC_TAG_SIZE)
+        return NULL;
     Size += NTLM_ALLOC_TAG_SIZE;
 
     switch (NtlmMode)
@@ -47,6 +49,14 @@ NtlmAllocate(
             buffer = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, Size);
             break;
         }
+        /* LsaApInitializePackage supplies an AP dispatch table even when
+         * the security package entry points have never been initialized. */
+        case NtlmUnknownMode:
+            if (!UsePrivateLsaHeap && DispatchTable.AllocateLsaHeap && DispatchTable.FreeLsaHeap)
+                buffer = DispatchTable.AllocateLsaHeap(Size);
+            if (buffer)
+                RtlZeroMemory(buffer, Size);
+            break;
         default:
         {
             ERR("NtlmState unknown!\n");
@@ -54,6 +64,8 @@ NtlmAllocate(
         }
     }
 
+    if (!buffer)
+        return NULL;
     memcpy(buffer, NTLM_ALLOC_TAG, NTLM_ALLOC_TAG_SIZE);
     buffer = (PBYTE)buffer + NTLM_ALLOC_TAG_SIZE;
 
@@ -86,6 +98,9 @@ NtlmFree(
                 HeapFree(GetProcessHeap(), HEAP_ZERO_MEMORY, Buffer);
                 break;
             }
+            case NtlmUnknownMode:
+                DispatchTable.FreeLsaHeap(Buffer);
+                break;
             default:
             {
                 ERR("NtlmState unknown!\n");
@@ -214,7 +229,7 @@ NtlmUStrWriteToStruct(
     DstData->Length = SrcData->Length;
     DstData->MaximumLength = SrcData->Length;
     if (TerminateWith0)
-        SrcData->MaximumLength += sizeof(WCHAR);
+        DstData->MaximumLength += sizeof(WCHAR);
 
     return true;
 }

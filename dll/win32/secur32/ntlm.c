@@ -225,7 +225,15 @@ QueryCredentialA(PCredHandle Handle, ULONG Attribute, PVOID Buffer)
 SECURITY_STATUS SEC_ENTRY
 ntlm_DeleteSecurityContext(PCtxtHandle Handle)
 {
-    return Lsa && Handle ? Lsa->DeleteContext(Handle->dwLower) : SEC_E_INVALID_HANDLE;
+    SECURITY_STATUS Status;
+
+    if (!Lsa || !User || !Handle)
+        return SEC_E_INVALID_HANDLE;
+    /* An opening context may be deleted before it is mapped. */
+    Status = User->DeleteUserModeContext(Handle->dwLower);
+    if (Status != SEC_E_OK && Status != SEC_E_INVALID_HANDLE)
+        return Status;
+    return Lsa->DeleteContext(Handle->dwLower);
 }
 
 static SECURITY_STATUS
@@ -235,12 +243,12 @@ Dispatch(BOOLEAN Server, PCredHandle Cred, PCtxtHandle Old, ULONG Req, ULONG Rep
 {
     LSA_SEC_HANDLE Credential = Cred ? Cred->dwLower : 0;
     LSA_SEC_HANDLE Context = Old ? Old->dwLower : 0, Id;
-    SecBuffer Data;
+    SecBuffer Data = {0};
     TimeStamp Temp;
-    BOOLEAN Mapped;
+    BOOLEAN Mapped = FALSE;
     SECURITY_STATUS Status;
 
-    if (!Lsa || !New || !Attr)
+    if (!Lsa || !User || !New || !Attr)
         return SEC_E_INVALID_HANDLE;
     if (Server)
         Status = Lsa->AcceptLsaModeContext(Credential, Context, Input, Req, Rep,
@@ -250,6 +258,19 @@ Dispatch(BOOLEAN Server, PCredHandle Cred, PCtxtHandle Old, ULONG Req, ULONG Rep
         Status = Lsa->InitLsaModeContext(Credential, Context, NULL, Req, Rep, Input,
                                          &Id, Output, Attr, Expiry ? Expiry : &Temp,
                                          &Mapped, &Data);
+    if (Status == SEC_E_OK)
+    {
+        Status = Mapped ? User->InitUserModeContext(Id, &Data) : SEC_E_INTERNAL_ERROR;
+        /* An existing handle remains owned by the caller on a failed continuation. */
+        if (Status != SEC_E_OK && Id != Context)
+            Lsa->DeleteContext(Id);
+    }
+    if (Data.pvBuffer)
+    {
+        /* AllocateLsaHeap uses the process heap. Only the user copy survives. */
+        RtlSecureZeroMemory(Data.pvBuffer, Data.cbBuffer);
+        Release(Data.pvBuffer);
+    }
     if (Status == SEC_E_OK || Status == SEC_I_CONTINUE_NEEDED)
     {
         New->dwLower = Id;
@@ -443,6 +464,7 @@ SECUR32_initNTLMSP(VOID)
         !LsaTable->SpAcquireCredentialsHandle || !LsaTable->FreeCredentialsHandle ||
         !LsaTable->InitLsaModeContext || !LsaTable->AcceptLsaModeContext ||
         !LsaTable->DeleteContext || !UserTable->InstanceInit ||
+        !UserTable->InitUserModeContext || !UserTable->DeleteUserModeContext ||
         !UserTable->MakeSignature || !UserTable->VerifySignature || !UserTable->SealMessage ||
         !UserTable->UnsealMessage || !UserTable->SpQueryContextAttributes ||
         LsaTable->GetInfo(&InfoW) || LsaTable->Initialize(0, &Params, &Functions))

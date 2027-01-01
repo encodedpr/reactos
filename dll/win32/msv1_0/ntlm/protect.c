@@ -66,6 +66,7 @@ NtlmInitializeProtection(
 
     InitializeDirection(&State->Send, Key, !Server);
     InitializeDirection(&State->Receive, Key, Server);
+    RtlCopyMemory(State->SessionKey, Key, sizeof(State->SessionKey));
     State->Flags = Flags;
     return STATUS_SUCCESS;
 }
