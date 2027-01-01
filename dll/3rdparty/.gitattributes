@@ -1,0 +1,3 @@
+# Keep all upstream object contents unchanged during checkout.
+webkit/** -text -eol
+webkit/**/*.rc whitespace=cr-at-eol
