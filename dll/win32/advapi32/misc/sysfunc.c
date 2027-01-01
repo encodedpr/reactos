@@ -11,11 +11,18 @@
  */
 
 #include <advapi32.h>
+#if defined(_M_IX86) || defined(_M_X64)
+#include <intrin.h>
+#endif
 #include <ntsecapi.h>
 #include <ksecioctl.h>
 #include <md4.h>
 #include <md5.h>
 #include <rc4.h>
+#include <jitterentropy.h>
+#include <ndk/kefuncs.h>
+#include <symcrypt.h>
+#include <pseh/pseh2.h>
 
 static const unsigned char CRYPT_LMhash_Magic[8] =
     { 'K', 'G', 'S', '!', '@', '#', '$', '%' };
@@ -585,6 +592,102 @@ BOOL WINAPI SystemFunction035(LPCSTR lpszDllFilePath)
     return TRUE;
 }
 
+SYMCRYPT_ENVIRONMENT_DEFS(WindowsUsermodeWin8_1nLater);
+
+static CRITICAL_SECTION RandomLock = { NULL, -1, 0, 0, 0, 0 };
+static SYMCRYPT_RNG_AES_STATE RandomState;
+static ULONG Remaining;
+static ULONGLONG SeedTime;
+
+static BOOLEAN
+SeedRandom(VOID)
+{
+    const unsigned int Flags = JENT_DISABLE_INTERNAL_TIMER | JENT_FORCE_FIPS;
+    BYTE Seed[SYMCRYPT_RNG_AES_MIN_INSTANTIATE_SIZE];
+    struct rand_data *Collector;
+    BOOLEAN Success = FALSE;
+
+    if (jent_entropy_init_ex(0, Flags) != 0)
+        return FALSE;
+    Collector = jent_entropy_collector_alloc(0, Flags);
+    if (!Collector)
+        return FALSE;
+
+    /* SymCrypt requires 32 bytes of entropy and a fresh 16-byte nonce. */
+    if (jent_read_entropy(Collector, (char *)Seed, sizeof(Seed)) == sizeof(Seed))
+    {
+        SymCryptInit();
+        Success = SymCryptRngAesInstantiate(&RandomState, Seed, sizeof(Seed)) == SYMCRYPT_NO_ERROR;
+    }
+    RtlSecureZeroMemory(Seed, sizeof(Seed));
+    jent_entropy_collector_free(Collector);
+    return Success;
+}
+
+VOID
+RandomCleanup(VOID)
+{
+    if (Remaining)
+        SymCryptRngAesUninstantiate(&RandomState);
+    RtlDeleteCriticalSection(&RandomLock);
+}
+
+static BOOLEAN
+GetJitterRandom(PVOID Buffer, ULONG Length)
+{
+    volatile ULONG Offset = 0;
+
+#ifdef _M_IX86
+    if (!IsProcessorFeaturePresent(PF_RDTSC_INSTRUCTION_AVAILABLE))
+        return FALSE;
+#endif
+
+    /* Serialize access to the per-process generator, including reseeding. */
+    RtlEnterCriticalSection(&RandomLock);
+    _SEH2_TRY
+    {
+        while (Offset < Length)
+        {
+            ULONG Count;
+
+            /* Require fresh entropy after one minute or one MiB of output. */
+            if (Remaining &&
+                KiTickCountToMs(KiReadSystemTime(&SharedUserData->TickCount)) - SeedTime >= 60000)
+            {
+                SymCryptRngAesUninstantiate(&RandomState);
+                Remaining = 0;
+            }
+            if (!Remaining)
+            {
+                if (!SeedRandom())
+                {
+                    RtlSecureZeroMemory(Buffer, Offset);
+                    break;
+                }
+                Remaining = 1024 * 1024;
+                SeedTime = KiTickCountToMs(KiReadSystemTime(&SharedUserData->TickCount));
+            }
+            Count = min(Length - Offset, Remaining);
+            SymCryptRngAesGenerate(&RandomState, (PBYTE)Buffer + Offset, Count);
+            Remaining -= Count;
+            if (!Remaining)
+                SymCryptRngAesUninstantiate(&RandomState);
+            Offset += Count;
+        }
+    }
+    _SEH2_FINALLY
+    {
+        if (Offset != Length && Remaining)
+        {
+            SymCryptRngAesUninstantiate(&RandomState);
+            Remaining = 0;
+        }
+        RtlLeaveCriticalSection(&RandomLock);
+    }
+    _SEH2_END;
+    return Offset == Length;
+}
+
 /******************************************************************************
  * SystemFunction036   (ADVAPI32.@)
  *
@@ -595,51 +698,52 @@ BOOL WINAPI SystemFunction035(LPCSTR lpszDllFilePath)
  *  dwLen    [I] Number of random bytes to fetch.
  *
  * RETURNS
- *  Always TRUE in my tests
+ *  TRUE if the entire request was satisfied, FALSE otherwise.
  */
 BOOLEAN
 WINAPI
 SystemFunction036(PVOID pbBuffer, ULONG dwLen)
 {
-    ////////////////////////////////////////////////////////////////
-    //////////////////// B I G   W A R N I N G  !!! ////////////////
-    // This function will output numbers based on the tick count. //
-    // It will NOT OUTPUT CRYPTOGRAPHIC-SAFE RANDOM NUMBERS !!!    //
-    ////////////////////////////////////////////////////////////////
-
-    DWORD dwSeed;
-    PBYTE pBuffer;
-    ULONG uPseudoRandom;
-    LARGE_INTEGER time;
-    static ULONG uCounter = 17;
-
-    if(!pbBuffer || !dwLen)
-    {
-        /* This function always returns TRUE, even if invalid parameters were passed. (verified under WinXP SP2) */
+    if (!dwLen)
         return TRUE;
+    if (!pbBuffer)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
 
-    /* Get the first seed from the performance counter */
-    QueryPerformanceCounter(&time);
-    dwSeed = time.LowPart ^ time.HighPart ^ RtlUlongByteSwap(uCounter++);
-
-    /* We will access the buffer bytewise */
-    pBuffer = (PBYTE)pbBuffer;
-
-    do
+    /* CryptoAPI and BCrypt both call back here. */
+#if defined(_M_IX86) || defined(_M_X64)
+    if (IsProcessorFeaturePresent(PF_RDRAND_INSTRUCTION_AVAILABLE))
     {
-        /* Use the pseudo random number generator RtlRandom, which outputs a 4-byte value and a new seed */
-        uPseudoRandom = RtlRandom(&dwSeed);
+        ULONG Offset = 0;
+        unsigned int Word;
 
-        do
+        while (Offset < dwLen)
         {
-            /* Get each byte from the pseudo random number and store it in the buffer */
-            *pBuffer = (BYTE)(uPseudoRandom >> 8 * (dwLen % 3) & 0xFF);
-            ++pBuffer;
-        } while(--dwLen % 3);
-    } while(dwLen);
+            ULONG Size = min(sizeof(Word), dwLen - Offset);
+            ULONG Retries = 10;
 
-    return TRUE;
+            /* Intel DRNG guide, section 5.2.1. Only the status indicates success. */
+            while (!_rdrand32_step(&Word))
+            {
+                if (!Retries--)
+                {
+                    RtlSecureZeroMemory(pbBuffer, Offset);
+                    goto Fallback;
+                }
+            }
+            RtlCopyMemory((PBYTE)pbBuffer + Offset, &Word, Size);
+            Offset += Size;
+        }
+        return TRUE;
+    }
+Fallback:
+#endif
+    if (GetJitterRandom(pbBuffer, dwLen))
+        return TRUE;
+    SetLastError(NTE_FAIL);
+    return FALSE;
 }
 
 HANDLE KsecDeviceHandle;

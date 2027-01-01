@@ -15,6 +15,7 @@ extern BOOL RegCleanup(VOID);
 extern VOID UnloadNtMarta(VOID);
 extern VOID CloseKsecDdHandle(VOID);
 extern VOID CloseWmiDevice(VOID);
+extern VOID RandomCleanup(VOID);
 
 BOOL
 WINAPI
@@ -36,6 +37,8 @@ DllMain(
             UnloadNtMarta();
             CloseKsecDdHandle();
             CloseWmiDevice();
+            if (!reserved)
+                RandomCleanup();
             break;
     }
 
