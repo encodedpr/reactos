@@ -108,7 +108,6 @@ push @args, '--supplementalDependencyFile', $supplementalDependencyFile if $supp
 # Use CMake's IDL list before walking the source tree under MSYS.
 my %directoryCache = map { basename($_) => $_ } @ppIDLFiles;
 my $scannedDirectories = 0;
-$ENV{WEBKIT_IDL_LIST} = $ppIDLFilesList if @ppIDLFiles;
 
 my @idlFilesToUpdate = grep &{sub {
     if (defined($oldSupplements{$_})

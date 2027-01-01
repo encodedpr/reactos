@@ -120,7 +120,6 @@ my %svgAttributesInHTMLHash = (
 
 # Cache of IDL file pathnames.
 my $idlFiles;
-my %listedIDLFiles;
 my $cachedInterfaces = {};
 my $cachedExtendedAttributes = {};
 my $cachedExternalDictionaries = {};
@@ -153,6 +152,9 @@ sub new
     $targetIdlFilePath = shift;
     $idlAttributes = shift;
     $supplementalDependencies = shift;
+    # The supplemental dependency file already indexes the interfaces for this build.
+    my $paths = shift;
+    $idlFiles = $paths if $paths && %$paths;
 
     bless($reference, $object);
     return $reference;
@@ -561,16 +563,6 @@ sub IDLFileForInterface
     my $object = shift;
     my $interfaceName = shift;
 
-    if ($ENV{WEBKIT_IDL_LIST}) {
-        unless (%listedIDLFiles) {
-            open my $list, '<', $ENV{WEBKIT_IDL_LIST} or die "$ENV{WEBKIT_IDL_LIST}: $!";
-            while (my $path = <$list>) {
-                $path =~ s/\s+$//;
-                $listedIDLFiles{basename($path, '.idl')} = $path;
-            }
-        }
-        return $listedIDLFiles{$interfaceName} if exists $listedIDLFiles{$interfaceName};
-    }
     unless ($idlFiles) {
         my $sourceRoot = $ENV{SOURCE_ROOT};
         my @directories = map { $_ = "$sourceRoot/$_" if $sourceRoot && -d "$sourceRoot/$_"; $_ } @$useDirectories;
