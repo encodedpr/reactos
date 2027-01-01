@@ -321,10 +321,19 @@ class CDownloaderProgress : public CWindowImpl<CDownloaderProgress, CWindow, CCo
 
         /* draw our nifty progress text over it */
         SelectFont(hdcMem, GetStockFont(DEFAULT_GUI_FONT));
-        DrawShadowText(
-            hdcMem, m_szProgressText.GetString(), m_szProgressText.GetLength(), &myRect,
-            DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_SINGLELINE, GetSysColor(COLOR_CAPTIONTEXT),
-            GetSysColor(COLOR_3DDKSHADOW), 1, 1);
+        if (pDrawShadowText)
+        {
+            pDrawShadowText(
+                hdcMem, m_szProgressText.GetString(), m_szProgressText.GetLength(), &myRect,
+                DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_SINGLELINE, GetSysColor(COLOR_CAPTIONTEXT),
+                GetSysColor(COLOR_3DDKSHADOW), 1, 1);
+        }
+        else
+        {
+            DrawTextW(
+                hdcMem, m_szProgressText.GetString(), m_szProgressText.GetLength(), &myRect,
+                DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_SINGLELINE);
+        }
 
         /* transfer the off-screen DC to the screen */
         BitBlt(hDC, 0, 0, win_width, win_height, hdcMem, 0, 0, SRCCOPY);
@@ -552,10 +561,31 @@ AskContinueWithCert(HWND hwndOwner, LPCSTR pszText, const CERT_SIMPLE_CHAIN *pSi
 static inline VOID
 MessageBox_LoadString(HWND hOwnerWnd, INT StringID)
 {
+    CStringW szTitle;
     CStringW szMsgText;
+    CStringW szInstruction;
     if (szMsgText.LoadStringW(StringID))
     {
-        MessageBoxW(hOwnerWnd, szMsgText.GetString(), NULL, MB_OK | MB_ICONERROR);
+        if (pTaskDialogIndirect &&
+            szInstruction.LoadStringW(IDS_DOWNLOAD_ERROR) && szTitle.LoadStringW(IDS_APPTITLE))
+        {
+            int nButtonPressed = 0;
+            TASKDIALOGCONFIG config = {0};
+            config.cbSize = sizeof(config);
+            config.hInstance = hInst;
+            config.dwCommonButtons = TDCBF_OK_BUTTON;
+            config.pszMainIcon = TD_ERROR_ICON;
+            config.pszMainInstruction = szInstruction.GetString();
+            config.pszContent = szMsgText.GetString();
+            config.pszWindowTitle = szTitle.GetString();
+            config.hwndParent = hOwnerWnd;
+
+            pTaskDialogIndirect(&config, &nButtonPressed, NULL, NULL);
+        }
+        else
+        {
+            MessageBoxW(hOwnerWnd, szMsgText.GetString(), NULL, MB_OK | MB_ICONERROR);
+        }
     }
 }
 

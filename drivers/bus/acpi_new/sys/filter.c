@@ -317,8 +317,14 @@ UacpiNtFilterQueryCapabilities(
         Capabilities->Size >= sizeof(*Capabilities) &&
         Filter->Node)
     {
+        uacpi_u64 Sun;
+
         /* Use the same validated _PRW as WAIT_WAKE, retaining the bus driver's limits. */
         UacpiNtPowerMergeWakeCaps(&Filter->Wake, Capabilities, TRUE);
+
+        /* The firmware's slot number wins over the one from the bus */
+        if (uacpi_likely_success(uacpi_eval_simple_integer(Filter->Node, "_SUN", &Sun)))
+            Capabilities->UINumber = (ULONG)Sun;
     }
 
     return UacpiNtCompleteIrp(Irp, Status, Irp->IoStatus.Information);

@@ -213,7 +213,8 @@ static
 NTSTATUS
 IopCreateDeviceInstancePath(
     _In_ PDEVICE_NODE DeviceNode,
-    _Out_ PUNICODE_STRING InstancePath)
+    _Out_ PUNICODE_STRING InstancePath,
+    _Out_ PDEVICE_CAPABILITIES DeviceCapabilities)
 {
     IO_STATUS_BLOCK IoStatusBlock;
     UNICODE_STRING DeviceId;
@@ -221,7 +222,6 @@ IopCreateDeviceInstancePath(
     IO_STACK_LOCATION Stack;
     NTSTATUS Status;
     UNICODE_STRING ParentIdPrefix = { 0, 0, NULL };
-    DEVICE_CAPABILITIES DeviceCapabilities;
     BOOLEAN IsValidID;
 
     DPRINT("Sending IRP_MN_QUERY_ID.BusQueryDeviceID to device stack\n");
@@ -249,7 +249,7 @@ IopCreateDeviceInstancePath(
 
     DPRINT("Sending IRP_MN_QUERY_CAPABILITIES to device stack (after enumeration)\n");
 
-    Status = IopQueryDeviceCapabilities(DeviceNode, &DeviceCapabilities);
+    Status = IopQueryDeviceCapabilities(DeviceNode, DeviceCapabilities);
     if (!NT_SUCCESS(Status))
     {
         if (Status != STATUS_NOT_SUPPORTED)
@@ -261,14 +261,14 @@ IopCreateDeviceInstancePath(
     }
 
     /* This bit is only check after enumeration */
-    if (DeviceCapabilities.HardwareDisabled)
+    if (DeviceCapabilities->HardwareDisabled)
     {
         /* FIXME: Cleanup device */
         RtlFreeUnicodeString(&DeviceId);
         return STATUS_PLUGPLAY_NO_DEVICE;
     }
 
-    if (!DeviceCapabilities.UniqueID)
+    if (!DeviceCapabilities->UniqueID)
     {
         /* Device has not a unique ID. We need to prepend parent bus unique identifier */
         DPRINT("Instance ID is not unique\n");
@@ -857,6 +857,45 @@ Cleanup:
     return Status;
 }
 
+/**
+ * @brief
+ * Stores the capabilities and the slot number of a device in its instance key.
+ */
+static
+VOID
+NTAPI
+IopSaveDeviceCapabilities(
+    _In_ PDEVICE_NODE DeviceNode,
+    _In_ PDEVICE_CAPABILITIES DeviceCaps,
+    _In_ HANDLE InstanceKey)
+{
+    UNICODE_STRING CapabilitiesName = RTL_CONSTANT_STRING(L"Capabilities");
+    UNICODE_STRING UINumberName = RTL_CONSTANT_STRING(L"UINumber");
+
+    PAGED_CODE();
+
+    ZwSetValueKey(InstanceKey,
+                  &CapabilitiesName,
+                  0,
+                  REG_DWORD,
+                  &DeviceNode->CapabilityFlags,
+                  sizeof(DeviceNode->CapabilityFlags));
+
+    /* The device may have had a slot number before */
+    if (DeviceCaps->UINumber == MAXULONG)
+    {
+        ZwDeleteValueKey(InstanceKey, &UINumberName);
+        return;
+    }
+
+    ZwSetValueKey(InstanceKey,
+                  &UINumberName,
+                  0,
+                  REG_DWORD,
+                  &DeviceCaps->UINumber,
+                  sizeof(DeviceCaps->UINumber));
+}
+
 NTSTATUS
 NTAPI
 IopQueryDeviceCapabilities(PDEVICE_NODE DeviceNode,
@@ -866,7 +905,6 @@ IopQueryDeviceCapabilities(PDEVICE_NODE DeviceNode,
     IO_STACK_LOCATION Stack;
     NTSTATUS Status;
     HANDLE InstanceKey;
-    UNICODE_STRING ValueName;
 
     /* Set up the Header */
     RtlZeroMemory(DeviceCaps, sizeof(DEVICE_CAPABILITIES));
@@ -930,30 +968,14 @@ IopQueryDeviceCapabilities(PDEVICE_NODE DeviceNode,
     else
         DeviceNode->UserFlags &= ~DNUF_DONT_SHOW_IN_UI;
 
+    /* A new device has no instance key yet, PiInitializeDevNode saves them later */
+    if (DeviceNode->InstancePath.Length == 0)
+        return STATUS_SUCCESS;
+
     Status = IopCreateDeviceKeyPath(&DeviceNode->InstancePath, REG_OPTION_NON_VOLATILE, &InstanceKey);
     if (NT_SUCCESS(Status))
     {
-        /* Set 'Capabilities' value */
-        RtlInitUnicodeString(&ValueName, L"Capabilities");
-        Status = ZwSetValueKey(InstanceKey,
-                               &ValueName,
-                               0,
-                               REG_DWORD,
-                               &DeviceNode->CapabilityFlags,
-                               sizeof(ULONG));
-
-        /* Set 'UINumber' value */
-        if (DeviceCaps->UINumber != MAXULONG)
-        {
-            RtlInitUnicodeString(&ValueName, L"UINumber");
-            Status = ZwSetValueKey(InstanceKey,
-                                   &ValueName,
-                                   0,
-                                   REG_DWORD,
-                                   &DeviceCaps->UINumber,
-                                   sizeof(ULONG));
-        }
-
+        IopSaveDeviceCapabilities(DeviceNode, DeviceCaps, InstanceKey);
         ZwClose(InstanceKey);
     }
 
@@ -1272,6 +1294,7 @@ PiInitializeDevNode(
     HANDLE InstanceKey = NULL;
     UNICODE_STRING InstancePathU;
     PDEVICE_OBJECT OldDeviceObject;
+    DEVICE_CAPABILITIES DeviceCapabilities;
 
     DPRINT("PiProcessNewDevNode(%p)\n", DeviceNode);
     DPRINT("PDO 0x%p\n", DeviceNode->PhysicalDeviceObject);
@@ -1281,7 +1304,7 @@ PiInitializeDevNode(
      * return STATUS_SUCCESS.
      */
 
-    Status = IopCreateDeviceInstancePath(DeviceNode, &InstancePathU);
+    Status = IopCreateDeviceInstancePath(DeviceNode, &InstancePathU, &DeviceCapabilities);
     if (!NT_SUCCESS(Status))
     {
         if (Status != STATUS_PLUGPLAY_NO_DEVICE)
@@ -1323,6 +1346,8 @@ PiInitializeDevNode(
         /* We have to return success otherwise we abort the traverse operation */
         return STATUS_SUCCESS;
     }
+
+    IopSaveDeviceCapabilities(DeviceNode, &DeviceCapabilities, InstanceKey);
 
     IopQueryHardwareIds(DeviceNode, InstanceKey);
 
