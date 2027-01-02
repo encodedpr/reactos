@@ -298,6 +298,24 @@ TestLsa(PSECPKG_FUNCTION_TABLE Lsa, PSECPKG_USER_FUNCTION_TABLE User)
     Functions.GetClientInfo = GetClientInfo;
     Status = Lsa->Initialize(1, &Parameters, &Functions);
     ok_ntstatus(Status, STATUS_SUCCESS);
+    /* The standalone SSP table is not a logon authority. */
+    if (Lsa->AcceptCredentials)
+    {
+        SECPKG_PRIMARY_CRED Primary = {0};
+        WCHAR Text[] = L"SspiTest";
+        UNICODE_STRING Name = {sizeof(Text) - sizeof(WCHAR), sizeof(Text), Text};
+
+        ok_ntstatus(Lsa->AcceptCredentials(Interactive, &Name, NULL, NULL),
+                    STATUS_INVALID_PARAMETER);
+        ok_ntstatus(Lsa->AcceptCredentials(Interactive, &Name, &Primary, NULL),
+                    STATUS_INVALID_PARAMETER);
+        Primary.LogonId.LowPart = 1;
+        Primary.DownlevelName = Name;
+        ok_ntstatus(Lsa->AcceptCredentials(Interactive, &Name, &Primary, NULL),
+                    STATUS_NO_SUCH_LOGON_SESSION);
+    }
+    else
+        ok(0, "No credential callback\n");
     TestUser(User);
     if (Status != STATUS_SUCCESS)
         return;
