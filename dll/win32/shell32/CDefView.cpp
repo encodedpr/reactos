@@ -2935,7 +2935,10 @@ LRESULT CDefView::OnChangeNotify(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL &
     HRESULT hr;
     PITEMID_CHILD child0 = NULL, child1 = NULL;
     CComHeapPtr<ITEMIDLIST_RELATIVE> pidl0Temp, pidl1Temp;
-    if (lEvent != SHCNE_UPDATEIMAGE && lEvent < SHCNE_EXTENDED_EVENT)
+    // A rescan of the current folder has no child IDL, even at a drive root.
+    const bool refreshFolder = lEvent == SHCNE_UPDATEDIR && Pidls[0] &&
+                               ILIsEqual(m_pidlParent, Pidls[0]);
+    if (!refreshFolder && lEvent != SHCNE_UPDATEIMAGE && lEvent < SHCNE_EXTENDED_EVENT)
     {
         if (_ILIsSpecialFolder(Pidls[0]) || ILIsParentOrSpecialParent(m_pidlParent, Pidls[0]))
         {

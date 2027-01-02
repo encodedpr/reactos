@@ -21,6 +21,14 @@ static LUID Logon;
 static SMBFS_REQUEST Request;
 static SMBFS_REPLY Reply;
 static MINIRDR_DISPATCH Ops;
+static PNOTIFY_SYNC NotifySync;
+static UNICODE_STRING WatchRoot = RTL_CONSTANT_STRING(L"\\");
+static struct
+{
+    SMBFS_OPEN *Open;
+    LIST_ENTRY List;
+} Watches[SMBFS_MAX_HANDLES];
+static ULONG NextWatch;
 static UNICODE_STRING Letter = RTL_CONSTANT_STRING(L"\\??\\Z:");
 static UNICODE_STRING Target = RTL_CONSTANT_STRING(L"\\Device\\Smbfs\\;Z:\\synthetic\\share");
 
@@ -34,6 +42,75 @@ static VOID
 SmbUnlock(PKMUTEX Mutex)
 {
     KeReleaseMutex(Mutex, FALSE);
+}
+
+/* FsRtl owns pending IRPs and cancellation. State protects the open and its slot. */
+static VOID
+StopWatch(ULONG Index)
+{
+    if (Watches[Index].Open)
+    {
+        FsRtlNotifyCleanup(NotifySync, &Watches[Index].List, Watches[Index].Open);
+        Watches[Index].Open = NULL;
+    }
+}
+
+static NTSTATUS NTAPI
+DirectoryControl(PDEVICE_OBJECT Device, PIRP Irp)
+{
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT File = Stack->FileObject;
+    SMBFS_OPEN *Open;
+    NTSTATUS Status = STATUS_NOT_A_DIRECTORY;
+    ULONG Index;
+
+    /* RDBSS has no asynchronous low-I/O completion path yet. */
+    if (Stack->MinorFunction != IRP_MN_NOTIFY_CHANGE_DIRECTORY)
+        return RxFsdDispatch((PRDBSS_DEVICE_OBJECT)Device, Irp);
+
+    SmbLock(&State);
+    if (File->FsContext && NodeType(File->FsContext) == RDBSS_STORAGE_NTC(FileTypeDirectory) &&
+        File->FsContext2 && NodeType(File->FsContext2) == RDBSS_NTC_FOBX)
+    {
+        Open = ((PMRX_FOBX)File->FsContext2)->Context;
+        Index = Open->Id - 1;
+        if (!Owner || Open->Generation != Generation || Index >= RTL_NUMBER_OF(Watches))
+            Status = STATUS_NETWORK_NAME_DELETED;
+        else if (!(Open->Access & FILE_LIST_DIRECTORY))
+            Status = STATUS_ACCESS_DENIED;
+        else if (Stack->Flags & SL_WATCH_TREE)
+            Status = STATUS_NOT_SUPPORTED;
+        else if (Watches[Index].Open && Watches[Index].Open != Open)
+            Status = STATUS_DEVICE_BUSY;
+        else
+        {
+            _SEH2_TRY
+            {
+                if (!NotifySync)
+                    FsRtlNotifyInitializeSync(&NotifySync);
+                if (!Watches[Index].Open)
+                    InitializeListHead(&Watches[Index].List);
+                FsRtlNotifyChangeDirectory(NotifySync, Open, (PSTRING)&WatchRoot,
+                                           &Watches[Index].List, FALSE,
+                                           Stack->Parameters.NotifyDirectory.CompletionFilter, Irp);
+                Watches[Index].Open = Open;
+                Status = STATUS_PENDING;
+            }
+            _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
+            {
+                Status = _SEH2_GetExceptionCode();
+            }
+            _SEH2_END;
+        }
+    }
+    SmbUnlock(&State);
+    if (Status != STATUS_PENDING)
+    {
+        Irp->IoStatus.Status = Status;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    }
+    return Status;
 }
 
 static BOOLEAN
@@ -128,6 +205,20 @@ Control(PRX_CONTEXT Context)
     }
     else if (File != Owner)
         Status = STATUS_ACCESS_DENIED;
+    else if (Code == IOCTL_SMBFS_CHANGED &&
+             Io->ParamsFor.IoCtl.InputBufferLength == sizeof(SMBFS_CHANGE))
+    {
+        SMBFS_CHANGE *Change = Io->ParamsFor.IoCtl.pInputBuffer;
+        ULONG Index = Change->Id - 1;
+
+        if (Index < RTL_NUMBER_OF(Watches) && Watches[Index].Open)
+        {
+            /* No individual names are buffered. Ask consumers to rescan the directory. */
+            FsRtlNotifyFullReportChange(NotifySync, &Watches[Index].List, (PSTRING)&WatchRoot,
+                                        WatchRoot.Length, NULL, NULL, Change->Filter, 0, NULL);
+        }
+        Status = STATUS_SUCCESS;
+    }
     else if (Code == IOCTL_SMBFS_GET &&
              Io->ParamsFor.IoCtl.OutputBufferLength == sizeof(Request))
     {
@@ -149,8 +240,25 @@ Control(PRX_CONTEXT Context)
             KeSetEvent(&RequestReady, IO_NO_INCREMENT, FALSE);
             Status = STATUS_NETWORK_NAME_DELETED;
         }
-        else if (Status == STATUS_TIMEOUT)
+        else if (Status == STATUS_TIMEOUT && File == Owner)
+        {
+            ULONG Index;
+            /* Only use idle turns, one watched directory per turn. */
+            for (Index = 0; Index < RTL_NUMBER_OF(Watches); ++Index)
+            {
+                NextWatch = (NextWatch + 1) % RTL_NUMBER_OF(Watches);
+                if (Watches[NextWatch].Open)
+                {
+                    SMBFS_REQUEST *Poll = Io->ParamsFor.IoCtl.pOutputBuffer;
+                    RtlZeroMemory(Poll, SMBFS_REQUEST_HEADER);
+                    Poll->Operation = SMBFS_POLL;
+                    Poll->Id = NextWatch + 1;
+                    Context->InformationToReturn = SMBFS_REQUEST_HEADER;
+                    break;
+                }
+            }
             Status = STATUS_SUCCESS;
+        }
     }
     else if (Code == IOCTL_SMBFS_REPLY &&
              Io->ParamsFor.IoCtl.InputBufferLength >= SMBFS_REPLY_HEADER &&
@@ -180,7 +288,10 @@ Cleanup(PDEVICE_OBJECT Device, PIRP Irp)
     SmbLock(&State);
     if (Owner && IoGetCurrentIrpStackLocation(Irp)->FileObject == Owner)
     {
+        ULONG Index;
         Owner = NULL;
+        for (Index = 0; Index < RTL_NUMBER_OF(Watches); ++Index)
+            StopWatch(Index);
         Writable = FALSE;
         Pending = FALSE;
         KeClearEvent(&RequestReady);
@@ -331,6 +442,12 @@ ReleaseOpen(SMBFS_OPEN *Open)
     /* Cleanup and close both run with the FCB held exclusively. */
     if (Open->Id)
     {
+        ULONG Index = Open->Id - 1;
+        SmbLock(&State);
+        Open->Access = 0;
+        if (Index < RTL_NUMBER_OF(Watches) && Watches[Index].Open == Open)
+            StopWatch(Index);
+        SmbUnlock(&State);
         Exchange(Open, SMBFS_CLOSE, NULL, 0, NULL, NULL, NULL);
         Open->Id = 0;
     }
@@ -376,7 +493,7 @@ OpenFile(PRX_CONTEXT Context)
         return Status;
 
     if (!Open.Writable &&
-        (Params->Disposition != FILE_OPEN ||
+        ((Params->Disposition != FILE_OPEN && Params->Disposition != FILE_OPEN_IF) ||
          (Open.Access & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
                          FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE))))
         return STATUS_ACCESS_DENIED;
@@ -678,6 +795,7 @@ DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
         return Status;
 
     Driver->MajorFunction[IRP_MJ_CLEANUP] = Cleanup;
+    Driver->MajorFunction[IRP_MJ_DIRECTORY_CONTROL] = DirectoryControl;
     Driver->DriverUnload = NULL;
     return STATUS_SUCCESS;
 }

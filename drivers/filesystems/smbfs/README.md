@@ -41,6 +41,10 @@ use the original open handle. Rename requires a resolved target path and
 refuses to replace an existing target. After an interrupted write or a
 failed flush, reopen the file and check its contents before retrying.
 
+On a read-only mount, opening a file for reading with `OPEN_ALWAYS`
+opens an existing file and fails if it is missing. This lets Notepad
+read files without granting permission to create them.
+
 Ctrl+C or Ctrl+Break stops the worker. Closing the controlling handle
 detaches the mapping, including when the worker dies. The driver stays
 resident until the guest shuts down. Reopen the worker to mount again.
@@ -61,6 +65,12 @@ containing the following files. Use zero-based byte offsets.
 - `documents\café.dat` contains 262,181 bytes with value
   `(i * 31 + (i >> 8) + 11) & 255`. This extra file distinguishes a remote
   mount from the built-in fixture.
+
+For `smbfs_test.exe --watch`, use a disposable share with a nonempty
+`Welcome.txt` and no `watch-test.txt`. When the test prints
+`SMBFS watch ready`, create `watch-test.txt` on the server within 20 seconds.
+The test checks Notepad's open mode, a directory rescan and cancellation
+of a second watch. Remove the test file after the run.
 
 For `smbfs_test.exe --write`, use a disposable writable copy of the same
 fixture and mount with `--write`. The test creates `smbfs-qa`, writes a
@@ -87,6 +97,14 @@ or close cannot overtake writes. A short read returns
 only the contiguous prefix. A failed batch can leave some writes on the
 server. Queue and reply waits each have a 30-second limit.
 
+For nonrecursive directory watches, the worker checks one open directory
+after each idle wait of 250 ms. It compares the listing with the previous
+snapshot and asks the shell to rescan when names, sizes, timestamps or
+attributes change. This works with servers that lack SMB2 `CHANGE_NOTIFY`.
+It can miss transient changes between checks. Heavy activity or many
+watches can delay updates. The driver returns a rescan indication without
+individual filenames.
+
 Use small, trusted lab shares. Directory enumeration uses a snapshot.
 For a listing without delete access, the worker closes the directory
 handle before collecting the snapshot. A combined list and delete open
@@ -103,8 +121,9 @@ always stays read-only.
 ## Credits
 
 Samuel Serapion contributed the SMBFS bridge, user-mode worker, asynchronous
-transfers and guest tests in 2026. He traces this effort to his earlier
-work on SMB support for ReactOS in 2011.
+transfers and guest tests in 2026. In 2027 he added support for Notepad's
+`OPEN_ALWAYS` requests and directory change notifications in Explorer.
+He traces this effort to his earlier work on SMB support for ReactOS in 2011.
 
 The redirector builds on ReactOS RDBSS and RxCE, whose source headers
 credit the ReactOS Team and Pierre Schweitzer.

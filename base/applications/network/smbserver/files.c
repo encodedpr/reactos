@@ -124,38 +124,52 @@ OpenFileRequest(COMMAND(create))
 {
     SERVER_FILE *File = smb2_get_opaque(Context);
     BOOL New = Request->create_disposition == SMB2_FILE_CREATE;
+    BOOL OpenIf = Request->create_disposition == SMB2_FILE_OPEN_IF;
     BOOL Directory = !!(Request->create_options & SMB2_FILE_DIRECTORY_FILE);
     BOOL Remove = !!(Request->create_options & SMB2_FILE_DELETE_ON_CLOSE);
     BOOL Rename = !Remove && !!(Request->desired_access & SMB2_DELETE);
     WCHAR Name[MAX_PATH] = {0};
     HANDLE Handle;
     BY_HANDLE_FILE_INFORMATION Info;
-    DWORD Access = GENERIC_READ;
+    DWORD Access = GENERIC_READ, Disposition = OPEN_EXISTING;
     size_t Length = Request->name_length / 2;
 
     if (!File || !File->Connected)
         return SmbError(Context, SMB2_CREATE, SMB2_STATUS_ACCESS_DENIED);
     if (File->Handle)
         return SmbError(Context, SMB2_CREATE, SMB2_STATUS_TOO_MANY_OPENED_FILES);
-    if (!New && Request->create_disposition != SMB2_FILE_OPEN)
+    if ((!New && !OpenIf && Request->create_disposition != SMB2_FILE_OPEN) ||
+        (OpenIf && (Directory || Remove || Rename)))
         return SmbError(Context, SMB2_CREATE, SMB2_STATUS_NOT_SUPPORTED);
     if ((Request->name_length & 1) ||
         (Length && (!Request->name || !MultiByteToWideChar(CP_UTF8, 0, Request->name, -1,
                                                            Name, MAX_PATH))) ||
-        wcslen(Name) != Length || (!Length && (New || Remove || Rename)) ||
+        wcslen(Name) != Length || (!Length && (New || OpenIf || Remove || Rename)) ||
         (New && (Remove || Rename)) || (Remove && !(Request->desired_access & SMB2_DELETE)) ||
         !Resolve(File->Path, Name, Length, TRUE))
         return SmbError(Context, SMB2_CREATE, SMB2_STATUS_ACCESS_DENIED);
 
     if (New && Directory && !CreateDirectoryW(File->Path, NULL))
         return DiskError(Context, SMB2_CREATE, GetLastError());
-    if (New && !Directory)
+    if (OpenIf)
+    {
+        Disposition = OPEN_ALWAYS;
+        if (Request->desired_access &
+            (SMB2_FILE_WRITE_DATA | SMB2_GENERIC_WRITE | SMB2_GENERIC_ALL))
+            Access |= GENERIC_WRITE;
+    }
+    else if (New && !Directory)
+    {
+        Disposition = CREATE_NEW;
         Access |= GENERIC_WRITE;
+    }
     Handle = CreateFileW(File->Path, Access, FILE_SHARE_READ | (Rename ? FILE_SHARE_DELETE : 0),
-                         NULL, New && !Directory ? CREATE_NEW : OPEN_EXISTING,
+                         NULL, Disposition,
                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (Handle == INVALID_HANDLE_VALUE)
         return DiskError(Context, SMB2_CREATE, GetLastError());
+    if (OpenIf)
+        New = GetLastError() != ERROR_ALREADY_EXISTS;
     File->Handle = Handle;
     if (!GetFileInformationByHandle(Handle, &Info) ||
         (Info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
@@ -165,14 +179,14 @@ OpenFileRequest(COMMAND(create))
     }
     File->Directory = !!(Info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
     if ((Directory && !File->Directory) ||
-        (File->Directory && (Request->create_options & SMB2_FILE_NON_DIRECTORY_FILE)) ||
+        (File->Directory && (OpenIf || (Request->create_options & SMB2_FILE_NON_DIRECTORY_FILE))) ||
         (Remove && File->Directory != !!(Request->file_attributes & SMB2_FILE_ATTRIBUTE_DIRECTORY)))
     {
         ReleaseFile(File);
         return SmbError(Context, SMB2_CREATE, File->Directory ? SMB2_STATUS_FILE_IS_A_DIRECTORY
                                                              : SMB2_STATUS_NOT_A_DIRECTORY);
     }
-    File->Writable = New && !Directory;
+    File->Writable = !!(Access & GENERIC_WRITE);
     File->CanRename = Rename;
     File->Delete = Remove;
     File->Compound = smb2_pdu_is_compound(Context);

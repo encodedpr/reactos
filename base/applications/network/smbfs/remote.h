@@ -12,4 +12,5 @@
 
 int MountShare(int argc, char **argv, BOOL *Writable);
 BOOL ServeRemote(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply);
+ULONG PollDirectory(ULONG Id);
 BOOL UnmountShare(void);

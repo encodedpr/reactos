@@ -19,12 +19,13 @@
 typedef struct
 {
     struct smb2fh *File;
-    struct smb2dir *Dir;
+    struct smb2dir *Dir, *Snapshot;
+    char Path[3 * sizeof(((SMBFS_REQUEST *)0)->Path) / sizeof(WCHAR)];
     ULONG Next;
 } OPEN_ENTRY;
 
 static struct smb2_context *Session;
-static OPEN_ENTRY Handles[128];
+static OPEN_ENTRY Handles[SMBFS_MAX_HANDLES];
 static BOOL WriteEnabled;
 
 int
@@ -78,6 +79,8 @@ Release(OPEN_ENTRY *Open)
     BOOL Ok = !Open->File || !smb2_close(Session, Open->File);
     if (Open->Dir)
         smb2_closedir(Session, Open->Dir);
+    if (Open->Snapshot)
+        smb2_closedir(Session, Open->Snapshot);
     ZeroMemory(Open, sizeof(*Open));
     return Ok;
 }
@@ -221,7 +224,8 @@ Lookup(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
     if (!SharePath(Request->Path, Path, sizeof(Path)))
         return SMBFS_BAD_NAME;
     if (Request->Disposition < SMB2_FILE_OPEN || Request->Disposition > SMB2_FILE_OVERWRITE_IF ||
-        (!WriteEnabled && Request->Disposition != SMB2_FILE_OPEN))
+        (!WriteEnabled && Request->Disposition != SMB2_FILE_OPEN &&
+         Request->Disposition != SMB2_FILE_OPEN_IF))
         return SMBFS_DENIED;
     for (Index = 0; Index < ARRAYSIZE(Handles); ++Index)
         if (!Handles[Index].File && !Handles[Index].Dir)
@@ -236,7 +240,11 @@ Lookup(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
     Create.share_access = Request->ShareAccess;
     Create.desired_access = Request->Access | FILE_READ_ATTRIBUTES;
     if (!WriteEnabled)
+    {
+        /* Notepad requests OPEN_ALWAYS even for reads. Never create on a read-only mount. */
+        Create.create_disposition = SMB2_FILE_OPEN;
         Create.desired_access &= FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    }
     Create.create_options = SMB2_FILE_OPEN_REPARSE_POINT |
         (Request->Options & (SMB2_FILE_DIRECTORY_FILE | SMB2_FILE_NON_DIRECTORY_FILE |
                              SMB2_FILE_WRITE_THROUGH));
@@ -261,10 +269,61 @@ Lookup(const SMBFS_REQUEST *Request, SMBFS_REPLY *Reply)
             Release(Open);
             return SMBFS_IO_ERROR;
         }
+        memcpy(Open->Path, Path, strlen(Path) + 1);
     }
     Reply->Action = Action;
     Describe(Reply, Index + 1, &Info);
     return SMBFS_OK;
+}
+
+/* Compare snapshots without moving a caller's directory enumeration cursor. */
+ULONG
+PollDirectory(ULONG Id)
+{
+    OPEN_ENTRY *Open;
+    struct smb2dir *Previous, *Current;
+    struct smb2dirent *A, *B;
+    ULONG Filter = 0;
+    long Position;
+
+    if (!Id || Id > ARRAYSIZE(Handles))
+        return 0;
+    Open = &Handles[Id - 1];
+    if (!Open->Dir)
+        return 0;
+    Current = smb2_opendir(Session, Open->Path);
+    if (!Current)
+        return 0;
+    Previous = Open->Snapshot ? Open->Snapshot : Open->Dir;
+    Position = smb2_telldir(Session, Previous);
+    smb2_rewinddir(Session, Previous);
+    for (;;)
+    {
+        A = smb2_readdir(Session, Previous);
+        B = smb2_readdir(Session, Current);
+        if (!A && !B)
+            break;
+        if (!A || !B || !A->name || !B->name || A->st.smb2_type != B->st.smb2_type ||
+            strcmp(A->name, B->name))
+        {
+            Filter |= FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+            break;
+        }
+        if (A->st.smb2_size != B->st.smb2_size)
+            Filter |= FILE_NOTIFY_CHANGE_SIZE;
+        if (A->st.smb2_attributes != B->st.smb2_attributes)
+            Filter |= FILE_NOTIFY_CHANGE_ATTRIBUTES;
+        if (A->st.smb2_mtime != B->st.smb2_mtime || A->st.smb2_mtime_nsec != B->st.smb2_mtime_nsec)
+            Filter |= FILE_NOTIFY_CHANGE_LAST_WRITE;
+        if (A->st.smb2_btime != B->st.smb2_btime || A->st.smb2_btime_nsec != B->st.smb2_btime_nsec)
+            Filter |= FILE_NOTIFY_CHANGE_CREATION;
+    }
+    if (Open->Snapshot)
+        smb2_closedir(Session, Previous);
+    else
+        smb2_seekdir(Session, Previous, Position);
+    Open->Snapshot = Current;
+    return Filter;
 }
 
 static void

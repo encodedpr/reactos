@@ -153,6 +153,17 @@ main(int argc, char **argv)
             SetLastError(ERROR_INVALID_DATA);
             goto Done;
         }
+        if (Request.Operation == SMBFS_POLL)
+        {
+            SMBFS_CHANGE Change;
+            Change.Id = Request.Id;
+            Change.Filter = argc > 1 ? PollDirectory(Change.Id) : 0;
+            if (Change.Filter &&
+                !DeviceIoControl(Device, IOCTL_SMBFS_CHANGED, &Change, sizeof(Change),
+                                 NULL, 0, &Bytes, NULL))
+                goto Done;
+            continue;
+        }
         ZeroMemory(&Reply, SMBFS_REPLY_HEADER);
         Reply.Serial = Request.Serial;
         if (argc == 1)

@@ -32,6 +32,11 @@ quit
 
 ## Test and limits
 
+For regular files, SMB2 `FILE_OPEN_IF` maps to Win32 `OPEN_ALWAYS`. The
+server reports whether it opened an existing file or created a new one.
+Opening an existing file this way preserves its contents. A read-only
+request does not grant write access to the returned handle.
+
 Use only disposable credentials. The [ReactOS implementation of RtlGenRandom](../../../../dll/win32/advapi32/misc/sysfunc.c) warns that its output is unsuitable for cryptographic use. Successful authentication and signing here establish interoperability only.
 
 Run `python test.py PATH_TO_SERVER_EXE PATH_TO_CLIENT_EXE` in a writable scratch directory on a fixed disk. The test binds to loopback on a temporary port, uses a random password and checks logins, listing, upload, collision handling, rename, byte-exact download and removal. It leaves the private test files for inspection.

@@ -109,6 +109,51 @@ TestWrites(void)
     return 0;
 }
 
+static int
+TestWatch(void)
+{
+    static OVERLAPPED Watch;
+    static DWORD Buffer[1024];
+    HANDLE File, Directory;
+    DWORD Count;
+    BYTE First;
+
+    File = CreateFileW(L"Z:\\Welcome.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(File != INVALID_HANDLE_VALUE && GetLastError() == ERROR_ALREADY_EXISTS);
+    CHECK(ReadFile(File, &First, 1, &Count, NULL) && Count == 1);
+    CHECK(CloseHandle(File));
+    puts("SMBFS OPEN_ALWAYS PASS");
+
+    Directory = CreateFileW(L"Z:\\", FILE_LIST_DIRECTORY,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                            NULL);
+    CHECK(Directory != INVALID_HANDLE_VALUE);
+    Watch.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(Watch.hEvent != NULL);
+    CHECK(ReadDirectoryChangesW(Directory, Buffer, sizeof(Buffer), FALSE,
+                                FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &Watch, NULL));
+    CHECK(WaitForSingleObject(Watch.hEvent, 500) == WAIT_TIMEOUT);
+    puts("SMBFS watch ready");
+    fflush(stdout);
+    CHECK(WaitForSingleObject(Watch.hEvent, 20000) == WAIT_OBJECT_0);
+    CHECK(GetOverlappedResult(Directory, &Watch, &Count, FALSE));
+    CHECK(Count == 0); /* The watcher requests a rescan. */
+    CHECK(GetFileAttributesW(L"Z:\\watch-test.txt") != INVALID_FILE_ATTRIBUTES);
+    CHECK(ResetEvent(Watch.hEvent));
+    CHECK(ReadDirectoryChangesW(Directory, Buffer, sizeof(Buffer), FALSE,
+                                FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &Watch, NULL));
+    CHECK(CancelIo(Directory));
+    CHECK(WaitForSingleObject(Watch.hEvent, 5000) == WAIT_OBJECT_0);
+    CHECK(!GetOverlappedResult(Directory, &Watch, &Count, FALSE));
+    CHECK(GetLastError() == ERROR_OPERATION_ABORTED);
+    CHECK(CloseHandle(Watch.hEvent));
+    CHECK(CloseHandle(Directory));
+    puts("SMBFS directory change and cancellation PASS");
+    return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -124,6 +169,8 @@ main(int argc, char **argv)
     BOOL Write = argc == 2 && !strcmp(argv[1], "--write");
     BOOL Remote = Write || (argc == 2 && !strcmp(argv[1], "--remote"));
 
+    if (argc == 2 && !strcmp(argv[1], "--watch"))
+        return TestWatch();
     if (argc != 1 && !Remote)
         return 2;
 
